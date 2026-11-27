@@ -47,10 +47,23 @@ namespace gazebo
         std::vector<std::vector<double>> datas;
         std::string file_name = sdf->Get<std::string>("csv_file_name");
         RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "load csv file name: %s", file_name.c_str());
-        if (!CsvReader::ReadCsvFile(file_name, datas)) {   
-            RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "cannot get csv file! %s will return !", file_name.c_str());
+        if (!CsvReader::ReadCsvFile(file_name, datas)) {
+            RCLCPP_ERROR(node_->get_logger(), "Livox scan table unreadable or empty: %s", file_name.c_str());
             return;
         }
+        aviaInfos.clear();
+        convertDataToRotateInfo(datas, aviaInfos);
+        const auto samples = sdf->Get<int>("samples");
+        const auto downsample = sdf->Get<int>("downsample");
+        scan_pattern_ = ros2_livox::ScanPattern::create(aviaInfos.size(), samples, downsample);
+        if (!scan_pattern_) {
+            RCLCPP_ERROR(node_->get_logger(),
+                "Invalid Livox configuration: table size=%zu, samples=%d, downsample=%d",
+                aviaInfos.size(), samples, downsample);
+            return;
+        }
+        RCLCPP_INFO(node_->get_logger(), "Livox table=%zu, samples=%d, downsample=%d, rays=%zu",
+            aviaInfos.size(), samples, std::max(1, downsample), scan_pattern_->rayCount());
         sdfPtr = sdf;
         auto rayElem = sdfPtr->GetElement("ray");
         auto scanElem = rayElem->GetElement("scan");
@@ -74,11 +87,6 @@ namespace gazebo
 
         scanPub = node->Advertise<msgs::LaserScanStamped>(curr_scan_topic+"laserscan", 50);
 
-        aviaInfos.clear();
-        convertDataToRotateInfo(datas, aviaInfos);
-        RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "scan info size: %ld", aviaInfos.size());
-        maxPointSize = aviaInfos.size();
-
         RayPlugin::Load(_parent, sdfPtr);
         laserMsg.mutable_scan()->set_frame(_parent->ParentName());
         // parentEntity = world->GetEntity(_parent->ParentName());
@@ -91,23 +99,17 @@ namespace gazebo
         laserCollision->SetInitialRelativePose(_parent->Pose());
         rayShape.reset(new gazebo::physics::LivoxOdeMultiRayShape(laserCollision));
         laserCollision->SetShape(rayShape);
-        samplesStep = sdfPtr->Get<int>("samples");
-        downSample = sdfPtr->Get<int>("downsample");
-        if (downSample < 1) {
-            downSample = 1;
-        }
-        RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "sample: %ld", samplesStep);
-        RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "downsample: %ld", downSample);
-        rayShape->RayShapes().reserve(samplesStep / downSample);
+        rayShape->RayShapes().reserve(scan_pattern_->rayCount());
         rayShape->Load(sdfPtr);
         rayShape->Init();
         minDist = rangeElem->Get<double>("min");
         maxDist = rangeElem->Get<double>("max");
         auto offset = laserCollision->RelativePose();
         ignition::math::Vector3d start_point, end_point;
-        for (int j = 0; j < samplesStep; j += downSample) {
-            int index = j % maxPointSize;
-            auto &rotate_info = aviaInfos[index];
+        std::size_t phase = 0;
+        for (std::size_t ray_index = 0; ray_index < scan_pattern_->rayCount(); ++ray_index) {
+            const auto &rotate_info = aviaInfos.at(phase);
+            phase = scan_pattern_->advanceRay(phase);
             ignition::math::Quaterniond ray;
             ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
             auto axis = offset.Rot() * ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
@@ -115,129 +117,128 @@ namespace gazebo
             end_point = maxDist * axis + offset.Pos();
             rayShape->AddRay(start_point, end_point);
         }
+        if (!scan_pattern_->matchesRays(rayShape->RayShapes())) {
+            RCLCPP_ERROR(node_->get_logger(), "Livox ray initialization produced an invalid array");
+            return;
+        }
+        // Publish every initialized member at once to the sensor update thread.
+        scan_ready_.store(true, std::memory_order_release);
     }
 
     void LivoxPointsPlugin::OnNewLaserScans() {
-        // Check if rayShape has been initialized
-        if (rayShape) {
-        static size_t scan_count = 0;
-	    scan_count++;
+        // RayPlugin::Load connects the callback before custom rays are initialized.
+        if (!scan_ready_.load(std::memory_order_acquire)) {
+            return;
+        }
+        ++scan_count_;
+        if (scan_count_ % 10 == 0) {
+            RCLCPP_INFO(node_->get_logger(), "Livox callback entered; ray count = %zu",
+                rayShape->RayShapes().size());
+        }
 
-	    if (scan_count % 10 == 0) {
-	        RCLCPP_INFO(
-		    rclcpp::get_logger("LivoxPointsPlugin"),
-		"Livox callback entered; ray count = %zu",
-		    rayShape->RayShapes().size());
-}
-            std::vector<std::pair<int, AviaRotateInfo>> points_pair;
-            // Initialize ray scan point pairs
-            InitializeRays(points_pair, rayShape);
-            rayShape->Update();
+        std::vector<std::pair<int, AviaRotateInfo>> points_pair;
+        if (!InitializeRays(points_pair, rayShape)) {
+            RCLCPP_ERROR_THROTTLE(node_->get_logger(), *node_->get_clock(), 5000,
+                "Livox ray array does not match the configured scan; dropping frame");
+            return;
+        }
+        rayShape->Update();
+        // Create PointCloud2 message with the fields expected by the
+        // FAST-LIO Mid360 preprocessing path.
+        sensor_msgs::msg::PointCloud2 cloud2;
+        cloud2.header.stamp = node_->get_clock()->now();
+        cloud2.header.frame_id = raySensor->Name();
 
-            // Create PointCloud2 message with the fields expected by the
-            // FAST-LIO Mid360 preprocessing path.
-            sensor_msgs::msg::PointCloud2 cloud2;
-            cloud2.header.stamp = node_->get_clock()->now();
-            cloud2.header.frame_id = raySensor->Name();
+        // Reserve space
+        int num_points = points_pair.size();
+        cloud2.height = 1;
+        cloud2.width = num_points;
+        cloud2.is_dense = false;
+        cloud2.is_bigendian = false;
 
-            // Reserve space
-            int num_points = points_pair.size();
-            cloud2.height = 1;
-            cloud2.width = num_points;
-            cloud2.is_dense = false;
-            cloud2.is_bigendian = false;
+        // Gazebo evaluates every ray in this callback at one simulation
+        // instant. Publish an explicit zero per-point offset instead of
+        // making FAST-LIO infer offsets from the Mid360 non-repetitive
+        // pattern as if it were a spinning multi-line lidar.
+        sensor_msgs::PointCloud2Modifier modifier(cloud2);
+        modifier.setPointCloud2Fields(7,
+            "x", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "z", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "intensity", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "time", 1, sensor_msgs::msg::PointField::FLOAT32,
+            "tag", 1, sensor_msgs::msg::PointField::UINT8,
+            "line", 1, sensor_msgs::msg::PointField::UINT8
+        );
+        modifier.resize(num_points);
 
-            // Gazebo evaluates every ray in this callback at one simulation
-            // instant. Publish an explicit zero per-point offset instead of
-            // making FAST-LIO infer offsets from the Mid360 non-repetitive
-            // pattern as if it were a spinning multi-line lidar.
-            sensor_msgs::PointCloud2Modifier modifier(cloud2);
-            modifier.setPointCloud2Fields(7,
-                "x", 1, sensor_msgs::msg::PointField::FLOAT32,
-                "y", 1, sensor_msgs::msg::PointField::FLOAT32,
-                "z", 1, sensor_msgs::msg::PointField::FLOAT32,
-                "intensity", 1, sensor_msgs::msg::PointField::FLOAT32,
-                "time", 1, sensor_msgs::msg::PointField::FLOAT32,
-                "tag", 1, sensor_msgs::msg::PointField::UINT8,
-                "line", 1, sensor_msgs::msg::PointField::UINT8
-            );
-            modifier.resize(num_points);
+        // Fill data
+        sensor_msgs::PointCloud2Iterator<float> iter_x(cloud2, "x");
+        sensor_msgs::PointCloud2Iterator<float> iter_y(cloud2, "y");
+        sensor_msgs::PointCloud2Iterator<float> iter_z(cloud2, "z");
+        sensor_msgs::PointCloud2Iterator<float> iter_intensity(cloud2, "intensity");
+        sensor_msgs::PointCloud2Iterator<float> iter_time(cloud2, "time");
+        sensor_msgs::PointCloud2Iterator<uint8_t> iter_tag(cloud2, "tag");
+        sensor_msgs::PointCloud2Iterator<uint8_t> iter_line(cloud2, "line");
 
-            // Fill data
-            sensor_msgs::PointCloud2Iterator<float> iter_x(cloud2, "x");
-            sensor_msgs::PointCloud2Iterator<float> iter_y(cloud2, "y");
-            sensor_msgs::PointCloud2Iterator<float> iter_z(cloud2, "z");
-            sensor_msgs::PointCloud2Iterator<float> iter_intensity(cloud2, "intensity");
-            sensor_msgs::PointCloud2Iterator<float> iter_time(cloud2, "time");
-            sensor_msgs::PointCloud2Iterator<uint8_t> iter_tag(cloud2, "tag");
-            sensor_msgs::PointCloud2Iterator<uint8_t> iter_line(cloud2, "line");
+        size_t point_index = 0;
 
-            size_t point_index = 0;
+        for (auto &pair : points_pair) {
+            auto range = rayShape->GetRange(pair.first);
+            auto intensity = rayShape->GetRetro(pair.first);  // or set to 1.0
 
-            for (auto &pair : points_pair) {
-                auto range = rayShape->GetRange(pair.first);
-                auto intensity = rayShape->GetRetro(pair.first);  // or set to 1.0
-
-                if (range >= RangeMax() || range <= RangeMin()) {
-                    range = 0;
-                }
-
-                auto rotate_info = pair.second;
-                ignition::math::Quaterniond ray;
-                ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-                auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-                auto point = range * axis;
-
-                *iter_x = point.X();
-                *iter_y = point.Y();
-                *iter_z = point.Z();
-                *iter_intensity = static_cast<float>(intensity);  // or 1.0
-                *iter_time = 0.0F;
-                *iter_tag = 0x10;   // dummy value
-                *iter_line = static_cast<uint8_t>(point_index % 4);  // dummy value
-
-                ++iter_x; ++iter_y; ++iter_z;
-                ++iter_intensity; ++iter_time; ++iter_tag; ++iter_line;
-                ++point_index;
+            if (range >= RangeMax() || range <= RangeMin()) {
+                range = 0;
             }
 
-            // Publish
-            cloud2_pub->publish(cloud2);
-            if (scan_count % 10 == 0) {
-	        RCLCPP_INFO(
-		    rclcpp::get_logger("LivoxPointsPlugin"),
-		"Livox PointCloud2 published; point count = %d",
-		    num_points);
-	}
+            auto rotate_info = pair.second;
+            ignition::math::Quaterniond ray;
+            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
+            auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
+            auto point = range * axis;
+
+            *iter_x = point.X();
+            *iter_y = point.Y();
+            *iter_z = point.Z();
+            *iter_intensity = static_cast<float>(intensity);  // or 1.0
+            *iter_time = 0.0F;
+            *iter_tag = 0x10;   // dummy value
+            *iter_line = static_cast<uint8_t>(point_index % 4);  // dummy value
+
+            ++iter_x; ++iter_y; ++iter_z;
+            ++iter_intensity; ++iter_time; ++iter_tag; ++iter_line;
+            ++point_index;
+        }
+
+        cloud2_pub->publish(cloud2);
+        if (scan_count_ % 10 == 0) {
+            RCLCPP_INFO(node_->get_logger(), "Livox PointCloud2 published; point count = %d",
+                num_points);
         }
     }
 
-    void LivoxPointsPlugin::InitializeRays(std::vector<std::pair<int, AviaRotateInfo>> &points_pair,
+    bool LivoxPointsPlugin::InitializeRays(std::vector<std::pair<int, AviaRotateInfo>> &points_pair,
                                            boost::shared_ptr<physics::LivoxOdeMultiRayShape> &ray_shape) {
         auto &rays = ray_shape->RayShapes();
-        ignition::math::Vector3d start_point, end_point;
-        ignition::math::Quaterniond ray;
-        auto offset = laserCollision->RelativePose();
-        int64_t end_index = currStartIndex + samplesStep;
-        long unsigned int ray_index = 0;
-        auto ray_size = rays.size();
-        points_pair.reserve(rays.size());
-
-        // #pragma omp parallel for
-        for (int k = currStartIndex; k < end_index; k += downSample) {
-            auto index = k % maxPointSize;
-            auto &rotate_info = aviaInfos[index];
-            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-            auto axis = offset.Rot() * ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-            start_point = minDist * axis + offset.Pos();
-            end_point = maxDist * axis + offset.Pos();
-            if (ray_index < ray_size) {
-                rays[ray_index]->SetPoints(start_point, end_point);
-                points_pair.emplace_back(ray_index, rotate_info);
-            }
-            ray_index++;
+        if (!scan_pattern_->matchesRays(rays)) {
+            return false;
         }
-        currStartIndex += samplesStep;
+        const auto offset = laserCollision->RelativePose();
+        points_pair.reserve(rays.size());
+        auto phase = scan_phase_;
+        for (std::size_t ray_index = 0; ray_index < rays.size(); ++ray_index) {
+            const auto &rotate_info = aviaInfos.at(phase);
+            ignition::math::Quaterniond ray;
+            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
+            const auto axis = offset.Rot() * ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
+            const auto start_point = minDist * axis + offset.Pos();
+            const auto end_point = maxDist * axis + offset.Pos();
+            rays[ray_index]->SetPoints(start_point, end_point);
+            points_pair.emplace_back(static_cast<int>(ray_index), rotate_info);
+            phase = scan_pattern_->advanceRay(phase);
+        }
+        scan_phase_ = scan_pattern_->advanceFrame(scan_phase_);
+        return true;
     }
 
     void LivoxPointsPlugin::InitializeScan(msgs::LaserScan *&scan) {

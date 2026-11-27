@@ -60,6 +60,9 @@ install(TARGETS ros2_livox
 
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(test_livox_scan_pattern test/test_scan_pattern.cpp)
+  target_compile_features(test_livox_scan_pattern PRIVATE cxx_std_17)
+  add_test(NAME livox_scan_pattern COMMAND test_livox_scan_pattern)
   add_executable(test_livox_range test/test_range.cpp src/livox_ode_multiray_shape.cpp)
   target_link_libraries(test_livox_range tbb ${GAZEBO_LIBRARIES})
   add_test(NAME livox_range_initialization COMMAND test_livox_range)

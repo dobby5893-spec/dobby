@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <iostream>
+#include <cmath>
 
 class CsvReader
 {
@@ -22,31 +23,32 @@ public:
         {
             std::string header;
             std::getline(file_stream, header, '\n');
-            while (!file_stream.eof())
-            {
-                std::string line_str;
-                std::getline(file_stream, line_str, '\n');
-                std::stringstream line_stream;
-                line_stream << line_str;
+            std::string line;
+            while (std::getline(file_stream, line)) {
+                std::istringstream row(line);
+                std::string field;
                 std::vector<double> data;
-                try
-                {
-                    while (!line_stream.eof())
-                    {
-                        std::string value;
-                        std::getline(line_stream, value, ',');
-                        data.push_back(std::stod(value));
+                try {
+                    while (std::getline(row, field, ',')) {
+                        std::size_t used = 0;
+                        const double value = std::stod(field, &used);
+                        if (!std::isfinite(value) ||
+                            field.find_first_not_of(" \t\r", used) != std::string::npos) {
+                            data.clear();
+                            break;
+                        }
+                        data.push_back(value);
                     }
-                }
-                catch (...)
-                {
-                    std::cerr << "cannot convert str:" << line_str << "\n";
+                } catch (const std::invalid_argument &) {
+                    continue;
+                } catch (const std::out_of_range &) {
                     continue;
                 }
-                datas.push_back(data);
+                if (data.size() == 3 && row.eof() && line.back() != ',') {
+                    datas.push_back(std::move(data));
+                }
             }
-            std::cerr << "data size:" << datas.size() << "\n";
-            return true;
+            return !file_stream.bad() && !datas.empty();
         }
         else
         {

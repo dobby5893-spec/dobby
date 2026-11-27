@@ -4,6 +4,8 @@
 
 #ifndef SRC_GAZEBO_LIVOX_POINTS_PLUGIN_H
 #define SRC_GAZEBO_LIVOX_POINTS_PLUGIN_H
+#include <atomic>
+#include "ros2_livox/scan_pattern.hpp"
 
 #include <gazebo/plugins/RayPlugin.hh>
 #include "livox_ode_multiray_shape.h"
@@ -83,7 +85,7 @@ namespace gazebo
       virtual void OnNewLaserScans();
 
    private:
-      void InitializeRays(std::vector<std::pair<int, AviaRotateInfo>> &points_pair,
+      bool InitializeRays(std::vector<std::pair<int, AviaRotateInfo>> &points_pair,
                           boost::shared_ptr<physics::LivoxOdeMultiRayShape> &ray_shape);
 
       void InitializeScan(msgs::LaserScan *&scan);
@@ -107,10 +109,10 @@ namespace gazebo
       
       std::string parent_name;
       std::string child_name;
-      int64_t samplesStep = 0;
-      int64_t currStartIndex = 0;
-      int64_t maxPointSize = 1000;
-      int64_t downSample = 1;
+      std::optional<ros2_livox::ScanPattern> scan_pattern_;
+      std::size_t scan_phase_{0};
+      std::atomic<bool> scan_ready_{false};
+      std::size_t scan_count_{0};
 
       double maxDist = 400.0;
       double minDist = 0.1;
