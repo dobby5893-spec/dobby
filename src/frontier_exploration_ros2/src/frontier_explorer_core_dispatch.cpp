@@ -211,7 +211,8 @@ void FrontierExplorerCore::try_send_next_goal()
     const unsigned previous_expansion=floor_coverage_.expansion();
     floor_coverage_.observe(now,*map,params.exploration_boundary_polygon,
       params.exploration_boundary_margin_m,
-      std::make_pair(current_pose->position.x,current_pose->position.y));
+      std::make_pair(current_pose->position.x,current_pose->position.y),
+      callbacks.floor_space_proof?callbacks.floor_space_proof(*map):std::function<bool(int,int)>{});
     if(params.region_observation_tasks_enabled && region_task_.remainingAreClosed(
         *map,[&](int x,int y){return floor_coverage_.excludedCell(x,y);})) {
       callbacks.log_info("Local task released: all its remaining unknowns are independently verified stable closed regions");

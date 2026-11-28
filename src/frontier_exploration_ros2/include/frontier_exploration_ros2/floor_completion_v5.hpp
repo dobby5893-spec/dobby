@@ -3,6 +3,7 @@
 #include "frontier_exploration_ros2/floor_completion.hpp"
 #include "frontier_exploration_ros2/floor_session.hpp"
 #include "frontier_exploration_ros2/map_consistency.hpp"
+#include "frontier_exploration_ros2/observability_proof.hpp"
 #include "frontier_exploration_ros2/msg/floor_completion.hpp"
 #include <unordered_set>
 
@@ -85,6 +86,57 @@ inline bool completionIdentity(const msg::FloorCompletion & m, const msg::FloorS
     sessionStamp(m.generated_at) <= now + 100000000;
 }
 
+inline ObservabilityModel completionObservabilityModel(const msg::FloorCompletion & message)
+{
+  return {message.proof_collision_radius,message.proof_cylinder_offset,message.proof_body_bottom,
+    message.proof_body_height,message.proof_support_probe,message.proof_sensor_x,
+    message.proof_sensor_y,message.proof_sensor_z};
+}
+
+inline bool completionObservabilityCurrent(
+  const msg::FloorCompletion & message,const PairedFloorMap & pair,
+  const ObservabilityModel & physical_model,std::chrono::steady_clock::time_point deadline)
+{
+  if(message.unobservable_area==0)return true;
+  if(!physical_model.valid() || physical_model.values()!=completionObservabilityModel(message).values())return false;
+  const OccupancyGrid2d grid(pair.floor);
+  ExplorationBoundaryPolygon boundary;
+  for(size_t i=0;i<message.boundary_x.size();++i)boundary.emplace_back(message.boundary_x[i],message.boundary_y[i]);
+  const double cell_area=pair.floor->info.resolution*pair.floor->info.resolution;
+  size_t total=0;
+  for(int y=0;y<grid.getSizeY();++y)for(int x=0;x<grid.getSizeX();++x)
+    total+=grid.getCost(x,y)<0 && is_inside_exploration_boundary(grid.mapToWorld(x,y),boundary,message.boundary_margin);
+  if(std::abs(total*cell_area-message.remaining_area)>1e-4)return false;
+  std::unordered_set<uint32_t> used;
+  for(const auto & region:message.regions) {
+    if(region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE)continue;
+    if(std::abs(region.floor_cells.size()*cell_area-region.area)>1e-4)return false;
+    uint64_t region_id=mapHashSeed();
+    // Make sure all geometry used during replay is covered by the formal
+    // dependency, so a later refresh cannot keep a narrower stale witness.
+    const auto dependency=std::find_if(message.dependencies.begin(),message.dependencies.end(),
+      [&](const auto & item){return item.region_id==region.dependency_id;});
+    if(dependency==message.dependencies.end())return false;
+    const double radius=std::max(physical_model.body_height,2*physical_model.collision_radius)+
+      physical_model.collision_radius+5*pair.tree->getResolution()+pair.floor->info.resolution;
+    for(uint32_t cell:region.floor_cells) {
+      if(cell>=pair.floor->data.size() || pair.floor->data[cell]>=0 || !used.insert(cell).second ||
+         !is_inside_exploration_boundary(grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX()),
+            boundary,message.boundary_margin))return false;
+      const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+      if(dependency->min_x>x-radius || dependency->min_y>y-radius ||
+         dependency->max_x<x+radius || dependency->max_y<y+radius)return false;
+      mapHashMix(region_id,cell);
+    }
+    if(region_id!=region.region_id)return false;
+    const auto result=verifyUnobservableVolume(pair,
+      std::vector<int>(region.floor_cells.begin(),region.floor_cells.end()),physical_model,deadline);
+    if(!result.proof || result.proof->digest!=region.witness_digest ||
+       result.proof->unknown_voxels!=region.unknown_voxels || result.proof->tested_tiles!=region.tested_tiles)return false;
+  }
+  return true;
+}
+
 inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::FloorCompletion & m)
 {
   using Report = msg::FloorCompletion;
@@ -92,31 +144,43 @@ inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::F
   if (m.revoked || !m.safe_start || !m.complete_views || !m.complete_routes ||
     m.stable_samples < 3 || !std::isfinite(m.stable_seconds) || m.stable_seconds < 10 ||
     !std::isfinite(m.remaining_area) || !std::isfinite(m.transition_area) ||
-    !std::isfinite(m.residual_area) || m.residual_area < 0 || m.transition_area < 0 ||
-    m.remaining_area < 0 || std::abs(m.remaining_area - m.residual_area - m.transition_area) > 1e-4 ||
+    !std::isfinite(m.residual_area) || !std::isfinite(m.unobservable_area) ||
+    m.residual_area < 0 || m.transition_area < 0 || m.unobservable_area < 0 ||
+    m.remaining_area < 0 || std::abs(m.remaining_area - m.residual_area - m.transition_area - m.unobservable_area) > 1e-4 ||
     m.region_count != m.regions.size() || m.region_count > 10000) return {};
   const bool empty = m.completion_status == Report::VERIFIED_COMPLETE &&
-    m.remaining_area == 0 && m.residual_area == 0 && m.transition_area == 0 && m.regions.empty();
+    m.remaining_area == 0 && m.residual_area == 0 && m.transition_area == 0 && m.unobservable_area == 0 && m.regions.empty();
   if (!empty && !(m.completion_status == Report::VERIFIED_WITH_RESIDUALS &&
     m.remaining_area > 0 && !m.regions.empty())) return {};
 
   std::unordered_set<uint64_t> ids;
   std::ostringstream records;
   records << std::setprecision(17);
-  double residual = 0, transition = 0;
+  double residual = 0, transition = 0, unobservable = 0;
   for (const auto & region : m.regions) {
     if (!std::isfinite(region.area) || region.area <= 0 || !ids.insert(region.region_id).second) return {};
     const bool enclosed = region.classification == Region::VERIFIED_ENCLOSED;
-    if (enclosed) residual += region.area;
-    else if (region.classification == Region::TRANSITION) transition += region.area;
-    else return {};
+    const char * classification = nullptr;
+    if (enclosed) {residual += region.area;classification="verified_enclosed";}
+    else if (region.classification == Region::TRANSITION) {transition += region.area;classification="transition";}
+    else if (region.classification == Region::VERIFIED_UNOBSERVABLE) {
+      if(!completionObservabilityModel(m).valid() || region.floor_cells.empty() || region.floor_cells.size()>180000 ||
+         !std::is_sorted(region.floor_cells.begin(),region.floor_cells.end()) ||
+         std::adjacent_find(region.floor_cells.begin(),region.floor_cells.end())!=region.floor_cells.end() ||
+         !region.witness_digest || !region.unknown_voxels || region.unknown_voxels>180000 ||
+         region.tested_tiles>500000) return {};
+      unobservable += region.area;classification="verified_unobservable";
+    } else return {};
+    if(region.classification!=Region::VERIFIED_UNOBSERVABLE && (!region.floor_cells.empty() ||
+      region.witness_digest || region.unknown_voxels || region.tested_tiles))return {};
     if (ids.size() > 1) records << ',';
-    records << region.region_id << ':' << region.area << ':' << (enclosed ? "verified_enclosed" : "transition");
+    records << region.region_id << ':' << region.area << ':' << classification;
   }
   if (!std::isfinite(residual) || !std::isfinite(transition) ||
-    std::abs(residual - m.residual_area) > 1e-4 || std::abs(transition - m.transition_area) > 1e-4) return {};
+    std::abs(residual - m.residual_area) > 1e-4 || std::abs(transition - m.transition_area) > 1e-4 ||
+    std::abs(unobservable - m.unobservable_area) > 1e-4) return {};
   return VerifiedFloorCompletion{m.floor_z, sessionStamp(m.generated_at) * 1e-9,
     m.remaining_area, m.residual_area, m.transition_area,
-    empty ? CompletionStatus::VERIFIED_COMPLETE : CompletionStatus::VERIFIED_WITH_RESIDUALS, records.str()};
+    empty ? CompletionStatus::VERIFIED_COMPLETE : CompletionStatus::VERIFIED_WITH_RESIDUALS, records.str(),m.unobservable_area};
 }
 }  // namespace frontier_exploration_ros2

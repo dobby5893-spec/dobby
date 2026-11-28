@@ -4,6 +4,8 @@
 #include <functional>
 #include "frontier_exploration_ros2/map_consistency.hpp"
 #include "frontier_exploration_ros2/floor_completion.hpp"
+#include "frontier_exploration_ros2/floor_space_evidence.hpp"
+#include "frontier_exploration_ros2/observability_proof.hpp"
 #include <queue>
 #include <sstream>
 #include <iomanip>
@@ -15,31 +17,62 @@ namespace frontier_exploration_ros2 {
 struct ResidualRegion {
  uint64_t id{0};double area{0};std::string state;
  std::vector<int> cells;
+ std::optional<ObservabilityProof> observation_proof{};
 };
+inline uint64_t sortedRegionIdentity(const std::vector<int> & cells)
+{
+ uint64_t id=mapHashSeed();
+ for(int cell:cells)mapHashMix(id,cell);
+ return id;
+}
+inline uint64_t proofRegionMapDigest(
+ const PairedFloorMap & pair,const ResidualRegion & region,const ObservabilityModel & model,double max_step)
+{
+ const OccupancyGrid2d grid(pair.floor);
+ MapDependency box{region.id,INFINITY,INFINITY,-INFINITY,-INFINITY,0,0};
+ for(int cell:region.cells) {
+  const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+  box.min_x=std::min(box.min_x,x);box.max_x=std::max(box.max_x,x);
+  box.min_y=std::min(box.min_y,y);box.max_y=std::max(box.max_y,y);
+ }
+ const double voxel=pair.tree->getResolution();
+ const double pad=std::max(model.body_height,2*model.collision_radius)+model.collision_radius+5*voxel;
+ box.min_x-=pad;box.max_x+=pad;box.min_y-=pad;box.max_y+=pad;
+ const double floor=pair.floor->info.origin.position.z;
+ return observedVolumeDigest(*pair.tree,box,floor-2*model.support_probe-pad-2*max_step,
+   floor+model.targetHeight()+pad+2*max_step);
+}
 struct ResidualAudit {
  uint64_t fingerprint{0},epoch{0};bool complete{true};
  AuditMapEvidence map_evidence;size_t reused_regions{0};uint64_t support_context{0};
  std::pair<double,double> start{0,0};
- double remaining{0},closed{0},deferred{0},pending{0},transition{0};
+ double remaining{0},closed{0},deferred{0},pending{0},transition{0},unobservable{0};
  uint64_t transition_hash{0},runtime_hash{0};
+ ObservabilityModel proof_model;
  double verification_deferred{0};
  size_t sites{0};std::vector<ResidualRegion> regions;
  std::optional<std::pair<double,double>> reference,view;
  CompletionStatus status() const {
   if(!std::isfinite(remaining) || remaining<0 || closed!=0 ||
-     std::abs(remaining-deferred-pending-transition)>1e-4)return CompletionStatus::ERROR;
+     std::abs(remaining-deferred-pending-transition-unobservable)>1e-4)return CompletionStatus::ERROR;
   if(!complete || pending>0)return CompletionStatus::INCOMPLETE;
-  double total=0;bool blocked=false;
+  double total=0,verified_unobservable=0;bool blocked=false;
   for(const auto & region:regions) {
    if(!std::isfinite(region.area) || region.area<=0)return CompletionStatus::ERROR;
    total+=region.area;
    if(region.state=="verification_deferred" || region.state=="observed_no_gain" ||
-      region.state=="undetermined" || region.state=="actionable" || region.state=="occluded" ||
+      region.state=="undetermined" || region.state=="unverified" || region.state=="actionable" || region.state=="occluded" ||
       region.state=="support_unverified" || region.state=="map_insufficient" || region.state=="outside_fov" || region.state=="navigation_failed")return CompletionStatus::INCOMPLETE;
-   if(region.state=="no_route" || region.state=="no_known_access")blocked=true;
-   else if(region.state!="verified_enclosed" && region.state!="transition")return CompletionStatus::ERROR;
+   if(region.state=="verified_unobservable") {
+    if(!proof_model.valid() || !region.observation_proof || !region.observation_proof->digest ||
+       !region.observation_proof->unknown_voxels || region.cells.empty())return CompletionStatus::ERROR;
+    verified_unobservable+=region.area;
+   }
+   if(region.state=="no_route" || region.state=="no_known_access" ||
+      region.state=="blocked_navigation" || region.state=="blocked_support")blocked=true;
+   else if(region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable")return CompletionStatus::ERROR;
   }
-  if(std::abs(total-remaining)>1e-4)return CompletionStatus::ERROR;
+  if(std::abs(total-remaining)>1e-4 || std::abs(verified_unobservable-unobservable)>1e-4)return CompletionStatus::ERROR;
   if(blocked)return CompletionStatus::BLOCKED;
   return remaining==0?CompletionStatus::VERIFIED_COMPLETE:CompletionStatus::VERIFIED_WITH_RESIDUALS;
  }
@@ -51,6 +84,7 @@ struct ResidualAudit {
   for(size_t i=0;i<regions.size();++i) {
    if(i) {s<<",";}
    s<<regions[i].id<<":"<<regions[i].area<<":"<<regions[i].state;
+   if(regions[i].observation_proof)s<<":"<<regions[i].observation_proof->digest;
   }return s.str();
  }
 };
@@ -120,11 +154,10 @@ inline ResidualLayout extractResidualLayout(
    }
   }
   std::sort(component.begin(),component.end());
-  ResidualRegion region;region.id=1469598103934665603ULL;region.area=component.size()*area;
+  ResidualRegion region;region.id=sortedRegionIdentity(component);region.area=component.size()*area;
   region.cells=component;
   std::vector<int> frontier;
   for(int i:component) {
-   region.id=(region.id^uint64_t(i))*1099511628211ULL;
    for(auto d:cardinal)if(valid(i%w+d.first,i/w+d.second) && reach[(i/w+d.second)*w+i%w+d.first]) {
     frontier.push_back(i);break;
    }
@@ -148,7 +181,8 @@ inline ResidualAudit auditResidualRegions(
  std::chrono::steady_clock::time_point deadline,
  const std::function<bool(int,int)> & transition_cell={},
  const std::function<int(int,int)> & runtime_cell={},
- const std::function<bool(const ResidualRegion &)> & reuse_occluded={}) {
+ const std::function<bool(const ResidualRegion &)> & reuse_occluded={},
+ const std::function<bool(const ResidualRegion &)> & enclosed={}) {
  ResidualAudit out;out.fingerprint=residualMapFingerprint(map);(void)excluded;
  const int w=map.getSizeX();
  const auto layout=extractResidualLayout(map,robot,boundary,margin,deadline,transition_cell,runtime_cell);
@@ -164,6 +198,9 @@ inline ResidualAudit auditResidualRegions(
   if(timed()){out.complete=false;return out;}
   if(item.stair) {
     region.state="transition";out.transition+=region.area;out.regions.push_back(region);continue;
+  }
+  if(enclosed && enclosed(region)) {
+    region.state="verified_enclosed";out.deferred+=region.area;out.regions.push_back(region);continue;
   }
   // Reuse only exact regional map dependencies from a previously complete 3D
   // occlusion audit. Runtime no-gain/deferred evidence is never a substitute.
@@ -231,7 +268,7 @@ inline void sealResidualAudit(ResidualAudit & audit,const PairedFloorMap & pair,
   for(int i:region.cells){auto p=grid.mapToWorld(i%grid.getSizeX(),i/grid.getSizeX());
    d.min_x=std::min(d.min_x,p.first);d.min_y=std::min(d.min_y,p.second);
    d.max_x=std::max(d.max_x,p.first);d.max_y=std::max(d.max_y,p.second);}
-  if(region.state!="occluded" && region.state!="verified_enclosed" && region.state!="transition") {
+  if(region.state!="occluded" && region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable") {
    double lo_x,lo_y,lo_z,hi_x,hi_y,hi_z;pair.tree->getMetricMin(lo_x,lo_y,lo_z);pair.tree->getMetricMax(hi_x,hi_y,hi_z);
    d.min_x=std::min(d.min_x,lo_x);d.min_y=std::min(d.min_y,lo_y);
    d.max_x=std::max(d.max_x,hi_x);d.max_y=std::max(d.max_y,hi_y);

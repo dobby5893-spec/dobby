@@ -150,12 +150,18 @@ private:
   double contact_probe_at_{-1},contact_request_at_{-1};
   void serviceResidualAudit();
   void serviceActiveResidual();
-  void cancelResidualNavigation(SpatialOutcome);
+  void cancelResidualNavigation(SpatialOutcome,const char * reason="");
+  const char * residual_cancel_reason_{""};
   void residualCloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr);
   bool residualScanAtTarget(int64_t);
   void activeResidualNavigationResult(int dispatch,int status);
   void beginResidualNav2Check(const SpatialAttempt & option,uint64_t region,const AuditMapEvidence & evidence);
-  void finishResidualAttempt(SpatialOutcome outcome);
+  void finishResidualAttempt(SpatialOutcome outcome,const char * reason="");
+  void dispatchResidualPath();
+  std::optional<nav_msgs::msg::Path> residual_path_;
+  geometry_msgs::msg::PoseStamped residual_requested_goal_;
+  const char * residual_scan_gate_{"await_baseline"};
+  const char * residual_wait_reason_{"await_path_result"};
   void considerResidualCompletion(const ResidualAudit &,const PairedFloorMap &,const octomap::OcTree *,double now);
   using ResidualCompute=nav2_msgs::action::ComputePathToPose;
   rclcpp_action::Client<ResidualCompute>::SharedPtr residual_compute_client_;
@@ -182,6 +188,10 @@ private:
   double active_clock_{-1};
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr transition_mask_sub_;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr transition_mask_;
+  std::shared_ptr<const PairedFloorMap> floor_space_source_;
+  std::shared_ptr<const std::vector<uint8_t>> floor_space_exclusions_;
+  void publishFloorSpaceExclusions(
+    const ResidualLayout &,const std::map<uint64_t,SpatialRegion> &,size_t);
 
   std::future<ResidualAudit> residual_audit_future_;
   std::optional<ResidualAudit> residual_audit_cache_;

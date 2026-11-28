@@ -100,6 +100,8 @@ struct AuditMapEvidence {
  MapVersion version;double floor_z{0},margin{0},start_x{0},start_y{0};
  uint64_t schema{0},unknowns{0};ExplorationBoundaryPolygon boundary;
  std::vector<MapDependency> dependencies;
+ // Candidate-only volume. Formal completion evidence always hashes full columns.
+ std::optional<std::pair<double,double>> spatial_band;
  bool present()const{return version.octomap_generation && version.floor_map_generation;}
  uint64_t stableDigest()const {
   auto h=schema;mapHashMix(h,unknowns);

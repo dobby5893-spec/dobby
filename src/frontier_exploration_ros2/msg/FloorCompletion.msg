@@ -17,6 +17,16 @@ uint8 completion_status
 float64 remaining_area
 float64 residual_area
 float64 transition_area
+float64 unobservable_area
+# Geometry of the collision model and sensor mount used by spatial witnesses.
+float64 proof_collision_radius
+float64 proof_cylinder_offset
+float64 proof_body_bottom
+float64 proof_body_height
+float64 proof_support_probe
+float64 proof_sensor_x
+float64 proof_sensor_y
+float64 proof_sensor_z
 uint32 region_count
 FloorRegionEvidence[] regions
 string map_producer

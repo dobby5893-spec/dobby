@@ -31,14 +31,17 @@ struct ActiveResidualNodeTestAccess {
   n.active_residual_.sync(layout,*p,{},0,.56);
  }
  static bool ready(FrontierExplorerNode & n){return n.residual_compute_client_->action_server_is_ready() && n.navigate_to_pose_client_->action_server_is_ready();}
- static void begin(FrontierExplorerNode & n) {
+ static void begin(FrontierExplorerNode & n,double requested_height_offset=0.) {
   auto id=n.active_residual_.regions.begin()->first;VisibilitySensor s;s.z=.2;
   auto plan=planSpatialRegion(*n.paired_floor_map_,n.active_residual_.regions.at(id),{.5,1.5,.21,0},n.surface_goal_config_,s,{},0,5,4,4,n.random_epoch_);
-  ASSERT_TRUE(plan.selected);auto selected=*plan.selected;auto evidence=plan.evidence;ASSERT_TRUE(n.active_residual_.apply(std::move(plan)));
+  ASSERT_TRUE(plan.selected);auto selected=*plan.selected;selected.pose.z+=requested_height_offset;auto evidence=plan.evidence;ASSERT_TRUE(n.active_residual_.apply(std::move(plan)));
   n.floor_cleanup_mode_=true;n.beginResidualNav2Check(selected,id,evidence);
  }
  static int phase(FrontierExplorerNode & n){return int(n.residual_phase_);}
- static SpatialOutcome outcome(FrontierExplorerNode & n){return n.active_residual_.regions.begin()->second.attempts.begin()->second.outcome;}
+ static SpatialOutcome outcome(FrontierExplorerNode & n) {
+  EXPECT_FALSE(n.active_residual_.history.empty());
+  return n.active_residual_.history.empty()?SpatialOutcome::Ready:n.active_residual_.history.back().attempt.outcome;
+ }
  static size_t noGainCount(FrontierExplorerNode & n) {
   size_t count=0;for(auto & r:n.active_residual_.regions)for(auto & a:r.second.attempts)count+=a.second.outcome==SpatialOutcome::ObservedNoGain;return count;
  }
@@ -100,6 +103,21 @@ struct ActiveResidualNodeTestAccess {
   return session;
  }
  static bool cleanup(FrontierExplorerNode & n){return n.floor_cleanup_mode_;}
+ static void changeOffRouteVoxel(FrontierExplorerNode & n) {
+  auto tree=std::make_shared<octomap::OcTree>(*n.surface_map_);
+  tree->updateNode(octomap::point3d(.55,.45,.35),true);
+  n.surface_map_=tree;
+ }
+ static void occupyUpperFloor(FrontierExplorerNode & n) {
+  auto tree=std::make_shared<octomap::OcTree>(*n.surface_map_);
+  tree->updateNode(octomap::point3d(.6,1.5,3.),true);
+  n.surface_map_=tree;
+ }
+ static void unpairHint(FrontierExplorerNode & n) {
+  auto hint=std::make_shared<nav_msgs::msg::OccupancyGrid>(*n.surface_hint_map_);
+  hint->data.front()=-1;n.surface_hint_map_=hint;
+ }
+ static bool pathAwaitingDispatch(FrontierExplorerNode & n){return n.residual_path_.has_value();}
  static void occupyLiveRoute(FrontierExplorerNode & n) {
   auto tree=std::make_shared<octomap::OcTree>(*n.surface_map_);
   tree->updateNode(octomap::point3d(.6,1.5,.35),true);
@@ -141,6 +159,7 @@ protected:
     auto result=std::make_shared<Compute::Result>();result->path.header.frame_id="map";
     geometry_msgs::msg::PoseStamped start;start.header=handle->get_goal()->goal.header;start.pose.position.x=x;start.pose.position.y=y;start.pose.orientation.w=1;
     result->path.poses={start,handle->get_goal()->goal};
+    if(snap_returned_height)result->path.poses.back().pose.position.z=0.;
     if(plan_ok)handle->succeed(result);else handle->abort(result);
    });
   nav=rclcpp_action::create_server<Nav>(server,"/navigate_to_pose",
@@ -165,7 +184,7 @@ protected:
  rclcpp::executors::SingleThreadedExecutor executor;
  rclcpp_action::Server<Nav>::SharedPtr nav;rclcpp_action::Server<Compute>::SharedPtr compute;
  std::shared_ptr<rclcpp_action::ServerGoalHandle<Nav>> held;
- bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
+ bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false,snap_returned_height=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
 };
 TEST_F(ActiveResidualNode, RealNav2PlanThenNavigationArrivalAndVoxelGain) {
  arrive();baseline();A::pose(*n,x,y);const auto stamp=A::lidar(*n);ASSERT_GT(stamp,0);A::map(*n,true,stamp);A::service(*n);
@@ -303,5 +322,31 @@ TEST_F(ActiveResidualNode, ObstacleAddedDuringNav2PlanningRejectsOldCandidate) {
 }
 TEST_F(ActiveResidualNode, PreArrivalSourceCannotEstablishBaseline) {
  arrive();A::replayBeforeArrival(*n);A::service(*n);EXPECT_EQ(A::phase(*n),3);
+}
+}
+
+namespace frontier_exploration_ros2 {
+TEST_F(ActiveResidualNode, AboveObservationVolumeDoesNotDiscardFloor3dResult) {
+ A::begin(*n);A::occupyUpperFloor(*n);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, ReturnedPathWaitsForSourcePairBeforeSendingNavigation) {
+ A::begin(*n);A::unpairHint(*n);
+ wait([&]{return A::pathAwaitingDispatch(*n);});
+ EXPECT_EQ(navigation_calls,0);
+ A::map(*n);A::service(*n);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
+}
+}
+
+namespace frontier_exploration_ros2 {
+TEST_F(ActiveResidualNode, RevalidationUsesTheSupportedPlannerTerminal) {
+ snap_returned_height=true;
+ A::begin(*n,.027);
+ A::changeOffRouteVoxel(*n);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
 }
 }

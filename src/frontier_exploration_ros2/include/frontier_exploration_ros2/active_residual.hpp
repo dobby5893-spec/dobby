@@ -4,12 +4,53 @@
 #include <set>
 #include <deque>
 namespace frontier_exploration_ros2 {
-inline bool spatialEvidenceCurrent(const AuditMapEvidence & e,const PairedFloorMap & pair,const octomap::OcTree * live) {
- // Candidate execution may tolerate changes to unrelated unknown inventory.
- // Formal handoff still uses mapEvidenceCurrent with the full inventory check.
- if(!mapEvidenceVersionCompatible(e,pair))return false;
- for(const auto & d:e.dependencies)if(!dependencyUnchanged(d,e,pair,live))return false;
- return true;
+inline void sealSpatialDependency(AuditMapEvidence & evidence,MapDependency dependency,
+ const PairedFloorMap & pair)
+{
+ const OccupancyGrid2d grid(pair.floor);
+ dependency.floor_hash=regionalFloorDigest(grid,dependency,auditReachability(grid,evidence));
+ const auto [bottom,top]=*evidence.spatial_band;
+ dependency.octomap_hash=observedVolumeDigest(*pair.tree,dependency,bottom,top);
+ evidence.dependencies.push_back(dependency);
+}
+inline const char * spatialVersionFailure(const AuditMapEvidence & evidence,const PairedFloorMap & pair)
+{
+ const auto & old=evidence.version;const auto & current=pair.version;
+ if(old.scope.task!=current.scope.task)return "task_mismatch";
+ if(!(old.scope==current.scope))return "session_or_producer_mismatch";
+ if(old.octomap_generation>current.octomap_generation || old.floor_map_generation>current.floor_map_generation)
+  return "map_generation_regression";
+ if((old.octomap_generation==current.octomap_generation && old.source_digest!=current.source_digest) ||
+    (old.floor_map_generation==current.floor_map_generation && old.floor_digest!=current.floor_digest))
+  return "map_source_mismatch";
+ if(evidence.schema!=floorSchemaDigest(*pair.floor) ||
+    std::abs(evidence.floor_z-pair.floor->info.origin.position.z)>1e-6)return "floor_schema_changed";
+ if(!mapEvidenceVersionCompatible(evidence,pair))return "incomplete_candidate_evidence";
+ return nullptr;
+}
+inline const char * spatialMapFailure(const AuditMapEvidence & evidence,const PairedFloorMap & pair,
+ const octomap::OcTree * live)
+{
+ if(const auto reason=spatialVersionFailure(evidence,pair))return reason;
+ if(!evidence.spatial_band) {
+  for(const auto & dependency:evidence.dependencies)if(!dependencyUnchanged(dependency,evidence,pair,live))
+    return "geometry_or_reachability_changed";
+  return nullptr;
+ }
+ const auto [bottom,top]=*evidence.spatial_band;
+ const OccupancyGrid2d grid(pair.floor);
+ const auto membership=auditReachability(grid,evidence);
+ for(const auto & dependency:evidence.dependencies) {
+  if(regionalFloorDigest(grid,dependency,membership)!=dependency.floor_hash)return "floor_reachability_changed";
+  if(!dependency.octomap_hash || observedVolumeDigest(*pair.tree,dependency,bottom,top)!=dependency.octomap_hash ||
+     (live && observedVolumeDigest(*live,dependency,bottom,top)!=dependency.octomap_hash))
+    return "relevant_geometry_changed";
+ }
+ return nullptr;
+}
+inline bool spatialEvidenceCurrent(const AuditMapEvidence & evidence,const PairedFloorMap & pair,const octomap::OcTree * live)
+{
+ return !spatialMapFailure(evidence,pair,live);
 }
 using ResidualPose=go2_surface_3d_planner::SurfacePoint;
 enum class SpatialOutcome {Ready,Occluded,OutsideFov,SupportUnverified,MapInsufficient,NoRoute,Timeout,
@@ -27,28 +68,52 @@ inline const char * spatialOutcomeName(SpatialOutcome s) {
 struct SpatialAttempt {
  int cell{-1};ResidualPose pose;SpatialOutcome outcome{SpatialOutcome::Timeout};
  std::vector<int> visible_cells;unsigned retries{0};uint64_t coverage_hash{0};size_t visible_count{0};
+ uint64_t observed_geometry{0};
+ double information_score{0},route_length{0};
+ std::vector<uint64_t> expected_voxels;
+ std::vector<uint64_t> changed_voxels;
+ MapVersion observation_version;
+ int64_t observation_source_stamp{0};
+ std::optional<geometry_msgs::msg::Pose> measured_sensor_pose;
+ MapDependency region_bounds;
+ uint64_t changed_digest{0};
+ std::string terminal_reason;
  size_t free_voxels{0},occupied_voxels{0};double free_area{0},occupied_area{0},union_area{0},volume{0};
  bool nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
 };
 struct SpatialRegion {
  ResidualRegion region;std::vector<int> frontier;
+ std::vector<ResidualRegion> verified_partitions;
+ bool checked_partitions{false};
+ size_t verifiedPartitionCells()const {
+  size_t count=0;for(const auto & part:verified_partitions)count+=part.cells.size();
+  return count;
+ }
  bool transition{false},enumerated{false},verified_enclosed{false};
  int cursor{0},scan_remaining{-1};
  double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},executions{0},round_progress{0};unsigned rounds{0};
+ ObservabilityModel proof_model;
+ uint64_t proof_geometry_digest{0};double proof_max_step{0};
  std::optional<std::pair<double,double>> route_origin;std::set<std::pair<int64_t,int64_t>> evaluated_origins;
  std::map<int,SpatialAttempt> attempts;
  std::vector<std::pair<int,SpatialOutcome>> rejected;unsigned retry_limit{4};
  bool schedulable(double budget)const {
-  if(transition || verified_enclosed || spent>=budget)return false;
+  if(transition || verified_enclosed || region.observation_proof ||
+     (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || (a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retry_limit))return true;
   return false;
  }
  std::string classification(double budget)const {
   if(transition)return "transition";
+  if(region.observation_proof)return "verified_unobservable";
   if(verified_enclosed)return "verified_enclosed";
   if(spent>=budget)return "verification_deferred";
-  if(!enumerated)return "actionable";
+  for(const auto & [cell,attempt]:attempts) {
+   (void)cell;
+   if(attempt.outcome==SpatialOutcome::Ready)return "actionable";
+  }
+  if(!enumerated)return "unverified";
   bool nav=false,support=false,map=false,fov=false,timeout=false,route=false,observed=false,hidden=false;
   for(const auto & entry:attempts) {
    switch(entry.second.outcome) {
@@ -71,8 +136,8 @@ struct SpatialRegion {
    hidden|=r.second==SpatialOutcome::Occluded;
   }
   if(timeout)return "verification_deferred";
-  if(nav)return "navigation_failed";
-  if(support)return "support_unverified";
+  if(nav)return "blocked_navigation";
+  if(support)return "blocked_support";
   if(map)return "map_insufficient";
   if(fov)return "outside_fov";
   if(observed)return "observed_no_gain";
@@ -82,7 +147,8 @@ struct SpatialRegion {
 };
 struct SpatialPlan {
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
- double elapsed{0};bool complete_input{true};std::optional<SpatialAttempt> selected;
+ double elapsed{0};bool complete_input{true};
+ std::string proof_reason;uint64_t proof_unknown_count{0},proof_tiles{0};std::optional<SpatialAttempt> selected;
 };
 // Incremental work keeps only compact regional evidence, never historical trees.
 class ActiveResidualBook {
@@ -92,13 +158,25 @@ public:
  std::deque<Visit> history;
  std::map<uint64_t,SpatialRegion> regions;
  void record(uint64_t region,SpatialAttempt attempt) {
-  attempt.visible_cells={};
+  static constexpr size_t coverage_limit=128;
+  if(attempt.visible_cells.size()>coverage_limit || !attempt.arrived || !attempt.fresh_cloud)
+   attempt.visible_cells={};
+  else std::sort(attempt.visible_cells.begin(),attempt.visible_cells.end());
+  if(attempt.expected_voxels.size()>512)attempt.expected_voxels={};
+  if(attempt.changed_voxels.size()>512)attempt.changed_voxels={};
   history.push_back({region,std::move(attempt)});
   if(history.size()>history_limit)history.pop_front();
  }
  std::vector<SpatialAttempt> recentVisits(double now,double cooldown)const {
   std::vector<SpatialAttempt> visits;
   for(const auto & v:history)if(v.attempt.arrived && now>=v.attempt.verified_at && now-v.attempt.verified_at<cooldown)
+   visits.push_back(v.attempt);
+  return visits;
+ }
+ std::vector<SpatialAttempt> completedVisits(double now,double cooldown)const {
+  auto visits=recentVisits(now,cooldown);
+  for(const auto & v:history)if(v.attempt.arrived && v.attempt.fresh_cloud && v.attempt.observed_geometry &&
+    now>=v.attempt.verified_at+cooldown && now>=v.attempt.verified_at)
    visits.push_back(v.attempt);
   return visits;
  }
@@ -111,10 +189,13 @@ public:
   }
  }
  uint64_t revision{0},last_region{0};
- void clear(){regions.clear();history.clear();schema_=0;++revision;last_region=0;}
+ void clear(){regions.clear();history.clear();schema_=0;scope_={};++revision;last_region=0;}
  void sync(const ResidualLayout & layout,const PairedFloorMap & pair,
-   const ExplorationBoundaryPolygon & boundary,double margin,double padding) {
-  const auto schema=floorSchemaDigest(*pair.floor);if(schema_ && schema_!=schema)clear();schema_=schema;
+   const ExplorationBoundaryPolygon & boundary,double margin,double padding,
+   double bottom_offset=-.4,double top_offset=1.2) {
+  const auto schema=floorSchemaDigest(*pair.floor);
+  if(schema_ && (schema_!=schema || !(scope_==pair.version.scope)))clear();
+  schema_=schema;scope_=pair.version.scope;
   std::set<uint64_t> alive;OccupancyGrid2d grid(*pair.floor);
   // Fixed map-frame origin for cache identity. Changing the robot's pose alone
   // does not erase completed spatial observations.
@@ -122,13 +203,26 @@ public:
   const std::vector<uint8_t> membership(grid.getSizeX()*grid.getSizeY(),0);
   for(const auto & w:layout.work) {
    auto d=dependency(w.region,grid,padding);auto h=regionalFloorDigest(grid,d,membership);
-   mapHashMix(h,regionalOctomapDigest(*pair.tree,d));mapHashMix(h,w.stair);
+   const double floor_z=pair.floor->info.origin.position.z;
+   mapHashMix(h,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));mapHashMix(h,w.stair);
    alive.insert(w.region.id);auto it=regions.find(w.region.id);
-   if(it==regions.end() || it->second.dependency_hash!=h) {
+   const bool checked=it!=regions.end() && (it->second.verified_enclosed ||
+     it->second.region.observation_proof || !it->second.verified_partitions.empty());
+   const bool proof_current=checked && it->second.proof_geometry_digest &&
+     it->second.proof_geometry_digest==proofRegionMapDigest(pair,w.region,it->second.proof_model,it->second.proof_max_step);
+   if(it==regions.end() || it->second.dependency_hash!=h || (checked && !proof_current)) {
     SpatialRegion r;r.region=w.region;r.frontier=w.frontier;r.transition=w.stair;r.dependency_hash=h;
     // Preserve the next position in the lattice. Revisit a full pass in
     // rotated order, since newly opened space may precede the old cursor.
-    if(it!=regions.end())r.cursor=it->second.cursor;
+    if(it!=regions.end()) {
+     r.cursor=it->second.cursor;
+     if(proof_current) {
+      r.verified_enclosed=it->second.verified_enclosed;r.region.observation_proof=it->second.region.observation_proof;
+      r.proof_geometry_digest=it->second.proof_geometry_digest;r.proof_model=it->second.proof_model;
+      r.proof_max_step=it->second.proof_max_step;
+      r.verified_partitions=it->second.verified_partitions;r.checked_partitions=it->second.checked_partitions;
+     }
+    }
     regions[w.region.id]=std::move(r);++revision;
    }else it->second.frontier=w.frontier;
   }
@@ -155,10 +249,10 @@ public:
  }
  void changedOrigin(double x,double y,double budget) {
   for(auto & item:regions) {
-   auto & r=item.second;if(!r.route_origin || r.verified_enclosed || r.transition || r.spent>=budget ||
+   auto & r=item.second;if(!r.route_origin || r.verified_enclosed || r.region.observation_proof || r.transition || r.spent>=budget ||
      std::hypot(x-r.route_origin->first,y-r.route_origin->second)<=.35)continue;
    const auto state=r.classification(budget);
-   if(state=="actionable")continue;
+   if(state=="actionable" || !r.enumerated)continue;
    const auto origin=std::make_pair(int64_t(std::floor(x/.35)),int64_t(std::floor(y/.35)));
    if(!r.evaluated_origins.insert(origin).second){r.route_origin=std::make_pair(x,y);continue;}
    r.round_progress=0;r.cursor=0;r.scan_remaining=-1;r.enumerated=false;r.rejected.clear();r.route_origin=std::make_pair(x,y);
@@ -178,7 +272,7 @@ public:
  std::optional<SpatialAttempt> best(uint64_t id)const {
   auto it=regions.find(id);if(it==regions.end())return {};std::optional<SpatialAttempt> selected;
   for(const auto & entry:it->second.attempts)if(entry.second.outcome==SpatialOutcome::Ready &&
-    (!selected || entry.second.visible_cells.size()>selected->visible_cells.size()))selected=entry.second;
+    (!selected || entry.second.information_score>selected->information_score))selected=entry.second;
   return selected;
  }
  bool apply(SpatialPlan plan) {
@@ -188,22 +282,56 @@ public:
  }
  ResidualAudit audit(double budget,std::pair<double,double> start)const {
   ResidualAudit a;a.start=start;
-  for(const auto & item:regions) {
-   auto r=item.second.region;r.state=item.second.classification(budget);a.regions.push_back(r);a.remaining+=r.area;
+  auto append=[&](ResidualRegion r,const ObservabilityModel & model) {
+   a.remaining+=r.area;
    if(r.state=="transition")a.transition+=r.area;
-   else if(r.state=="verified_enclosed" || r.state=="no_route" || r.state=="no_known_access")a.deferred+=r.area;
+   else if(r.state=="verified_unobservable") {
+    if(a.unobservable>0 && a.proof_model.values()!=model.values())a.complete=false;
+    a.proof_model=model;a.unobservable+=r.area;
+   }else if(r.state=="verified_enclosed" || r.state=="no_route" || r.state=="no_known_access" ||
+     r.state=="blocked_navigation" || r.state=="blocked_support")a.deferred+=r.area;
    else a.pending+=r.area;
+   a.regions.push_back(std::move(r));
+  };
+  for(const auto & item:regions) {
+   const auto & state=item.second;
+   auto r=state.region;r.state=state.classification(budget);
+   if(!state.verified_partitions.empty()) {
+    std::vector<int> proven;
+    for(const auto & part:state.verified_partitions) {
+     proven.insert(proven.end(),part.cells.begin(),part.cells.end());
+     append(part,state.proof_model);
+    }
+    std::sort(proven.begin(),proven.end());
+    const double cell_area=r.area/r.cells.size();
+    std::vector<int> unresolved;
+    std::set_difference(r.cells.begin(),r.cells.end(),proven.begin(),proven.end(),std::back_inserter(unresolved));
+    if(unresolved.empty())continue;
+    r.cells=std::move(unresolved);r.id=sortedRegionIdentity(r.cells);r.area=cell_area*r.cells.size();
+   }
+   append(std::move(r),state.proof_model);
   }return a;
  }
-private:uint64_t schema_{0};
+private:uint64_t schema_{0};MapScope scope_;
 };
 struct VoxelGain {
+ std::vector<uint64_t> changed_voxels;
+ uint64_t changed_digest{mapHashSeed()};
  size_t free_voxels{0},occupied_voxels{0};double free_area{0},occupied_area{0},union_area{0},volume{0};
  bool gained()const{return free_voxels+occupied_voxels>0;}
 };
 struct UnknownVoxelWindow {
  std::vector<octomap::OcTreeKey> keys;double resolution{0};bool complete{true};
 };
+octomap::point3d residualSensorOrigin(const ResidualPose &,const VisibilitySensor &);
+enum class RayOpportunity { Direct, UnknownPrefix, Blocked, OutsideFov, Unresolved };
+struct ObservationRay {RayOpportunity opportunity{RayOpportunity::Unresolved};std::optional<octomap::OcTreeKey> first_unknown;};
+ObservationRay traceObservationRay(
+ const octomap::OcTree &,const ResidualPose &,const octomap::point3d &,const VisibilitySensor &);
+bool hasObservationRay(const octomap::OcTree &,const ResidualPose &,std::pair<double,double>,
+ double,const VisibilitySensor &);
+uint64_t observationGeometryDigest(const PairedFloorMap &,const SpatialAttempt &,double,double);
+bool observationCoversCandidate(const PairedFloorMap &,const SpatialAttempt &,const SpatialAttempt &,double,double);
 bool knownFreeBodyFootprint(const OccupancyGrid2d &,const ResidualPose &,const go2_surface_3d_planner::SurfaceSearchConfig &,
  const ExplorationBoundaryPolygon & boundary={});
 UnknownVoxelWindow captureUnknownVoxels(const PairedFloorMap &,const ResidualRegion &,
@@ -211,7 +339,7 @@ UnknownVoxelWindow captureUnknownVoxels(const PairedFloorMap &,const ResidualReg
 VoxelGain measureVoxelGain(const UnknownVoxelWindow &,const octomap::OcTree &);
 bool observedClosedFence(const PairedFloorMap &,const ResidualRegion &,
  const go2_surface_3d_planner::SurfaceSearchConfig &,const VisibilitySensor &,
- std::chrono::steady_clock::time_point deadline);
+ std::chrono::steady_clock::time_point deadline,std::optional<octomap::point3d> sensor_origin={});
 SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,

@@ -20,6 +20,7 @@ struct VerifiedFloorCompletion {
  double floor_z{0},stamp{0},remaining{0},residual{0},transition{0};
  CompletionStatus status{CompletionStatus::INCOMPLETE};
  std::string records;
+ double unobservable{0};
 };
 // Dedicated authorization channel; historical v1-v4 remain diagnostic only.
 // This is not the future v5 session/map-generation protocol.

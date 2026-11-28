@@ -256,7 +256,7 @@ def generate_launch_description():
         DeclareLaunchArgument('mapping_rviz', default_value='true'),
         DeclareLaunchArgument('record_trial', default_value='true'),
         DeclareLaunchArgument('start_exploration', default_value='true'),
-        DeclareLaunchArgument('continuous_ground_floor', default_value='true'),
+        DeclareLaunchArgument('continuous_ground_floor', default_value='false'),
         DeclareLaunchArgument('resume', default_value='auto'),
         DeclareLaunchArgument('checkpoint_dir', default_value='/home/dobby/scan/checkpoints/current'),
         OpaqueFunction(function=launch_setup),

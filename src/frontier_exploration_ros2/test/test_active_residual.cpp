@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/msg/floor_map_snapshot.hpp"
+#include "frontier_exploration_ros2/floor_completion_v5.hpp"
 #include <future>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -37,7 +38,7 @@ TEST(ActiveResidual, MovingSpatialOriginCanRemoveOcclusion) {
  EXPECT_TRUE(auditCellVisible(tree,{3.5,1.5,0,0},{3,0},0,s));
 }
 TEST(ActiveResidual, LidarFovFailureIsNotOcclusionProof) {
- auto p=scene();auto r=region(*p);auto s=sensor();s.min_pitch=.5;s.max_pitch=.6;
+ auto p=scene();auto r=region(*p);auto s=sensor();s.min_pitch=1.5;s.max_pitch=1.56;
  SurfaceSearchConfig c;c.infer_flat_support=true;c.snap_radius=.15;
  auto plan=planSpatialRegion(*p,r,{.5,1.5,.21,0},c,s,{},0,5,4,4,1);
  EXPECT_FALSE(plan.selected);EXPECT_NE(plan.region.classification(180),"verified_enclosed");
@@ -96,7 +97,11 @@ TEST(ActiveResidual, ExplicitObservedFenceCanSupportResidualCompletion) {
  std::set<int> cells(r.region.cells.begin(),r.region.cells.end());
  for(int i:cells)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
   int j=i+dy*int(f->info.width)+dx;if(cells.count(j))continue;f->data[j]=100;
-  for(int z=0;z<10;++z)tree->updateNode(octomap::point3d((j%f->info.width+.5)*.1,(j/f->info.width+.5)*.1,(z+.5)*.1),true);
+  for(int z=-2;z<10;++z)tree->updateNode(octomap::point3d((j%f->info.width+.5)*.1,(j/f->info.width+.5)*.1,(z+.5)*.1),true);
+ }
+ for(int i:cells) {
+  tree->updateNode(octomap::point3d((i%f->info.width+.5)*.1,(i/f->info.width+.5)*.1,-.15),true);
+  tree->updateNode(octomap::point3d((i%f->info.width+.5)*.1,(i/f->info.width+.5)*.1,.75),true);
  }
  p->floor=f;p->tree=tree;EXPECT_TRUE(observedClosedFence(*p,r.region,SurfaceSearchConfig{},sensor(),Clock::now()+std::chrono::seconds(5)));
  ResidualAudit a;a.remaining=a.deferred=r.region.area;r.region.state="verified_enclosed";a.regions={r.region};EXPECT_EQ(a.status(),CompletionStatus::VERIFIED_WITH_RESIDUALS);
@@ -196,4 +201,216 @@ TEST(ActiveResidual, SplitAndMergeKeepFactsWithoutTransferringProof) {
  ASSERT_EQ(b.regions.size(),2u);for(const auto & r:b.regions)EXPECT_FALSE(r.second.verified_enclosed);
  ASSERT_EQ(b.history.size(),1u);l.work={original};b.sync(l,*p,{},0,.5);
  EXPECT_FALSE(b.regions.at(original.region.id).verified_enclosed);
+}
+
+namespace
+{
+enum class Chamber { Closed, OffsetAperture, StraightAperture, UnseenAperture, MissingOverhead };
+struct ChamberFixture
+{
+ std::shared_ptr<PairedFloorMap> pair;
+ int target;
+ ObservabilityModel model{.21,.10,.15,.48,.16,0,0,.31};
+};
+ChamberFixture chamber(Chamber type)
+{
+ auto pair=std::make_shared<PairedFloorMap>();
+ auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>();
+ floor->header.frame_id="map";floor->info.width=floor->info.height=40;
+ floor->info.resolution=.05f;floor->info.origin.position.x=floor->info.origin.position.y=-1;
+ floor->info.origin.orientation.w=1;floor->data.assign(1600,0);
+ const int target=20*40+20;
+ floor->data[target]=-1;
+ auto tree=std::make_shared<octomap::OcTree>(.05);
+ for(int x=-15;x<=15;++x)for(int y=-15;y<=15;++y)for(int z=-15;z<=17;++z) {
+  if(!x && !y && !z)continue;
+  const bool offset=type==Chamber::OffsetAperture &&
+    !z && ((!y && x>=0 && x<=8) || (x==8 && y>=0));
+  const bool straight=type==Chamber::StraightAperture && !z && !y && x>=0;
+  const bool unseen=type==Chamber::UnseenAperture && !z && !y && x>=0;
+  const bool overhead=type==Chamber::MissingOverhead && !x && !y && z>=0;
+  if(unseen || overhead)continue;
+  tree->updateNode(octomap::point3d((x+.5f)*.05f,(y+.5f)*.05f,(z+.5f)*.05f),!offset && !straight);
+ }
+ pair->floor=floor;pair->tree=tree;pair->version={1,1,1,floorDigest(*floor)};
+ return {pair,target};
+}
+}
+
+TEST(ObservabilityProof, FreeConnectedInteriorCanBeEnclosedButAperturesStayOpen)
+{
+ auto closed=chamber(Chamber::Closed);
+ auto tree=std::make_shared<octomap::OcTree>(*closed.pair->tree);
+ tree->setNodeValue(octomap::point3d(.075,.025,.025),-2.);
+ closed.pair->tree=tree;
+ EXPECT_TRUE(observedClosedVolume(*closed.pair,{closed.target},.16,.48,.24,.12,Clock::now()+std::chrono::seconds(2)));
+ EXPECT_FALSE(observedClosedVolume(*closed.pair,{closed.target},.16,.48,.24,.12,
+   Clock::now()+std::chrono::seconds(2),octomap::point3d(.075,.025,.025)));
+ for(auto type:{Chamber::OffsetAperture,Chamber::StraightAperture,Chamber::UnseenAperture,Chamber::MissingOverhead}) {
+  auto open=chamber(type);
+  EXPECT_FALSE(observedClosedVolume(*open.pair,{open.target},.16,.48,.24,.12,Clock::now()+std::chrono::seconds(2)));
+ }
+}
+
+TEST(ObservabilityProof, OffsetApertureBlocksAllRaysWithoutAssumingItIsSolid)
+{
+ auto fixture=chamber(Chamber::OffsetAperture);
+ const auto result=verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2));
+ ASSERT_TRUE(result.proof) << result.reason;
+ EXPECT_EQ(result.unknown_voxels,1u);
+ EXPECT_GT(result.tested_tiles,0u);
+ const auto * aperture=fixture.pair->tree->search(.425,.525,.025);
+ ASSERT_NE(aperture,nullptr);
+ EXPECT_FALSE(fixture.pair->tree->isNodeOccupied(aperture));
+ EXPECT_LT(fixture.pair->floor->data[fixture.target],0);
+}
+
+TEST(ObservabilityProof, UnknownPassageAndNarrowDirectRayCannotAuthorizeCompletion)
+{
+ for(auto type:{Chamber::StraightAperture,Chamber::UnseenAperture,Chamber::MissingOverhead}) {
+  auto fixture=chamber(type);
+  const auto result=verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2));
+  EXPECT_FALSE(result.proof) << result.reason;
+ }
+ auto fixture=chamber(Chamber::OffsetAperture);
+ EXPECT_FALSE(verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()).proof);
+ auto unreachable=scene();
+ EXPECT_FALSE(verifyUnobservableVolume(*unreachable,region(*unreachable).region.cells,fixture.model,
+   Clock::now()+std::chrono::seconds(1)).proof);
+}
+
+TEST(ObservabilityProof, ImpossibleStanceDoesNotExcludeExternalLineOfSight)
+{
+ auto fixture=chamber(Chamber::StraightAperture);
+ octomap::OcTreeKey target;
+ ASSERT_TRUE(fixture.pair->tree->coordToKeyChecked(.025,.025,.025,target));
+ EXPECT_TRUE(impossibleSensorTile(*fixture.pair->tree,{target[0],target[1],target[2]},fixture.model));
+ EXPECT_FALSE(verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2)).proof);
+}
+
+TEST(ObservabilityProof, V5WitnessMustReproduceAndRetainResiduals)
+{
+ auto fixture=chamber(Chamber::OffsetAperture);
+ const auto result=verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(1));
+ ASSERT_TRUE(result.proof) << result.reason;
+ msg::FloorCompletion message;
+ message.safe_start=message.complete_views=message.complete_routes=true;
+ message.stable_samples=3;message.stable_seconds=10;
+ message.completion_status=message.VERIFIED_WITH_RESIDUALS;
+ message.region_count=1;
+ message.remaining_area=message.unobservable_area=.0025;
+ message.proof_collision_radius=fixture.model.collision_radius;
+ message.proof_cylinder_offset=fixture.model.cylinder_offset;
+ message.proof_body_bottom=fixture.model.body_bottom;
+ message.proof_body_height=fixture.model.body_height;
+ message.proof_support_probe=fixture.model.support_probe;
+ message.proof_sensor_z=fixture.model.sensor_z;
+ msg::FloorRegionEvidence evidence;
+ evidence.classification=evidence.VERIFIED_UNOBSERVABLE;
+ evidence.area=.0025;evidence.floor_cells={uint32_t(fixture.target)};
+ evidence.region_id=mapHashSeed();mapHashMix(evidence.region_id,fixture.target);
+ evidence.dependency_id=evidence.region_id;
+ msg::FloorMapDependency dependency;dependency.region_id=evidence.region_id;
+ dependency.min_x=dependency.min_y=-2.;dependency.max_x=dependency.max_y=2.;
+ message.dependencies.push_back(dependency);
+ evidence.unknown_voxels=result.proof->unknown_voxels;
+ evidence.tested_tiles=result.proof->tested_tiles;evidence.witness_digest=result.proof->digest;
+ message.regions.push_back(evidence);
+ ASSERT_TRUE(verifyFloorCompletion(message));
+ EXPECT_TRUE(completionObservabilityCurrent(message,*fixture.pair,fixture.model,Clock::now()+std::chrono::seconds(1)));
+ message.regions[0].witness_digest++;
+ EXPECT_FALSE(completionObservabilityCurrent(message,*fixture.pair,fixture.model,Clock::now()+std::chrono::seconds(1)));
+ message.regions[0].witness_digest=evidence.witness_digest;
+ auto other=chamber(Chamber::StraightAperture);
+ EXPECT_FALSE(completionObservabilityCurrent(message,*other.pair,fixture.model,Clock::now()+std::chrono::seconds(1)));
+ message.regions[0].floor_cells.clear();
+ EXPECT_FALSE(verifyFloorCompletion(message));
+}
+
+TEST(ActiveResidual, FirstUnknownPrecedesOccupiedBlocker)
+{
+ octomap::OcTree tree(.1);
+ for(int x:{0,1,3,4,5})tree.updateNode(octomap::point3d((x+.5)*.1,.05,.05),x==3);
+ VisibilitySensor optics=sensor();optics.z=0;
+ auto initial=traceObservationRay(tree,{.05,.05,.05,0},{.65,.05,.05},optics);
+ ASSERT_EQ(initial.opportunity,RayOpportunity::UnknownPrefix);
+ ASSERT_TRUE(initial.first_unknown);
+ EXPECT_NEAR(tree.keyToCoord(*initial.first_unknown).x(),.25,.01);
+ tree.updateNode(octomap::point3d(.25,.05,.05),false);
+ EXPECT_EQ(traceObservationRay(tree,{.05,.05,.05,0},{.65,.05,.05},optics).opportunity,RayOpportunity::Blocked);
+}
+
+TEST(ActiveResidual, ObservationBandIgnoresUnrelatedHeightButNotMotionObstacle)
+{
+ auto pair=scene();
+ auto evidence=beginMapEvidence(*pair,.5,1.5);
+ evidence.spatial_band=std::make_pair(-.2,1.0);
+ sealSpatialDependency(evidence,{0,0,0,5,3,0,0},*pair);
+ auto live=std::make_shared<octomap::OcTree>(*pair->tree);
+ live->updateNode(octomap::point3d(2.,1.,3.0),true);
+ EXPECT_TRUE(spatialEvidenceCurrent(evidence,*pair,live.get()));
+ live->updateNode(octomap::point3d(2.,1.,.35),true);
+ EXPECT_FALSE(spatialEvidenceCurrent(evidence,*pair,live.get()));
+}
+
+TEST(ActiveResidual, NearVisitCanBeReusedAcrossRegionIdsUntilGeometryChanges)
+{
+ auto pair=scene();
+ SpatialAttempt visit;
+ auto cells=region(*pair).region.cells;
+ visit.pose={3.2,1.5,0,0};visit.arrived=visit.fresh_cloud=true;
+ visit.outcome=SpatialOutcome::ObservedNoGain;visit.visible_cells=cells;visit.expected_voxels={5,9};
+ visit.observed_geometry=observationGeometryDigest(*pair,visit,.16,.55);
+ ASSERT_NE(visit.observed_geometry,0u);
+ auto candidate=visit;candidate.pose.x+=.04;candidate.visible_cells.pop_back();candidate.expected_voxels={5};
+ EXPECT_TRUE(observationCoversCandidate(*pair,visit,candidate,.16,.55));
+ candidate.expected_voxels={7};
+ EXPECT_FALSE(observationCoversCandidate(*pair,visit,candidate,.16,.55));
+ candidate.expected_voxels={5};
+ auto updated=std::make_shared<octomap::OcTree>(*pair->tree);
+ updated->updateNode(octomap::point3d(3.4,1.5,.35),true);pair->tree=updated;
+ EXPECT_FALSE(observationCoversCandidate(*pair,visit,candidate,.16,.55));
+}
+
+TEST(ObservabilityProof, PartialCertificateCannotCompleteTheUnprovenRemainder)
+{
+ auto pair=scene();
+ auto target=region(*pair);ASSERT_EQ(target.region.cells.size(),2u);
+ ResidualRegion part;
+ part.cells={target.region.cells.front()};part.id=sortedRegionIdentity(part.cells);
+ part.area=target.region.area/2;part.state="verified_enclosed";
+ target.verified_partitions={part};
+ ActiveResidualBook book;book.regions[target.region.id]=target;
+ const auto result=book.audit(180,{.5,1.5});
+ ASSERT_EQ(result.regions.size(),2u);
+ EXPECT_NEAR(result.remaining,target.region.area,1e-8);
+ EXPECT_NEAR(result.pending,part.area,1e-8);
+ EXPECT_FALSE(result.handoff());
+ EXPECT_TRUE(book.next(180).has_value());
+}
+
+TEST(ObservabilityProof, ObservedDropOrStairTreadDoesNotExcludeUnknownSpaceBelow)
+{
+ auto p=scene();
+ auto tree=std::make_shared<octomap::OcTree>(*p->tree);
+ for(int x=31;x<=38;++x)for(int y=12;y<=19;++y) {
+  const auto tread=octomap::point3d((x+.5)*.1,(y+.5)*.1,.75+(.1*(x-31)));
+  tree->updateNode(tread,true);
+ }
+ p->tree=tree;
+ ObservabilityModel optics{.21,.10,.15,.48,.16,0,0,.24};
+ EXPECT_FALSE(verifyUnobservableVolume(*p,region(*p).region.cells,optics,Clock::now()+std::chrono::seconds(2)).proof);
+ EXPECT_FALSE(observedClosedVolume(*p,region(*p).region.cells,.16,.48,.24,.12,Clock::now()+std::chrono::seconds(2)));
+}
+
+TEST(ObservabilityProof, ModelAndMapScopeChangesInvalidateWitness)
+{
+ auto fixture=chamber(Chamber::OffsetAperture);
+ const auto proof=verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2));
+ ASSERT_TRUE(proof.proof);
+ const auto old=*fixture.pair;
+ fixture.pair->version.scope.session="fresh-floor";
+ EXPECT_FALSE(floorSpaceEvidenceCurrent(old,*fixture.pair));
+ fixture.model.collision_radius=.06;
+ EXPECT_FALSE(verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2)).proof);
 }

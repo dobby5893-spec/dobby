@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "frontier_exploration_ros2/exploration_boundary.hpp"
 #include "frontier_exploration_ros2/frontier_types.hpp"
 #include <set>
@@ -19,7 +20,8 @@ public:
  unsigned minimum_attempts{4};
  void observe(double now,const OccupancyGrid2d & map,
    const ExplorationBoundaryPolygon & boundary,double margin,
-   std::optional<std::pair<double,double>> robot=std::nullopt) {
+   std::optional<std::pair<double,double>> robot=std::nullopt,
+   const std::function<bool(int,int)> & proven={}) {
    const double floor=map.map().info.origin.position.z;
    const double resolution=map.map().info.resolution;
    if(!initialized_ || now<clock_ || std::abs(floor-floor_)>.5 ||
@@ -66,7 +68,15 @@ public:
      if(map.worldToMapNoThrow(robot->first,robot->second,x,y))robot_index=y*width_+x;
    }
    std::map<int,Closed> current;
-   for(int start=0;start<width_*height_;++start) {
+   // In managed exploration only explicit snapshot-bound 3D proof can remove
+   // cells from the same inventory used by Frontier and residual auditing.
+   if(proven) {
+     for(int i=0;i<width_*height_;++i) {
+       if(inside[i] && map.getCost(i%width_,i/width_)<0 && proven(i%width_,i/width_)) {
+         excluded_[i]=1;++excluded;
+       }
+     }
+   } else for(int start=0;start<width_*height_;++start) {
      if(seen[start] || !inside[start] || map.getCost(start%width_,start/width_)>=65)continue;
      std::vector<int> cells{start};seen[start]=1;bool sealed=true,has_free=false;size_t component_unknown=0;
      for(size_t head=0;head<cells.size();++head) {

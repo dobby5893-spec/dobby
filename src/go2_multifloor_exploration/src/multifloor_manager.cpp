@@ -86,6 +86,7 @@ public:
   map_frame_=declare_parameter<std::string>("map_frame","map");
   body_frame_=declare_parameter<std::string>("robot_base_frame","base_link");
   feet_frame_=declare_parameter<std::string>("robot_footprint_frame","base_footprint");
+  proof_sensor_frame_=declare_parameter<std::string>("viewpoint_sensor_frame","livox_frame");
   floor_planner_=declare_parameter<std::string>("floor_planner_id","Floor3D");
   stair_planner_=declare_parameter<std::string>("stair_planner_id","Stair3D");
   controller_=declare_parameter<std::string>("controller_id","FollowPath");
@@ -273,7 +274,9 @@ private:
   return message.report_id==original.report_id && message.sequence==original.sequence &&
    message.completion_status==original.completion_status &&
    message.remaining_area==original.remaining_area && message.residual_area==original.residual_area &&
-   message.transition_area==original.transition_area && message.regions==original.regions &&
+   message.transition_area==original.transition_area && message.unobservable_area==original.unobservable_area &&
+   maps::completionObservabilityModel(message).values()==maps::completionObservabilityModel(original).values() &&
+   message.regions==original.regions &&
    message.transition_digest==original.transition_digest && message.runtime_digest==original.runtime_digest &&
    evidence.floor_z==old.floor_z && evidence.schema==old.schema && evidence.unknowns==old.unknowns &&
    evidence.margin==old.margin && evidence.boundary==old.boundary &&
@@ -281,6 +284,19 @@ private:
    message.dependencies==original.dependencies &&
    evidence.version.octomap_generation>=old.version.octomap_generation &&
    evidence.version.floor_map_generation>=old.version.floor_map_generation;
+ }
+ std::optional<maps::ObservabilityModel> currentObservabilityModel() const {
+  try {
+   const auto mount=tf_->lookupTransform(feet_frame_,proof_sensor_frame_,tf2::TimePointZero);
+   const auto & offset=mount.transform.translation;
+   return maps::ObservabilityModel{cfg_.collision_radius,cfg_.cylinder_offset,cfg_.body_bottom,
+     cfg_.body_height,cfg_.support_probe_depth,offset.x,offset.y,offset.z};
+  }catch(const tf2::TransformException &){return {};}
+ }
+ bool completionModelMatches(const Completion & message) const {
+  if(!message.unobservable_area)return true;
+  const auto model=currentObservabilityModel();
+  return model && model->values()==maps::completionObservabilityModel(message).values();
  }
  void acceptFloorCompletion(const Completion & message) {
   if(clock_rewound_.load() || session_.phase==Session::CLOSED ||
@@ -319,6 +335,16 @@ private:
     !maps::mapEvidenceCurrent(*evidence,*paired_floor_map_,liveAuditTree()) ||
     !maps::pairedSourceCaughtUp(*paired_floor_map_,liveAuditTree()) ||
     ((!refresh || !pending_handoff_) && !safeStandingPose(*measured)))return;
+  if(message.unobservable_area>0) {
+   const auto model=currentObservabilityModel();
+   if(!model || model->values()!=maps::completionObservabilityModel(message).values() ||
+      ((!refresh || !pending_handoff_) && !maps::completionObservabilityCurrent(message,
+        *paired_floor_map_,*model,std::chrono::steady_clock::now()+std::chrono::milliseconds(600)))) {
+    RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Unobservable residual witness could not be reproduced on the current floor map");
+    return;
+   }
+  }
+
 
   if(refresh && pending_handoff_) {
    pending_handoff_->report=*report;
@@ -355,7 +381,7 @@ private:
   const bool time_valid=!clock_rewound_.load() && pending_handoff_ && (closing_started_at_<0 ?
     reportFresh(pending_handoff_->report) :
     sim()>=closing_started_at_ && sim()-closing_started_at_<=rpc_timeout_);
-  return time_valid && pairedInputsReady() &&
+  return time_valid && pairedInputsReady() && completionModelMatches(pending_handoff_->message) &&
    maps::completionIdentity(pending_handoff_->message,session_,now().nanoseconds()) &&
    participantCurrent(explorer_) && participantCurrent(slice_) &&
    maps::mapEvidenceCurrent(pending_handoff_->evidence,*paired_floor_map_,liveAuditTree());
@@ -1029,6 +1055,7 @@ private:
  std::optional<SurfacePoint> progress_pose_;std::optional<StairCandidate> selected_;std::future<SearchResult> search_;
  std::shared_ptr<const octomap::OcTree> map_;rclcpp::Time map_stamp_{0,0,RCL_ROS_TIME},last_segment_map_{0,0,RCL_ROS_TIME};
  std::chrono::steady_clock::time_point rpc_deadline_;
+ std::string proof_sensor_frame_;
  std::shared_ptr<tf2_ros::Buffer> tf_;std::shared_ptr<tf2_ros::TransformListener> listener_;
  std::shared_ptr<rclcpp::AsyncParametersClient> gait_;
  rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr map_sub_;
