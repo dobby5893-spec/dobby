@@ -5,6 +5,7 @@
 #include "frontier_exploration_ros2/map_consistency.hpp"
 #include "frontier_exploration_ros2/floor_completion.hpp"
 #include "frontier_exploration_ros2/floor_space_evidence.hpp"
+#include "frontier_exploration_ros2/floor_ingress.hpp"
 #include "frontier_exploration_ros2/observability_proof.hpp"
 #include <queue>
 #include <sstream>
@@ -49,6 +50,7 @@ struct ResidualAudit {
  double remaining{0},closed{0},deferred{0},pending{0},transition{0},unobservable{0};
  uint64_t transition_hash{0},runtime_hash{0};
  ObservabilityModel proof_model;
+ std::optional<FloorIngressModel> ingress_model;
  double verification_deferred{0};
  size_t sites{0};std::vector<ResidualRegion> regions;
  std::optional<std::pair<double,double>> reference,view;
@@ -63,6 +65,8 @@ struct ResidualAudit {
    if(region.state=="verification_deferred" || region.state=="observed_no_gain" ||
       region.state=="undetermined" || region.state=="unverified" || region.state=="actionable" || region.state=="occluded" ||
       region.state=="support_unverified" || region.state=="map_insufficient" || region.state=="outside_fov" || region.state=="navigation_failed")return CompletionStatus::INCOMPLETE;
+   if(region.state=="verified_inaccessible" &&
+      (!ingress_model || !ingress_model->valid() || region.cells.empty()))return CompletionStatus::ERROR;
    if(region.state=="verified_unobservable") {
     if(!proof_model.valid() || !region.observation_proof || !region.observation_proof->digest ||
        !region.observation_proof->unknown_voxels || region.cells.empty())return CompletionStatus::ERROR;
@@ -70,7 +74,8 @@ struct ResidualAudit {
    }
    if(region.state=="no_route" || region.state=="no_known_access" ||
       region.state=="blocked_navigation" || region.state=="blocked_support")blocked=true;
-   else if(region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable")return CompletionStatus::ERROR;
+   else if(region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable" &&
+      region.state!="verified_inaccessible")return CompletionStatus::ERROR;
   }
   if(std::abs(total-remaining)>1e-4 || std::abs(verified_unobservable-unobservable)>1e-4)return CompletionStatus::ERROR;
   if(blocked)return CompletionStatus::BLOCKED;
@@ -167,6 +172,38 @@ inline ResidualLayout extractResidualLayout(
  }
  out.reachable=std::move(queue);return out;
 }
+// Keep the raw 2D unknown inventory intact. Observations target possible
+// entrances along its boundary; interior targets are only a legacy fallback.
+inline void classifyResidualIngress(ResidualLayout & layout,const OccupancyGrid2d & grid,
+ const FloorIngress & ingress)
+{
+ const int width=grid.getSizeX(),height=grid.getSizeY();
+ for(auto & work:layout.work) {
+  if(work.stair)continue;
+  if(ingress.excludes(work.region.cells)) {
+   work.region.state="verified_inaccessible";
+   work.frontier.clear();
+   continue;
+  }
+  work.frontier.clear();
+  for(int cell:work.region.cells) {
+   if(ingress.complete && !ingress.possible[cell])continue;
+   const int x=cell%width,y=cell/width;
+   for(const auto & [dx,dy]:std::array<std::pair<int,int>,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+    const int nx=x+dx,ny=y+dy;
+    if(nx<0 || nx>=width || ny<0 || ny>=height || grid.getCost(nx,ny)<0)continue;
+    const int neighbour=ny*width+nx;
+    // An unconfirmed projection (e.g. a return above the body) remains a
+    // potential entrance until observed geometry actually rules it out.
+    if(!ingress.complete || ingress.possible[neighbour]) {
+     work.frontier.push_back(cell);
+     break;
+    }
+   }
+  }
+ }
+}
+
 // Audit is exhaustive over the currently known-free floor-grid observation
 // lattice and its connected boundary cells. It is a current-capability report,
 // never proof that raw unknowns are occupied or permanently unreachable.
@@ -182,11 +219,15 @@ inline ResidualAudit auditResidualRegions(
  const std::function<bool(int,int)> & transition_cell={},
  const std::function<int(int,int)> & runtime_cell={},
  const std::function<bool(const ResidualRegion &)> & reuse_occluded={},
- const std::function<bool(const ResidualRegion &)> & enclosed={}) {
+ const std::function<bool(const ResidualRegion &)> & enclosed={},
+ const FloorIngress * ingress=nullptr,const FloorIngressModel * ingress_model=nullptr) {
  ResidualAudit out;out.fingerprint=residualMapFingerprint(map);(void)excluded;
  const int w=map.getSizeX();
- const auto layout=extractResidualLayout(map,robot,boundary,margin,deadline,transition_cell,runtime_cell);
+ auto layout=extractResidualLayout(map,robot,boundary,margin,deadline,transition_cell,runtime_cell);
  out.remaining=layout.remaining;if(!layout.complete){out.complete=false;return out;}
+ if(ingress && ingress_model) {
+  classifyResidualIngress(layout,map,*ingress);out.ingress_model=*ingress_model;
+ }
  auto work=layout.work;
  const auto & queue=layout.reachable;
  auto timed=[&](){return std::chrono::steady_clock::now()>=deadline;};
@@ -199,12 +240,15 @@ inline ResidualAudit auditResidualRegions(
   if(item.stair) {
     region.state="transition";out.transition+=region.area;out.regions.push_back(region);continue;
   }
-  if(enclosed && enclosed(region)) {
+  if(region.state=="verified_inaccessible") {
+   out.deferred+=region.area;out.regions.push_back(region);continue;
+  }
+  if(!ingress && enclosed && enclosed(region)) {
     region.state="verified_enclosed";out.deferred+=region.area;out.regions.push_back(region);continue;
   }
   // Reuse only exact regional map dependencies from a previously complete 3D
   // occlusion audit. Runtime no-gain/deferred evidence is never a substitute.
-  if(reuse_occluded && reuse_occluded(region)) {
+  if(!ingress && reuse_occluded && reuse_occluded(region)) {
     region.state="occluded";out.deferred+=region.area;out.regions.push_back(region);++out.reused_regions;continue;
   }
   // Runtime evidence never skips visibility/support/route validation.
@@ -268,7 +312,7 @@ inline void sealResidualAudit(ResidualAudit & audit,const PairedFloorMap & pair,
   for(int i:region.cells){auto p=grid.mapToWorld(i%grid.getSizeX(),i/grid.getSizeX());
    d.min_x=std::min(d.min_x,p.first);d.min_y=std::min(d.min_y,p.second);
    d.max_x=std::max(d.max_x,p.first);d.max_y=std::max(d.max_y,p.second);}
-  if(region.state!="occluded" && region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable") {
+  if(region.state!="occluded" && region.state!="verified_enclosed" && region.state!="transition" && region.state!="verified_unobservable" && region.state!="verified_inaccessible") {
    double lo_x,lo_y,lo_z,hi_x,hi_y,hi_z;pair.tree->getMetricMin(lo_x,lo_y,lo_z);pair.tree->getMetricMax(hi_x,hi_y,hi_z);
    d.min_x=std::min(d.min_x,lo_x);d.min_y=std::min(d.min_y,lo_y);
    d.max_x=std::max(d.max_x,hi_x);d.max_y=std::max(d.max_y,hi_y);

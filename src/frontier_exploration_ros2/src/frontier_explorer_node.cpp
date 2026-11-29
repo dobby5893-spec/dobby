@@ -718,7 +718,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
       work|=state.schedulable(params_.floor_cleanup_budget_s) ||
         (state.retry_visited_at>0 && state.retry_visited_at<=get_clock()->now().seconds());
     }
-    if(work)floor_cleanup_mode_=true;
+    if(work) {floor_cleanup_mode_=true;entrance_search_requested_=true;}
     return work;
   };
   callbacks.request_floor_completion_audit=[this]() {floor_cleanup_mode_=true;};
@@ -1368,7 +1368,9 @@ void FrontierExplorerNode::floorSessionHeartbeat()
     paired_floor_map_->version.floor_map_generation != completion_checked_generation_) {
     completion_checked_generation_ = paired_floor_map_->version.floor_map_generation;
     const auto live = surface_map_time_s_ >= paired_floor_map_->source_stamp ? surface_map_.get() : nullptr;
-    if (!mapEvidenceCurrent(*current_completion_evidence_, *paired_floor_map_, live))
+    if (!mapEvidenceCurrent(*current_completion_evidence_, *paired_floor_map_, live) ||
+      !completionIngressCurrent(*current_floor_completion_,*paired_floor_map_,floorIngressModel(surface_goal_config_),
+        std::chrono::steady_clock::now()+std::chrono::milliseconds(600)))
       revokeFloorCompletion("new snapshot invalidated completion evidence");
   }
   if (current_floor_completion_ && floor_session_.phase == msg::FloorSession::ACTIVE &&
@@ -2089,6 +2091,8 @@ void FrontierExplorerNode::serviceResidualAudit()
   AuditRouteCache routes;
   const go2_surface_3d_planner::SurfacePoint origin{pose.position.x,pose.position.y,
     pose.position.z-config.support_reference_height,yaw};
+  const auto ingress_model=floorIngressModel(config);
+  const auto ingress=inspectFloorIngress(*pair,{pose.position.x,pose.position.y},ingress_model,deadline);
   auto result=auditResidualRegions(grid,{pose.position.x,pose.position.y},boundary,margin,
     [&](int x,int y){return bool(excluded[y*grid.getSizeX()+x]);},
     [&](auto view,auto target){return auditAdmissibleView(*tree,config,view,target,hint->info.origin.position.z,sensor,deadline,origin,&routes,std::min(4.,std::max(.5,budget/10.)));},deadline,
@@ -2097,9 +2101,7 @@ void FrontierExplorerNode::serviceResidualAudit()
     [&](const ResidualRegion & region){
       return previous && canReuseOccludedRegion(*previous,region,*pair,pose.position.x,pose.position.y,
         support_context,transition_hash,runtime_hash);
-    },[&](const ResidualRegion & region) {
-      return observedClosedFence(*pair,region,config,sensor,deadline,residualSensorOrigin(origin,sensor));
-    });
+    },{},&ingress,&ingress_model);
   result.start={pose.position.x,pose.position.y};result.support_context=support_context;
   const double padding=config.snap_radius+config.collision_radius+std::abs(config.cylinder_offset)+
     std::hypot(sensor.x,sensor.y)+grid.map().info.resolution;
@@ -2112,6 +2114,13 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
  const PairedFloorMap & pair,const octomap::OcTree * live,double now)
 {
  const auto hint=pair.floor;
+  if(!core_ || core_->goal_in_progress || !core_->pending_frontier_sequence.empty() ||
+     residual_phase_!=ResidualPhase::Idle || residual_compute_handle_ ||
+     (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending())) {
+    residual_audit_stability_.reset();
+    revokeFloorCompletion("exploration task pending");
+    return;
+  }
   int64_t stamp=int64_t(hint->header.stamp.sec)*1000000000LL+hint->header.stamp.nanosec;
   RCLCPP_INFO(get_logger(),"Floor completion assessment: %s",completionStatusName(result.status()));
   bool stable=residual_audit_stability_.observe(result,now,stamp);
@@ -2138,7 +2147,7 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
 
     std::ostringstream report;report<<std::setprecision(10);
     report<<"v4;floor_z="<<hint->info.origin.position.z<<";stamp="<<now
-      <<";reason=region_observability_audit;remaining_unknown_area="<<result.remaining
+      <<";reason=region_ingress_audit;remaining_unknown_area="<<result.remaining
       <<";actionable_unknown_area=0;excluded_unknown_area="<<result.closed
       <<";deferred_unknown_area="<<result.deferred<<";transition_unknown_area="<<result.transition<<";unresolved_unknown_area=0"
       <<";scope=per_region_current_floor;region_count="<<result.regions.size()
@@ -2196,6 +2205,16 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
       v5.proof_sensor_x = result.proof_model.sensor_x;
       v5.proof_sensor_y = result.proof_model.sensor_y;
       v5.proof_sensor_z = result.proof_model.sensor_z;
+      if(result.ingress_model && std::any_of(result.regions.begin(),result.regions.end(),
+        [](const auto & region){return region.state=="verified_inaccessible";})) {
+        const auto & model=*result.ingress_model;
+        v5.ingress_radius=model.radius;
+        v5.ingress_offset=model.offset;
+        v5.ingress_bottom=model.bottom;
+        v5.ingress_height=model.height;
+        v5.ingress_step=model.step;
+        v5.ingress_support_probe=model.support_probe;
+      }
       v5.region_count = result.regions.size();
       for (const auto & region : result.regions) {
         msg::FloorRegionEvidence record;
@@ -2203,7 +2222,9 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
         record.area = region.area;
         record.classification = region.state == "verified_enclosed" ?
           msg::FloorRegionEvidence::VERIFIED_ENCLOSED : region.state=="verified_unobservable" ?
-          msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE : msg::FloorRegionEvidence::TRANSITION;
+          msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE : region.state=="verified_inaccessible" ?
+          msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE : msg::FloorRegionEvidence::TRANSITION;
+        if(region.state=="verified_inaccessible")record.floor_cells.assign(region.cells.begin(),region.cells.end());
         if(region.observation_proof) {
           record.floor_cells.assign(region.cells.begin(),region.cells.end());
           record.unknown_voxels=region.observation_proof->unknown_voxels;
@@ -2218,7 +2239,9 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
       v5.safe_start = v5.complete_views = v5.complete_routes = true;
       v5.stable_samples = residual_audit_stability_.samples();
       v5.stable_seconds = residual_audit_stability_.seconds(now);
-      if (verifyFloorCompletion(v5) && completionMapEvidence(v5)) {
+      if (verifyFloorCompletion(v5) && completionMapEvidence(v5) &&
+        completionIngressCurrent(v5,pair,floorIngressModel(surface_goal_config_),
+          std::chrono::steady_clock::now()+std::chrono::milliseconds(600))) {
         const bool fresh_report = !current_floor_completion_;
         if (fresh_report) {
           v5.report_id = newSessionIdentity();

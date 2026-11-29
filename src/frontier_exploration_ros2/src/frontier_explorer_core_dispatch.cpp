@@ -215,7 +215,7 @@ void FrontierExplorerCore::try_send_next_goal()
       callbacks.floor_space_proof?callbacks.floor_space_proof(*map):std::function<bool(int,int)>{});
     if(params.region_observation_tasks_enabled && region_task_.remainingAreClosed(
         *map,[&](int x,int y){return floor_coverage_.excludedCell(x,y);})) {
-      callbacks.log_info("Local task released: all its remaining unknowns are independently verified stable closed regions");
+      callbacks.log_info("Local task released: the latest floor evidence rules out entering its remaining unknowns");
       region_task_.release();region_gain_pending_=false;
       frontier_snapshot.reset();decision_map_dirty=true;
     }
@@ -243,7 +243,7 @@ void FrontierExplorerCore::try_send_next_goal()
         ", empty_rounds="+std::to_string(floor_coverage_.emptyRounds())+
         ", completed_failed_sets="+std::to_string(floor_coverage_.failedGroups())+
         ", tested_candidates="+std::to_string(floor_coverage_.failedOptions())+
-        ", handoff_blocked=open_unknown_regions");
+        ", handoff_blocked=unresolved_entrance_evidence");
     }
     if(floor_coverage_.completionCandidate(now) && callbacks.request_floor_completion_audit)
       callbacks.request_floor_completion_audit();
@@ -350,6 +350,8 @@ void FrontierExplorerCore::try_send_next_goal()
         region_task_.noCandidate(callbacks.now_ns()*1e-9);
         throttled_debug("Regional task retained: open unknown footprint has no visible safe candidate; expanding/recovering");
         frontier_snapshot.reset();decision_map_dirty=true;
+        if((!callbacks.frontier_goal_validation_pending || !callbacks.frontier_goal_validation_pending()) &&
+          callbacks.request_residual_observation && callbacks.request_residual_observation())return;
         try_random_recovery(*current_pose,true);
         return;
       }

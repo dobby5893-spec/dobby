@@ -49,6 +49,10 @@ struct ActiveResidualNodeTestAccess {
   for(auto & r:n.active_residual_.regions)for(auto & a:r.second.attempts)if(a.second.arrived)return a.second;
   return {};
  }
+ static SpatialAttempt lastVisit(FrontierExplorerNode & n) {
+  EXPECT_FALSE(n.active_residual_.history.empty());
+  return n.active_residual_.history.empty()?SpatialAttempt{}:n.active_residual_.history.back().attempt;
+ }
  static void map(FrontierExplorerNode & n,bool gain=false,int64_t source=-1) {
   auto p=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);auto f=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);f->header.stamp=n.now();p->floor=f;
   if(gain && !n.residual_unknown_window_.keys.empty()) {
@@ -56,6 +60,20 @@ struct ActiveResidualNodeTestAccess {
   }
   ++p->version.octomap_generation;++p->version.floor_map_generation;p->source_stamp_ns=source<0?n.now().nanoseconds():source;p->source_stamp=p->source_stamp_ns*1e-9;
   n.paired_floor_map_=p;n.surface_hint_map_=f;
+ }
+ static void updatePlannedEntrance(FrontierExplorerNode & n,int64_t source) {
+  map(n,false,source);
+  auto p=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+  ASSERT_FALSE(n.residual_option_->visible_cells.empty());
+  auto tree=std::make_shared<octomap::OcTree>(*p->tree);
+  for(int cell:n.residual_option_->visible_cells) {
+   floor->data.at(cell)=0;
+   const auto [x,y]=OccupancyGrid2d(floor).mapToWorld(cell%floor->info.width,cell/floor->info.width);
+   for(int z=0;z<8;++z)tree->updateNode(octomap::point3d(x,y,.05+.1*z),false);
+  }
+  p->floor=floor;p->tree=tree;p->version.floor_digest=floorDigest(*floor);
+  n.paired_floor_map_=p;n.surface_hint_map_=floor;n.surface_map_=tree;
  }
  static void service(FrontierExplorerNode & n){n.serviceActiveResidual();}
  static int64_t lidar(FrontierExplorerNode & n,bool malformed=false) {
@@ -190,6 +208,21 @@ TEST_F(ActiveResidualNode, RealNav2PlanThenNavigationArrivalAndVoxelGain) {
  arrive();baseline();A::pose(*n,x,y);const auto stamp=A::lidar(*n);ASSERT_GT(stamp,0);A::map(*n,true,stamp);A::service(*n);
  ASSERT_EQ(A::phase(*n),0);auto observed=A::observed(*n);EXPECT_TRUE(observed.nav_checked);EXPECT_TRUE(observed.fresh_cloud);
  EXPECT_EQ(observed.outcome,SpatialOutcome::ObservedGain);EXPECT_GT(observed.free_voxels,0u);A::disableTimersForFinalCheck(*n);
+}
+TEST_F(ActiveResidualNode, EntranceAlreadyKnownOnMatchedArrivalMapRechecksWithoutClaimingGain) {
+ arrive();
+ wait([&]{
+  const auto stamp=A::lidar(*n);
+  if(stamp>0)A::updatePlannedEntrance(*n,stamp);
+  A::service(*n);
+  return A::phase(*n)==0;
+ });
+ const auto observed=A::lastVisit(*n);
+ EXPECT_EQ(observed.outcome,SpatialOutcome::EntranceUpdated);
+ EXPECT_TRUE(observed.fresh_cloud);
+ EXPECT_EQ(observed.free_voxels,0u);
+ EXPECT_EQ(observed.occupied_voxels,0u);
+ A::disableTimersForFinalCheck(*n);
 }
 TEST_F(ActiveResidualNode, Nav2FailureCannotBecomeNoRouteCompletion) {
  plan_ok=false;A::begin(*n);wait([&]{return A::phase(*n)==0;});EXPECT_EQ(navigation_calls,0);EXPECT_EQ(A::outcome(*n),SpatialOutcome::NavigationFailed);

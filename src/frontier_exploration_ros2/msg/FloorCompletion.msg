@@ -27,6 +27,13 @@ float64 proof_support_probe
 float64 proof_sensor_x
 float64 proof_sensor_y
 float64 proof_sensor_z
+# Collision geometry and floor-height band for VERIFIED_INACCESSIBLE regions.
+float64 ingress_radius
+float64 ingress_offset
+float64 ingress_bottom
+float64 ingress_height
+float64 ingress_step
+float64 ingress_support_probe
 uint32 region_count
 FloorRegionEvidence[] regions
 string map_producer

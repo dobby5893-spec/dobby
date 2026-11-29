@@ -4,16 +4,6 @@ using namespace go2_surface_3d_planner;
 namespace {
 using Clock=std::chrono::steady_clock;
 void budgetCheck(Clock::time_point deadline){if(Clock::now()>=deadline)throw SurfaceSearchTimeout();}
-bool knownSearchEnvelope(const octomap::OcTree & tree,const ResidualPose & a,const ResidualPose & b,
- const SurfaceSearchConfig & config,Clock::time_point deadline) {
- octomap::OcTreeKey lo,hi;
- const double pad=config.search_padding_xy+config.collision_radius+std::abs(config.cylinder_offset);
- if(!tree.coordToKeyChecked(std::min(a.x,b.x)-pad,std::min(a.y,b.y)-pad,std::min(a.z,b.z)-config.search_padding_z-config.support_probe_depth,lo) ||
-    !tree.coordToKeyChecked(std::max(a.x,b.x)+pad,std::max(a.y,b.y)+pad,std::max(a.z,b.z)+config.search_padding_z+config.body_height,hi))return false;
- for(unsigned x=lo[0];x<=hi[0];++x)for(unsigned y=lo[1];y<=hi[1];++y)for(unsigned z=lo[2];z<=hi[2];++z) {
-  budgetCheck(deadline);if(!tree.search(octomap::OcTreeKey(x,y,z)))return false;
- }return true;
-}
 uint64_t voxelIdentity(const octomap::OcTreeKey & key) {
  return (uint64_t(key[0])<<32)|(uint64_t(key[1])<<16)|uint64_t(key[2]);
 }
@@ -154,59 +144,19 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
   std::min(feet_z,floor_z)-config.support_probe_depth-config.max_step_height-2*voxel,
   std::max(feet_z,floor_z)+std::max({.8,config.body_height,sensor.z})+config.max_step_height+2*voxel);
  const double padding=config.snap_radius+config.collision_radius+std::abs(config.cylinder_offset)+std::hypot(sensor.x,sensor.y)+grid.map().info.resolution;
- auto region_box=ActiveResidualBook::dependency(out.region.region,grid,0.);
+ const auto & frontier=out.region.frontier;
+ if(out.region.region.state=="verified_inaccessible" || out.region.transition)return out;
+ if(frontier.empty()) {
+  out.region.rejected.push_back({-1,SpatialOutcome::MapInsufficient});
+  out.region.enumerated=true;
+  return out;
+ }
+ auto entrances=out.region.region;entrances.cells=frontier;
+ auto region_box=ActiveResidualBook::dependency(entrances,grid,0.);
  region_box.min_x+=4.;region_box.min_y+=4.;region_box.max_x-=4.;region_box.max_y-=4.;
  sealSpatialDependency(out.evidence,ActiveResidualBook::dependency(out.region.region,grid,padding),pair);
  sealSpatialDependency(out.evidence,{0,body.x-4.-padding,body.y-4.-padding,body.x+4.+padding,body.y+4.+padding,0,0},pair);
  try {
-  const ObservabilityModel model{config.collision_radius,config.cylinder_offset,config.body_bottom,
-    config.body_height,config.support_probe_depth,sensor.x,sensor.y,sensor.z};
-  auto seal_proof=[&] {
-   out.region.proof_model=model;out.region.proof_max_step=config.max_step_height;
-   out.region.proof_geometry_digest=proofRegionMapDigest(pair,out.region.region,model,config.max_step_height);
-   out.elapsed=std::chrono::duration<double>(Clock::now()-begin).count();
-  };
-  const auto origin_sensor=residualSensorOrigin({body.x,body.y,feet_z,body.yaw},sensor);
-  if(observedClosedFence(pair,out.region.region,config,sensor,deadline,origin_sensor)) {
-   out.region.verified_partitions.clear();out.region.verified_enclosed=true;seal_proof();
-   return out;
-  }
-  const auto proof_deadline=std::min(deadline,Clock::now()+std::chrono::milliseconds(300));
-  const auto analysis=verifyUnobservableVolume(pair,out.region.region.cells,model,proof_deadline);
-  if(analysis.proof) {
-   out.region.verified_partitions.clear();out.region.region.observation_proof=analysis.proof;
-   out.proof_unknown_count=analysis.unknown_voxels;out.proof_tiles=analysis.tested_tiles;
-   seal_proof();return out;
-  }
-  out.proof_reason=std::string(analysis.reason);out.proof_unknown_count=analysis.unknown_voxels;
-  out.proof_tiles=analysis.tested_tiles;
-  if(!out.region.checked_partitions && out.region.region.cells.size()>1 && Clock::now()<proof_deadline) {
-   const int tile_width=std::max(1,int(std::ceil(config.body_height/grid.map().info.resolution)));
-   std::map<std::pair<int,int>,std::vector<int>> partitions;
-   for(int cell:out.region.region.cells)
-    partitions[{(cell%width)/tile_width,(cell/width)/tile_width}].push_back(cell);
-   if(partitions.size()>1)for(auto & entry:partitions) {
-    if(Clock::now()>=proof_deadline)break;
-    ResidualRegion part;
-    part.cells=std::move(entry.second);part.id=sortedRegionIdentity(part.cells);
-    part.area=out.region.region.area*part.cells.size()/out.region.region.cells.size();
-    if(observedClosedFence(pair,part,config,sensor,proof_deadline,origin_sensor))part.state="verified_enclosed";
-    else if(auto result=verifyUnobservableVolume(pair,part.cells,model,proof_deadline);result.proof) {
-     part.state="verified_unobservable";part.observation_proof=result.proof;
-    }else continue;
-    out.region.verified_partitions.push_back(std::move(part));
-   }
-   out.region.checked_partitions=true;
-   if(!out.region.verified_partitions.empty())seal_proof();
-   if(out.region.verifiedPartitionCells()==out.region.region.cells.size())return out;
-  }
-  std::vector<int> proven;
-  for(const auto & part:out.region.verified_partitions)proven.insert(proven.end(),part.cells.begin(),part.cells.end());
-  std::sort(proven.begin(),proven.end());
-  std::vector<int> frontier;
-  std::set_difference(out.region.frontier.begin(),out.region.frontier.end(),proven.begin(),proven.end(),std::back_inserter(frontier));
-  if(frontier.empty())
-   std::set_difference(out.region.region.cells.begin(),out.region.region.cells.end(),proven.begin(),proven.end(),std::back_inserter(frontier));
   if(!configureSupportPlane(config,*pair.tree,body)) {
    out.region.rejected.push_back({-1,SpatialOutcome::SupportUnverified});out.region.enumerated=true;out.complete_input=false;
    for(auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.outcome==SpatialOutcome::Timeout)a.second.outcome=SpatialOutcome::SupportUnverified;
@@ -218,7 +168,6 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     const auto target=grid.mapToWorld(frontier.front()%width,frontier.front()/width);
     const double preferred=std::atan2(target.second-xy.second,target.first-xy.first);
     bool supported=false,hidden=false,map_unknown=false,in_fov=false,route_rejected=false;
-    std::optional<ResidualPose> last_stance;
     // Orientation bins select a safe navigation stance at ONE XY, following
     // the existing v4 audit. They never create separate in-place scan tasks.
     for(int k=0;k<=config.yaw_bins;++k) {
@@ -229,7 +178,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      auto stance_config=config;stance_config.snap_radius=0;
      auto stance=SurfaceGraph(*pair.tree,stance_config).snapToSurface(option.pose);
      if(!stance || std::abs(stance->z-pair.floor->info.origin.position.z)>config.max_step_height)continue;
-     supported=true;option.pose=*stance;last_stance=stance;option.visible_cells.clear();
+     supported=true;option.pose=*stance;option.visible_cells.clear();
      option.expected_voxels.clear();
      std::set<uint64_t> potential;
      const double floor=pair.floor->info.origin.position.z;
@@ -245,9 +194,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        else if(ray.first_unknown) {
         const auto first=pair.tree->keyToCoord(*ray.first_unknown);
         int ix,iy;
-        if(grid.worldToMapNoThrow(first.x(),first.y(),ix,iy) &&
-           std::binary_search(out.region.region.cells.begin(),out.region.region.cells.end(),iy*width+ix) &&
-           !std::binary_search(proven.begin(),proven.end(),iy*width+ix)) {
+        if(grid.worldToMapNoThrow(first.x(),first.y(),ix,iy) && ix==i%width && iy==i/width) {
          potential.insert(voxelIdentity(*ray.first_unknown));target_visible=true;
         }else map_unknown=true;  // Another unknown is the first potential opportunity.
        }else map_unknown=true;
@@ -276,16 +223,13 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       if(path.empty()){route_rejected=true;continue;}
       for(size_t i=1;i<path.size();++i)
        option.route_length+=std::hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
-      size_t novel=option.expected_voxels.size();
+      std::set<int> novel_entrances(option.visible_cells.begin(),option.visible_cells.end());
       for(const auto & visit:recent)if(visit.observed_geometry &&
           visit.observed_geometry==observationGeometryDigest(pair,visit,config.support_probe_depth,
             std::max({.8,config.body_height,sensor.z}))) {
-       std::vector<uint64_t> overlap;
-       std::set_intersection(option.expected_voxels.begin(),option.expected_voxels.end(),
-         visit.expected_voxels.begin(),visit.expected_voxels.end(),std::back_inserter(overlap));
-       novel=std::min(novel,option.expected_voxels.size()-overlap.size());
+       for(int cell:visit.visible_cells)novel_entrances.erase(cell);
       }
-      option.information_score=(double(novel)+.25*option.expected_voxels.size()+.25*option.visible_cells.size())/
+      option.information_score=(double(novel_entrances.size())+.25*option.visible_cells.size())/
         (1.+.25*option.route_length);
       option.outcome=SpatialOutcome::Ready;
      }catch(const SurfaceSearchTimeout &){option.outcome=SpatialOutcome::Timeout;}
@@ -296,7 +240,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     }
     SpatialOutcome failure=!supported?SpatialOutcome::SupportUnverified:map_unknown?SpatialOutcome::MapInsufficient:
       !in_fov?SpatialOutcome::OutsideFov:hidden?SpatialOutcome::Occluded:SpatialOutcome::MapInsufficient;
-    if(route_rejected && last_stance)failure=knownSearchEnvelope(*pair.tree,origin,*last_stance,config,deadline)?SpatialOutcome::NoRoute:SpatialOutcome::MapInsufficient;
+    if(route_rejected)failure=SpatialOutcome::NoRoute;
     out.region.rejected.push_back({cell,failure});out.region.attempts.erase(cell);return route_rejected;
    };
    // Revalidate cached positive options from this measured origin before reuse.

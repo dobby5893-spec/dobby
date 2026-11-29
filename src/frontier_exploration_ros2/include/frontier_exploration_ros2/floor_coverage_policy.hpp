@@ -12,8 +12,8 @@
 
 namespace frontier_exploration_ros2 {
 // Exclusion is a planning classification only. Raw map cells never change.
-// An unknown component must have an entirely observed occupied 8-neighbour
-// boundary, persist across fresh map messages, and never touch map/mission edges.
+// Managed exploration uses the paired-map ingress result. Standalone callers
+// without that result retain the stable, occupied 8-neighbour boundary check.
 class FloorCoveragePolicy {
 public:
  double idle_timeout{180.},cleanup_budget{180.};
@@ -68,8 +68,8 @@ public:
      if(map.worldToMapNoThrow(robot->first,robot->second,x,y))robot_index=y*width_+x;
    }
    std::map<int,Closed> current;
-   // In managed exploration only explicit snapshot-bound 3D proof can remove
-   // cells from the same inventory used by Frontier and residual auditing.
+   // Managed exploration shares the current ingress exclusions with the
+   // residual audit so Frontier does not revisit already ruled-out cells.
    if(proven) {
      for(int i=0;i<width_*height_;++i) {
        if(inside[i] && map.getCost(i%width_,i/width_)<0 && proven(i%width_,i/width_)) {

@@ -184,7 +184,7 @@ private:
   std::map<int64_t,std::string> residual_input_scans_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr residual_cloud_sub_;
   double residual_phase_started_{0},residual_arrived_at_{0};
-  uint64_t residual_arrival_generation_{0},active_sync_octomap_{0},active_sync_floor_{0},active_sync_layout_{0};
+  uint64_t residual_arrival_generation_{0},active_sync_octomap_{0},active_sync_floor_{0};
   double active_clock_{-1};
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr transition_mask_sub_;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr transition_mask_;
@@ -234,6 +234,7 @@ private:
     const geometry_msgs::msg::Pose & current,bool blocked);
   bool surface_goal_validation_enabled_{false};
   bool floor_cleanup_mode_{false};
+  bool entrance_search_requested_{false};
   bool visibility_3d_enabled_{false};
   std::string visibility_sensor_frame_{"livox_frame"};
   double visibility_min_pitch_{-7.22},visibility_max_pitch_{55.22};

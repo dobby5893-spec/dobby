@@ -54,7 +54,7 @@ inline bool spatialEvidenceCurrent(const AuditMapEvidence & evidence,const Paire
 }
 using ResidualPose=go2_surface_3d_planner::SurfacePoint;
 enum class SpatialOutcome {Ready,Occluded,OutsideFov,SupportUnverified,MapInsufficient,NoRoute,Timeout,
- NavigationFailed,LocalizationInvalid,ObservedNoGain,ObservedGain,StaleMap};
+ NavigationFailed,LocalizationInvalid,ObservedNoGain,ObservedGain,EntranceUpdated,StaleMap};
 inline const char * spatialOutcomeName(SpatialOutcome s) {
  switch(s) {
  case SpatialOutcome::Ready:return "ready";case SpatialOutcome::Occluded:return "occluded";
@@ -62,6 +62,7 @@ inline const char * spatialOutcomeName(SpatialOutcome s) {
  case SpatialOutcome::MapInsufficient:return "map_insufficient";case SpatialOutcome::NoRoute:return "no_route";case SpatialOutcome::Timeout:return "verification_deferred";
  case SpatialOutcome::NavigationFailed:return "navigation_failed";case SpatialOutcome::LocalizationInvalid:return "localization_invalid";
  case SpatialOutcome::ObservedNoGain:return "observed_no_gain";case SpatialOutcome::ObservedGain:return "observed_gain";
+ case SpatialOutcome::EntranceUpdated:return "entrance_updated";
  default:return "stale_map";
  }
 }
@@ -98,7 +99,7 @@ struct SpatialRegion {
  std::map<int,SpatialAttempt> attempts;
  std::vector<std::pair<int,SpatialOutcome>> rejected;unsigned retry_limit{4};
  bool schedulable(double budget)const {
-  if(transition || verified_enclosed || region.observation_proof ||
+  if(transition || region.state=="verified_inaccessible" || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || (a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retry_limit))return true;
@@ -106,6 +107,7 @@ struct SpatialRegion {
  }
  std::string classification(double budget)const {
   if(transition)return "transition";
+  if(region.state=="verified_inaccessible")return region.state;
   if(region.observation_proof)return "verified_unobservable";
   if(verified_enclosed)return "verified_enclosed";
   if(spent>=budget)return "verification_deferred";
@@ -125,6 +127,7 @@ struct SpatialRegion {
    case SpatialOutcome::NavigationFailed:case SpatialOutcome::LocalizationInvalid:case SpatialOutcome::StaleMap:nav=true;break;
    case SpatialOutcome::NoRoute:route=true;break;
    case SpatialOutcome::ObservedNoGain:case SpatialOutcome::ObservedGain:observed=true;break;
+   case SpatialOutcome::EntranceUpdated:map=true;break;
    default:hidden=true;break;
    }
   }
@@ -148,7 +151,7 @@ struct SpatialRegion {
 struct SpatialPlan {
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
  double elapsed{0};bool complete_input{true};
- std::string proof_reason;uint64_t proof_unknown_count{0},proof_tiles{0};std::optional<SpatialAttempt> selected;
+ std::optional<SpatialAttempt> selected;
 };
 // Incremental work keeps only compact regional evidence, never historical trees.
 class ActiveResidualBook {
@@ -205,6 +208,8 @@ public:
    auto d=dependency(w.region,grid,padding);auto h=regionalFloorDigest(grid,d,membership);
    const double floor_z=pair.floor->info.origin.position.z;
    mapHashMix(h,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));mapHashMix(h,w.stair);
+   mapHashMix(h,w.region.state=="verified_inaccessible");
+   for(int cell:w.frontier)mapHashMix(h,cell);
    alive.insert(w.region.id);auto it=regions.find(w.region.id);
    const bool checked=it!=regions.end() && (it->second.verified_enclosed ||
      it->second.region.observation_proof || !it->second.verified_partitions.empty());
@@ -249,7 +254,7 @@ public:
  }
  void changedOrigin(double x,double y,double budget) {
   for(auto & item:regions) {
-   auto & r=item.second;if(!r.route_origin || r.verified_enclosed || r.region.observation_proof || r.transition || r.spent>=budget ||
+   auto & r=item.second;if(!r.route_origin || r.region.state=="verified_inaccessible" || r.verified_enclosed || r.region.observation_proof || r.transition || r.spent>=budget ||
      std::hypot(x-r.route_origin->first,y-r.route_origin->second)<=.35)continue;
    const auto state=r.classification(budget);
    if(state=="actionable" || !r.enumerated)continue;
@@ -280,15 +285,16 @@ public:
   if(it==regions.end() || it->second.dependency_hash!=plan.region.dependency_hash)return false;
   it->second=std::move(plan.region);return true;
  }
- ResidualAudit audit(double budget,std::pair<double,double> start)const {
-  ResidualAudit a;a.start=start;
+ ResidualAudit audit(double budget,std::pair<double,double> start,
+   std::optional<FloorIngressModel> ingress_model=std::nullopt)const {
+  ResidualAudit a;a.start=start;a.ingress_model=ingress_model;
   auto append=[&](ResidualRegion r,const ObservabilityModel & model) {
    a.remaining+=r.area;
    if(r.state=="transition")a.transition+=r.area;
    else if(r.state=="verified_unobservable") {
     if(a.unobservable>0 && a.proof_model.values()!=model.values())a.complete=false;
     a.proof_model=model;a.unobservable+=r.area;
-   }else if(r.state=="verified_enclosed" || r.state=="no_route" || r.state=="no_known_access" ||
+   }else if(r.state=="verified_enclosed" || r.state=="verified_inaccessible" || r.state=="no_route" || r.state=="no_known_access" ||
      r.state=="blocked_navigation" || r.state=="blocked_support")a.deferred+=r.area;
    else a.pending+=r.area;
    a.regions.push_back(std::move(r));

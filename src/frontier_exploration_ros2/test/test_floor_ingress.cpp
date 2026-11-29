@@ -1,0 +1,190 @@
+#include <gtest/gtest.h>
+
+#include "frontier_exploration_ros2/active_residual.hpp"
+#include "frontier_exploration_ros2/floor_completion_v5.hpp"
+
+namespace frontier_exploration_ros2
+{
+namespace
+{
+using Clock=std::chrono::steady_clock;
+
+struct ObservedEntrance
+{
+  static constexpr int width=50, height=36;
+  const std::pair<double,double> start{.45,.85};
+  const FloorIngressModel model{.21,.10,.15,.48,.12,.16};
+  nav_msgs::msg::OccupancyGrid::SharedPtr floor=std::make_shared<nav_msgs::msg::OccupancyGrid>();
+  std::shared_ptr<octomap::OcTree> tree=std::make_shared<octomap::OcTree>(.05);
+
+  // Only returns from the visible faces are inserted. There is no scene mesh;
+  // the entire interior and the space above it are unobserved.
+  explicit ObservedEntrance(int gap=0,bool spatial_hits=true)
+  {
+    floor->info.width=width;floor->info.height=height;floor->info.resolution=.05;
+    floor->info.origin.orientation.w=1.;
+    floor->data.assign(width*height,0);
+    for(int y=9;y<=26;++y)for(int x=20;x<=40;++x) {
+      const bool border=x==20 || x==40 || y==9 || y==26;
+      floor->data[y*width+x]=border?100:-1;
+      if(spatial_hits && border)wall(x,y,true);
+    }
+    open(gap);
+  }
+
+  void wall(int x,int y,bool occupied)
+  {
+    for(int layer=2;layer<9;++layer)
+      tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(layer+.5)*.05),occupied?3.f:-2.f);
+  }
+
+  void open(int count)
+  {
+    for(int y=18-count/2;y<18-count/2+count;++y) {
+      floor->data[y*width+20]=0;wall(20,y,false);
+    }
+  }
+
+  PairedFloorMap pair() const
+  {
+    PairedFloorMap map;map.floor=floor;map.tree=tree;map.version={1,1,1,floorDigest(*floor)};
+    return map;
+  }
+
+  ResidualLayout classified() const
+  {
+    const auto map=pair();
+    OccupancyGrid2d grid(floor);
+    const auto deadline=Clock::now()+std::chrono::seconds(1);
+    auto layout=extractResidualLayout(grid,start,{},0,deadline);
+    const auto ingress=inspectFloorIngress(map,start,model,deadline);
+    EXPECT_TRUE(ingress.complete);
+    classifyResidualIngress(layout,grid,ingress);
+    return layout;
+  }
+};
+
+TEST(FloorIngress, ObservedSolidBaseNeedsNoInteriorOrRoofEvidence)
+{
+  ObservedEntrance fixture;
+  const auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  const auto & work=layout.work.front();
+  EXPECT_EQ(work.region.state,"verified_inaccessible");
+  EXPECT_TRUE(work.frontier.empty());
+  for(int cell:work.region.cells)EXPECT_LT(fixture.floor->data[cell],0);
+  EXPECT_EQ(fixture.tree->search(1.5,.85,.7),nullptr);
+}
+
+TEST(FloorIngress, CabinetOpeningNarrowerThanBodyCannotBeEntered)
+{
+  ObservedEntrance fixture(3);
+  const auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  EXPECT_EQ(layout.work.front().region.state,"verified_inaccessible");
+}
+
+TEST(FloorIngress, WideOpeningKeepsRoomOrSpaceUnderTreadsInExploration)
+{
+  ObservedEntrance fixture(12);
+  // Overhead hit projects into Floor Map; it cannot close the body passage.
+  fixture.floor->data[18*fixture.width+20]=100;
+  fixture.tree->setNodeValue(octomap::point3d(1.025,.925,.775),3.f);
+  const auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
+  EXPECT_FALSE(layout.work.front().frontier.empty());
+}
+
+TEST(FloorIngress, EntranceOnOppositeSideCannotBeExcludedFromCurrentApproach)
+{
+  ObservedEntrance fixture;
+  for(int y=12;y<24;++y) {
+    fixture.floor->data[y*fixture.width+40]=0;fixture.wall(40,y,false);
+  }
+  const auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
+  ASSERT_FALSE(layout.work.front().frontier.empty());
+  for(int cell:layout.work.front().frontier)EXPECT_EQ(cell%fixture.width,39);
+}
+
+TEST(FloorIngress, ProjectionWithoutBodyHeightReturnsAndTimeoutStayUnverified)
+{
+  ObservedEntrance fixture(0,false);
+  const auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
+  EXPECT_FALSE(layout.work.front().frontier.empty());
+  const auto interrupted=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,Clock::now());
+  EXPECT_FALSE(interrupted.excludes(layout.work.front().region.cells));
+}
+
+TEST(FloorIngress, ObservedDropDiffersFromUnknownSupport)
+{
+  ObservedEntrance fixture(12);
+  fixture.floor->info.origin.position.z=-.23;
+  // The observer is outside a uniformly free, pruned 0.8 m cube. The
+  // floor-height band through the cube has been observed as empty.
+  for(int x=32;x<48;++x)for(int y=16;y<32;++y)for(int z=-16;z<0;++z)
+    fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),-2.f);
+  fixture.tree->prune();
+  const auto ingress=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,Clock::now()+std::chrono::seconds(1));
+  ASSERT_TRUE(ingress.complete);
+  EXPECT_EQ(ingress.blocked[20*fixture.width+36],FloorIngress::ObservedDrop);
+  EXPECT_NE(ingress.blocked[15*fixture.width+27],FloorIngress::ObservedDrop);
+}
+
+TEST(FloorIngress, NavigationFailureAndMissingSupportDoNotAuthorizeCompletion)
+{
+  ObservedEntrance fixture(12);
+  const auto layout=fixture.classified();
+  ActiveResidualBook book;book.sync(layout,fixture.pair(),{},0,.5);
+  ASSERT_EQ(book.regions.size(),1u);
+  auto & region=book.regions.begin()->second;
+  region.enumerated=true;
+  region.rejected.push_back({1,SpatialOutcome::SupportUnverified});
+  EXPECT_FALSE(book.audit(180,fixture.start,fixture.model).handoff());
+  region.attempts[1].outcome=SpatialOutcome::NavigationFailed;
+  EXPECT_FALSE(book.audit(180,fixture.start,fixture.model).handoff());
+}
+
+TEST(FloorIngress, WidenedEntranceRestoresSchedulingAndInvalidatesReportWitness)
+{
+  ObservedEntrance fixture;
+  ActiveResidualBook book;book.sync(fixture.classified(),fixture.pair(),{},0,.5);
+  const auto audit=book.audit(180,fixture.start,fixture.model);
+  ASSERT_EQ(audit.status(),CompletionStatus::VERIFIED_WITH_RESIDUALS);
+  EXPECT_FALSE(book.next(180));
+
+  msg::FloorCompletion report;
+  report.protocol_version=5;
+  report.completion_status=msg::FloorCompletion::VERIFIED_WITH_RESIDUALS;
+  report.safe_start=report.complete_views=report.complete_routes=true;
+  report.stable_samples=3;report.stable_seconds=10;
+  report.remaining_area=audit.remaining;report.residual_area=audit.deferred;
+  report.ingress_radius=fixture.model.radius;report.ingress_offset=fixture.model.offset;
+  report.ingress_bottom=fixture.model.bottom;report.ingress_height=fixture.model.height;report.ingress_step=fixture.model.step;report.ingress_support_probe=fixture.model.support_probe;
+  auto sealed=audit;
+  sealResidualAudit(sealed,fixture.pair(),{},0,.5);
+  setCompletionMapEvidence(report,sealed.map_evidence);
+  report.region_count=1;
+  auto & wire=report.regions.emplace_back();
+  const auto & region=audit.regions.front();
+  wire.classification=msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
+  wire.floor_cells.assign(region.cells.begin(),region.cells.end());
+  wire.region_id=wire.dependency_id=region.id;wire.area=region.area;
+  ASSERT_TRUE(verifyFloorCompletion(report));
+  ASSERT_TRUE(completionMapEvidence(report));
+  ASSERT_TRUE(completionIngressCurrent(report,fixture.pair(),fixture.model,Clock::now()+std::chrono::seconds(1)));
+
+  auto wrong_model=fixture.model;wrong_model.radius+=.01;
+  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),wrong_model,Clock::now()+std::chrono::seconds(1)));
+  fixture.open(12);
+  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,Clock::now()+std::chrono::seconds(1)));
+  book.sync(fixture.classified(),fixture.pair(),{},0,.5);
+  EXPECT_TRUE(book.next(180));
+  EXPECT_FALSE(book.audit(180,fixture.start,fixture.model).handoff());
+}
+}  // namespace
+}  // namespace frontier_exploration_ros2

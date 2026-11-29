@@ -4,6 +4,7 @@
 #include "frontier_exploration_ros2/floor_session.hpp"
 #include "frontier_exploration_ros2/map_consistency.hpp"
 #include "frontier_exploration_ros2/observability_proof.hpp"
+#include "frontier_exploration_ros2/floor_ingress.hpp"
 #include "frontier_exploration_ros2/msg/floor_completion.hpp"
 #include <unordered_set>
 
@@ -137,6 +138,54 @@ inline bool completionObservabilityCurrent(
   return true;
 }
 
+inline bool hasInaccessibleResiduals(const msg::FloorCompletion & report)
+{
+  return std::any_of(report.regions.begin(),report.regions.end(),[](const auto & region) {
+    return region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
+  });
+}
+
+inline FloorIngressModel completionIngressModel(const msg::FloorCompletion & report)
+{
+  return {report.ingress_radius,report.ingress_offset,report.ingress_bottom,report.ingress_height,report.ingress_step,report.ingress_support_probe};
+}
+
+inline bool completionIngressCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
+  const FloorIngressModel & model,std::chrono::steady_clock::time_point deadline)
+{
+  if(!hasInaccessibleResiduals(report))return true;
+  if(!model.valid() || model.values()!=completionIngressModel(report).values() ||
+     report.boundary_x.size()!=report.boundary_y.size())return false;
+  const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
+  if(!ingress.complete)return false;
+  const OccupancyGrid2d grid(pair.floor);
+  ExplorationBoundaryPolygon boundary;
+  for(size_t i=0;i<report.boundary_x.size();++i)boundary.emplace_back(report.boundary_x[i],report.boundary_y[i]);
+  const double cell_area=pair.floor->info.resolution*pair.floor->info.resolution;
+  size_t total=0;
+  for(int y=0;y<grid.getSizeY();++y)for(int x=0;x<grid.getSizeX();++x)
+    total+=grid.getCost(x,y)<0 && is_inside_exploration_boundary(grid.mapToWorld(x,y),boundary,report.boundary_margin);
+  if(std::abs(total*cell_area-report.remaining_area)>1e-4)return false;
+
+  std::unordered_set<uint32_t> used;
+  for(const auto & region:report.regions) {
+    if(region.classification!=msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE &&
+       region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE)continue;
+    auto id=mapHashSeed();
+    const bool inaccessible=region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
+    for(auto cell:region.floor_cells) {
+      if(cell>=pair.floor->data.size() || pair.floor->data[cell]>=0 || !used.insert(cell).second ||
+         (inaccessible && ingress.possible[cell]) ||
+         !is_inside_exploration_boundary(grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX()),
+          boundary,report.boundary_margin))return false;
+      mapHashMix(id,cell);
+    }
+    if(region.floor_cells.empty() || id!=region.region_id ||
+       std::abs(region.floor_cells.size()*cell_area-region.area)>1e-4)return false;
+  }
+  return true;
+}
+
 inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::FloorCompletion & m)
 {
   using Report = msg::FloorCompletion;
@@ -170,9 +219,16 @@ inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::F
          !region.witness_digest || !region.unknown_voxels || region.unknown_voxels>180000 ||
          region.tested_tiles>500000) return {};
       unobservable += region.area;classification="verified_unobservable";
+    } else if(region.classification==Region::VERIFIED_INACCESSIBLE) {
+      if(!completionIngressModel(m).valid() || region.floor_cells.empty() || region.floor_cells.size()>180000 ||
+         !std::is_sorted(region.floor_cells.begin(),region.floor_cells.end()) ||
+         std::adjacent_find(region.floor_cells.begin(),region.floor_cells.end())!=region.floor_cells.end())return {};
+      residual+=region.area;classification="verified_inaccessible";
     } else return {};
-    if(region.classification!=Region::VERIFIED_UNOBSERVABLE && (!region.floor_cells.empty() ||
-      region.witness_digest || region.unknown_voxels || region.tested_tiles))return {};
+    if(region.classification!=Region::VERIFIED_UNOBSERVABLE &&
+       (region.witness_digest || region.unknown_voxels || region.tested_tiles))return {};
+    if(region.classification!=Region::VERIFIED_UNOBSERVABLE &&
+       region.classification!=Region::VERIFIED_INACCESSIBLE && !region.floor_cells.empty())return {};
     if (ids.size() > 1) records << ',';
     records << region.region_id << ':' << region.area << ':' << classification;
   }

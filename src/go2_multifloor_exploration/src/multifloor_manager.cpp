@@ -276,6 +276,7 @@ private:
    message.remaining_area==original.remaining_area && message.residual_area==original.residual_area &&
    message.transition_area==original.transition_area && message.unobservable_area==original.unobservable_area &&
    maps::completionObservabilityModel(message).values()==maps::completionObservabilityModel(original).values() &&
+   maps::completionIngressModel(message).values()==maps::completionIngressModel(original).values() &&
    message.regions==original.regions &&
    message.transition_digest==original.transition_digest && message.runtime_digest==original.runtime_digest &&
    evidence.floor_z==old.floor_z && evidence.schema==old.schema && evidence.unknowns==old.unknowns &&
@@ -293,6 +294,21 @@ private:
      cfg_.body_height,cfg_.support_probe_depth,offset.x,offset.y,offset.z};
   }catch(const tf2::TransformException &){return {};}
  }
+ // Recheck a changed source before consuming pending authority, including
+ // geometry outside the local residual dependency that might open a route.
+ bool ingressEvidenceCurrent(const Completion & message) const {
+  if(!maps::hasInaccessibleResiduals(message))return true;
+  const auto model=maps::floorIngressModel(cfg_);
+  if(!paired_floor_map_ || model.values()!=maps::completionIngressModel(message).values())return false;
+  const auto key=std::make_tuple(message.report_id,paired_floor_map_->version.floor_map_generation,
+    paired_floor_map_->version.octomap_generation);
+  if(ingress_check_ && *ingress_check_==key)return true;
+  if(!maps::completionIngressCurrent(message,*paired_floor_map_,model,
+    std::chrono::steady_clock::now()+std::chrono::milliseconds(600)))return false;
+  ingress_check_=key;
+  return true;
+ }
+ mutable std::optional<std::tuple<std::string,uint64_t,uint64_t>> ingress_check_;
  bool completionModelMatches(const Completion & message) const {
   if(!message.unobservable_area)return true;
   const auto model=currentObservabilityModel();
@@ -335,6 +351,11 @@ private:
     !maps::mapEvidenceCurrent(*evidence,*paired_floor_map_,liveAuditTree()) ||
     !maps::pairedSourceCaughtUp(*paired_floor_map_,liveAuditTree()) ||
     ((!refresh || !pending_handoff_) && !safeStandingPose(*measured)))return;
+  if(!refresh || !pending_handoff_)ingress_check_.reset();
+  if(!ingressEvidenceCurrent(message)) {
+   RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Inaccessible residual entrance evidence is no longer valid");
+   return;
+  }
   if(message.unobservable_area>0) {
    const auto model=currentObservabilityModel();
    if(!model || model->values()!=maps::completionObservabilityModel(message).values() ||
@@ -384,7 +405,8 @@ private:
   return time_valid && pairedInputsReady() && completionModelMatches(pending_handoff_->message) &&
    maps::completionIdentity(pending_handoff_->message,session_,now().nanoseconds()) &&
    participantCurrent(explorer_) && participantCurrent(slice_) &&
-   maps::mapEvidenceCurrent(pending_handoff_->evidence,*paired_floor_map_,liveAuditTree());
+   maps::mapEvidenceCurrent(pending_handoff_->evidence,*paired_floor_map_,liveAuditTree()) &&
+   ingressEvidenceCurrent(pending_handoff_->message);
  }
  bool stationMatchesAudit(const Robot & measured,const maps::AuditMapEvidence & evidence) const {
   return std::hypot(measured.feet.x-evidence.start_x,measured.feet.y-evidence.start_y)<=.3 &&
