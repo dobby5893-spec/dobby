@@ -253,6 +253,47 @@ TEST(FrontierSuppressionCoreTests, RejectedFrontierBecomesSuppressedAndStopsRedi
   EXPECT_FALSE(info_logs.empty());
 }
 
+TEST(FrontierSuppressionCoreTests, SuppressedFrontiersYieldToResidualAndNormalFrontierReturns)
+{
+  int64_t now=1'000'000'000;
+  int dispatches=0, requests=0, recoveries=0, timed_recoveries=0;
+  bool worker=false;
+  auto core=make_suppression_core(&now,&dispatches);
+  core->params.floor_cleanup_enabled=true;
+  core->params.post_goal_settle_enabled=false;
+  auto floor=build_grid(20,20,0);floor.data[6*20+6]=-1;
+  core->map=OccupancyGrid2d(floor);
+  core->callbacks.request_residual_observation=[&](){++requests;return true;};
+  core->callbacks.residual_task_pending=[&](){return worker;};
+  core->callbacks.on_no_next_goal_timeout=[&](){++timed_recoveries;};
+  core->callbacks.request_random_recovery=[&](const auto &,bool blocked)->std::optional<geometry_msgs::msg::PoseStamped>{
+    recoveries+=blocked;return {};
+  };
+  core->try_send_next_goal();
+  ASSERT_EQ(dispatches,1);
+  core->goal_response_callback(core->current_dispatch_id,nullptr,false,"rejected");
+  ASSERT_EQ(core->suppressed_region_count(),1u);
+  // Old ready queue entries for suppressed candidates must not hold the
+  // fallback. An actual validation worker still owns its slot.
+  core->callbacks.frontier_goal_validation_pending=[](){return true;};
+  core->callbacks.frontier_validation_worker_running=[](){return false;};
+  core->try_send_next_goal();
+  EXPECT_EQ(requests,1);
+  EXPECT_EQ(recoveries,0);
+  worker=true;
+  core->try_send_next_goal();
+  EXPECT_EQ(requests,1);
+  worker=false;
+  core->try_send_next_goal();
+  EXPECT_EQ(requests,2);
+  EXPECT_EQ(timed_recoveries,0);
+  now+=91'000'000'000;
+  core->callbacks.frontier_goal_validation_pending=[](){return false;};
+  core->try_send_next_goal();
+  EXPECT_EQ(dispatches,2);
+  EXPECT_EQ(requests,2);
+}
+
 TEST(FrontierSuppressionCoreTests, NoProgressTimeoutCanceledGoalCreatesSuppressedRegion)
 {
   int64_t now_ns = 0;

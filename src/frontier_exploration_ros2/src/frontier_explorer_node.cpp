@@ -588,6 +588,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
         surface_map_ = std::move(snapshot);
         surface_map_time_s_=rclcpp::Time(msg->header.stamp).seconds();surface_map_source_digest_=octomapDigest(*msg);
       });
+    callbacks.frontier_validation_worker_running = [this]() {return surface_goal_future_.valid();};
     callbacks.frontier_goal_validation_pending = [this]() {
         return surface_goal_future_.valid() ||
           surface_goal_queue_.hasReady(std::chrono::steady_clock::now());
@@ -708,7 +709,8 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
       (residual_phase_!=ResidualPhase::Idle || (floor_cleanup_mode_ && active_plan_future_.valid()));
   };
   callbacks.request_residual_observation=[this]() {
-    if(!params_.floor_cleanup_enabled || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_)return false;
+    if(!params_.floor_cleanup_enabled || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_ ||
+       random_future_.valid() || symmetry_future_.valid())return false;
     bool work=active_layout_digest_==0 || active_plan_future_.valid() || residual_phase_!=ResidualPhase::Idle;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);
      work|=paired_floor_map_ && (paired_floor_map_->version.octomap_generation!=active_sync_octomap_ || paired_floor_map_->version.floor_map_generation!=active_sync_floor_);
@@ -785,6 +787,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   if(surface_goal_validation_enabled_)callbacks.request_symmetric_relocation_step=[this](const auto & current,RelocationPoint target) {
     return requestSymmetricRelocationStep(current,target);
   };
+  callbacks.on_exploration_gain=[this]() {idle_recovery_.clear();};
   callbacks.on_no_next_goal_timeout=[this]() {
     if(random_recovery_enabled_ && !random_stair_mode_ &&
        runtime_state_==RuntimeState::RUNNING)force_no_goal_recovery_=true;
@@ -1289,6 +1292,7 @@ void FrontierExplorerNode::applyFloorSession(const msg::FloorSession & session)
     !validSession(session, now().nanoseconds()) ||
     !canApplySession(floor_session_, session, controlState() == srv::ControlExploration::Request::STATE_IDLE)) return;
   if (session.generation != floor_session_.generation) {
+    idle_recovery_.clear();
     ++random_epoch_;
     ++surface_goal_epoch_;
     current_floor_completion_.reset();
@@ -1814,7 +1818,10 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       "Boundary excursion exceeds 0.75m automatic return limit; holding for localization/mission-boundary inspection");
     return std::nullopt;
   }
-  if(random_policy_.last_time<0)random_map_progress_=KnownMapProgress{};
+  if(random_policy_.last_time<0 || now<random_policy_.last_time) {
+    random_map_progress_=KnownMapProgress{};
+    idle_recovery_.clear();
+  }
   const double area=random_map_progress_.observe(*map,now);
   random_policy_.observe(now,current.position.x,current.position.y,area);
   if(random_policy_.displaced(current.position.x,current.position.y) &&
@@ -1836,7 +1843,7 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       RCLCPP_WARN(get_logger(),"Random recovery validation failed: %s",error.what());
       return std::nullopt;
     }
-    if(result.epoch!=random_epoch_)return std::nullopt;
+    if(result.epoch!=random_epoch_ || (result.idle_relocation && !blocked))return std::nullopt;
     const auto yaw=[](const auto & q){return std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));};
     const double age=now-result.stamp_ns*1e-9;
     if(age<-.1 || age>3 ||
@@ -1865,8 +1872,14 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       result.goal->pose.position.y-current.position.y);
     if(actual_distance<(reentry?.15:random_sampling_.minimum_distance) ||
        actual_distance>(result.historical_return?8.:random_sampling_.expanded_radius))return std::nullopt;
-    random_avoid_.push_back({now,{result.goal->pose.position.x,result.goal->pose.position.y,
-      result.goal->pose.position.z,0}});
+    const go2_surface_3d_planner::SurfacePoint destination{
+      result.goal->pose.position.x,result.goal->pose.position.y,result.goal->pose.position.z,0};
+    if(result.idle_relocation) {
+      if(idle_recovery_.repeated(destination,std::max(.5,random_sampling_.avoid_radius)))return std::nullopt;
+      idle_recovery_.destinations.push_back(destination);
+    }
+    random_avoid_.push_back({now,destination});
+    while(random_avoid_.size()>64)random_avoid_.pop_front();
     RCLCPP_WARN(get_logger(),"%s candidate: (%.2f, %.2f), distance %.2fm",
       reentry?"Verified inward boundary return":
         result.historical_return?"Verified return to last visited open area":"Verified random recovery",
@@ -1874,6 +1887,15 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       std::hypot(result.goal->pose.position.x-current.position.x,
         result.goal->pose.position.y-current.position.y));
     return result.goal;
+  }
+  const bool idle_relocation=params_.floor_cleanup_enabled && !reentry && !random_policy_.motion.ready(now);
+  if(idle_relocation && !blocked)return std::nullopt;
+  if(idle_relocation && idle_recovery_.exhausted(random_policy_.max_attempts)) {
+    force_no_goal_recovery_=false;
+    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
+      "Idle recovery held: attempts=%d visited=%zu reason=no_new_entrance_evidence; measured-stall and boundary recovery remain eligible",
+      idle_recovery_.attempts,idle_recovery_.destinations.size());
+    return std::nullopt;
   }
   // The independent no-next-goal deadline arms existing recovery immediately;
   // normal attempt/batch cooldowns and all safety checks remain in force.
@@ -1898,6 +1920,17 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
   visited_open_.sync(now,map->info.origin.position.z);
   auto historical=visited_open_.candidates({current.position.x,current.position.y,current.position.z,0});
   const auto sampling=random_sampling_;
+  if(idle_relocation) {
+    ++idle_recovery_.attempts;
+    const auto before=historical.size();
+    historical.erase(std::remove_if(historical.begin(),historical.end(),[&](auto p) {
+      return idle_recovery_.repeated(p,std::max(.5,sampling.avoid_radius));
+    }),historical.end());
+    avoid.insert(avoid.end(),idle_recovery_.destinations.begin(),idle_recovery_.destinations.end());
+    RCLCPP_INFO(get_logger(),
+      "Idle recovery search: attempt=%d/%d historical_repeat_skips=%zu tried_destinations=%zu reason=no_executable_exploration_goal",
+      idle_recovery_.attempts,random_policy_.max_attempts,before-historical.size(),idle_recovery_.destinations.size());
+  }
   const auto boundary=params_.exploration_boundary_polygon;
   const auto boundary_margin=std::max(.35,params_.exploration_boundary_margin_m);
   if(reentry) {
@@ -1934,8 +1967,8 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
     random_policy_.attempts,seed,sampling.minimum_distance,sampling.initial_radius,
     sampling.initial_radius,sampling.expanded_radius);
   random_future_=std::async(std::launch::async,
-    [tree,map,config,current,avoid,historical,sampling,budget,epoch,seed,stamp,frame,boundary,boundary_margin,reentry]() mutable {
-      RecoveryResult result;result.start=current;result.epoch=epoch;
+    [tree,map,config,current,avoid,historical,sampling,budget,epoch,seed,stamp,frame,boundary,boundary_margin,reentry,idle_relocation]() mutable {
+      RecoveryResult result;result.start=current;result.epoch=epoch;result.idle_relocation=idle_relocation;
       result.stamp_ns=stamp.nanoseconds();result.floor_z=map->info.origin.position.z;
       ObservationGrid grid;grid.width=map->info.width;grid.height=map->info.height;
       grid.resolution=map->info.resolution;grid.x=map->info.origin.position.x;
@@ -2295,7 +2328,8 @@ void FrontierExplorerNode::serviceSurfaceValidation()
       surface_goal_cache_[result.key]=std::move(result);
     }
   }
-  if (surface_goal_future_.valid() || !surface_goal_validation_enabled_) {return;}
+  if (surface_goal_future_.valid() || !surface_goal_validation_enabled_ ||
+    active_plan_future_.valid() || residual_phase_!=ResidualPhase::Idle) {return;}
   const auto start=getCurrentPose();
   if (!start) {return;}
   recordVisitedOpen(*start);

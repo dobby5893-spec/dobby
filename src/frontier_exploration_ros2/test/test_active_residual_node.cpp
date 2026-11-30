@@ -75,6 +75,15 @@ struct ActiveResidualNodeTestAccess {
   p->floor=floor;p->tree=tree;p->version.floor_digest=floorDigest(*floor);
   n.paired_floor_map_=p;n.surface_hint_map_=floor;n.surface_map_=tree;
  }
+ static void addPendingEntrance(FrontierExplorerNode & n) {
+  auto p=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+  floor->data[24*50+32]=-1;
+  p->floor=floor;p->version.floor_digest=floorDigest(*floor);
+  ++p->version.floor_map_generation;
+  n.paired_floor_map_=p;n.surface_hint_map_=floor;
+ }
+ static bool entranceRequested(const FrontierExplorerNode & n){return n.entrance_search_requested_;}
  static void service(FrontierExplorerNode & n){n.serviceActiveResidual();}
  static int64_t lidar(FrontierExplorerNode & n,bool malformed=false) {
   auto msg=std::make_shared<sensor_msgs::msg::PointCloud2>();msg->header.frame_id="map";msg->header.stamp=n.tf_buffer_->lookupTransform("map",n.params_.robot_base_frame,tf2::TimePointZero).header.stamp;
@@ -223,6 +232,24 @@ TEST_F(ActiveResidualNode, EntranceAlreadyKnownOnMatchedArrivalMapRechecksWithou
  EXPECT_EQ(observed.free_voxels,0u);
  EXPECT_EQ(observed.occupied_voxels,0u);
  A::disableTimersForFinalCheck(*n);
+}
+TEST_F(ActiveResidualNode, UpdatedEntranceAllowsAnotherRegionAfterOrdinaryFallback)
+{
+ arrive();
+ wait([&]{
+  const auto stamp=A::lidar(*n);
+  if(stamp>0)A::updatePlannedEntrance(*n,stamp);
+  A::service(*n);
+  return A::phase(*n)==0;
+ });
+ ASSERT_EQ(A::lastVisit(*n).outcome,SpatialOutcome::EntranceUpdated);
+ EXPECT_FALSE(A::entranceRequested(*n));
+ A::addPendingEntrance(*n);
+ EXPECT_EQ(A::emptyFrontier(*n),0);
+ ASSERT_TRUE(A::entranceRequested(*n));
+ A::service(*n);
+ EXPECT_TRUE(A::workerValid(*n));
+ EXPECT_EQ(navigation_calls,1);
 }
 TEST_F(ActiveResidualNode, Nav2FailureCannotBecomeNoRouteCompletion) {
  plan_ok=false;A::begin(*n);wait([&]{return A::phase(*n)==0;});EXPECT_EQ(navigation_calls,0);EXPECT_EQ(A::outcome(*n),SpatialOutcome::NavigationFailed);

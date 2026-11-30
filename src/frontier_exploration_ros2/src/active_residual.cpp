@@ -130,7 +130,8 @@ bool observationCoversCandidate(const PairedFloorMap & pair,const SpatialAttempt
 
 SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,const ResidualPose & body,
  SurfaceSearchConfig config,VisibilitySensor sensor,const ExplorationBoundaryPolygon & boundary,double margin,
- double budget,unsigned batch,unsigned retries,uint64_t epoch,const std::vector<SpatialAttempt> & recent,double visit_cooldown) {
+ double budget,unsigned batch,unsigned retries,uint64_t epoch,const std::vector<SpatialAttempt> & recent,double visit_cooldown,
+ const std::vector<ResidualPose> & safe_history) {
  config.continuous_floor_region.clear();
  SpatialPlan out;out.region=std::move(region);out.region.retry_limit=retries;out.epoch=epoch;out.region.route_origin=std::make_pair(body.x,body.y);
  out.region.evaluated_origins.insert({int64_t(std::floor(body.x/.35)),int64_t(std::floor(body.y/.35))});
@@ -146,18 +147,20 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
  const double padding=config.snap_radius+config.collision_radius+std::abs(config.cylinder_offset)+std::hypot(sensor.x,sensor.y)+grid.map().info.resolution;
  const auto & frontier=out.region.frontier;
  if(out.region.region.state=="verified_inaccessible" || out.region.transition)return out;
+ sealSpatialDependency(out.evidence,ActiveResidualBook::dependency(out.region.region,grid,padding),pair);
+ sealSpatialDependency(out.evidence,{0,body.x-4.-padding,body.y-4.-padding,body.x+4.+padding,body.y+4.+padding,0,0},pair);
  if(frontier.empty()) {
   out.region.rejected.push_back({-1,SpatialOutcome::MapInsufficient});
   out.region.enumerated=true;
+  out.elapsed=std::chrono::duration<double>(Clock::now()-begin).count();
   return out;
  }
  auto entrances=out.region.region;entrances.cells=frontier;
  auto region_box=ActiveResidualBook::dependency(entrances,grid,0.);
  region_box.min_x+=4.;region_box.min_y+=4.;region_box.max_x-=4.;region_box.max_y-=4.;
- sealSpatialDependency(out.evidence,ActiveResidualBook::dependency(out.region.region,grid,padding),pair);
- sealSpatialDependency(out.evidence,{0,body.x-4.-padding,body.y-4.-padding,body.x+4.+padding,body.y+4.+padding,0,0},pair);
  try {
   if(!configureSupportPlane(config,*pair.tree,body)) {
+   ++out.rejection.origin_support;
    out.region.rejected.push_back({-1,SpatialOutcome::SupportUnverified});out.region.enumerated=true;out.complete_input=false;
    for(auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.outcome==SpatialOutcome::Timeout)a.second.outcome=SpatialOutcome::SupportUnverified;
   } else {
@@ -165,19 +168,38 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
     budgetCheck(deadline);auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;
-    const auto target=grid.mapToWorld(frontier.front()%width,frontier.front()/width);
+    const auto target_cell=*std::min_element(frontier.begin(),frontier.end(),[&](int a,int b) {
+     const auto p=grid.mapToWorld(a%width,a/width),q=grid.mapToWorld(b%width,b/width);
+     return std::hypot(p.first-xy.first,p.second-xy.second)<std::hypot(q.first-xy.first,q.second-xy.second);
+    });
+    const auto target=grid.mapToWorld(target_cell%width,target_cell/width);
     const double preferred=std::atan2(target.second-xy.second,target.first-xy.first);
-    bool supported=false,hidden=false,map_unknown=false,in_fov=false,route_rejected=false;
+    bool supported=false,hidden=false,map_unknown=false,in_fov=false,route_rejected=false,stance_diagnosed=false;
     // Orientation bins select a safe navigation stance at ONE XY, following
     // the existing v4 audit. They never create separate in-place scan tasks.
     for(int k=0;k<=config.yaw_bins;++k) {
      budgetCheck(deadline);const int bin=(k+int(attempt-1)*std::max(1,config.yaw_bins/int(std::max(1u,retries))))%config.yaw_bins;
      const double yaw=(k==0 && attempt==1)?preferred:bin*2*M_PI/config.yaw_bins;
      option.pose={xy.first,xy.second,pair.floor->info.origin.position.z,yaw};
-     if(!knownFreeBodyFootprint(grid,option.pose,config,boundary))continue;
+     if(!knownFreeBodyFootprint(grid,option.pose,config,boundary)){++out.rejection.footprint;continue;}
      auto stance_config=config;stance_config.snap_radius=0;
-     auto stance=SurfaceGraph(*pair.tree,stance_config).snapToSurface(option.pose);
-     if(!stance || std::abs(stance->z-pair.floor->info.origin.position.z)>config.max_step_height)continue;
+     SurfaceGraph graph(*pair.tree,stance_config);
+     auto stance=graph.snapToSurface(option.pose);
+     if(!stance) {
+      // Explain one failed admissible heading per XY. These diagnostic
+      // probes cannot accept endpoints rejected by the ordinary check.
+      if(!stance_diagnosed) {
+       stance_diagnosed=true;
+       const auto supported_pose=graph.snapToSupportedSurface(option.pose);
+       if(!supported_pose)++out.rejection.support;
+       else if(std::abs(supported_pose->z-option.pose.z)>config.max_step_height)++out.rejection.height;
+       else if(graph.bodyClearanceAt(*supported_pose)<0.)++out.rejection.collision;
+       else if(!graph.diagnosePose(*supported_pose).clearance)++out.rejection.clearance;
+       else ++out.rejection.stance;
+      }
+      continue;
+     }
+     if(std::abs(stance->z-pair.floor->info.origin.position.z)>config.max_step_height){++out.rejection.height;continue;}
      supported=true;option.pose=*stance;option.visible_cells.clear();
      option.expected_voxels.clear();
      std::set<uint64_t> potential;
@@ -261,6 +283,11 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     // target. The rank advances across budget slices, independently of map
     // arrival ordering. This is scheduling only, never proof coverage.
     std::array<std::vector<std::pair<double,int>>,8> sectors;
+    std::set<int> safe_cells;
+    for(const auto & stance:safe_history) {
+     int x,y;
+     if(grid.worldToMapNoThrow(stance.x,stance.y,x,y))safe_cells.insert(y*width+x);
+    }
     const double mid_x=(region_box.min_x+region_box.max_x)*.5,mid_y=(region_box.min_y+region_box.max_y)*.5;
     for(int i=0;i<count;++i) {
       const auto [x,y]=grid.mapToWorld(i%width,i/width);
@@ -268,7 +295,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       const double dy=std::max({region_box.min_y-y,y-region_box.max_y,0.});
       const double distance=std::hypot(dx,dy);
       const int angle=std::min(7,int((std::atan2(y-mid_y,x-mid_x)+M_PI)*4/M_PI));
-      sectors[angle].emplace_back(std::abs(distance-.8)+.05*std::hypot(x-mid_x,y-mid_y),i);
+      // Historical positions only seed ordering; all current footprint,
+      // support, visibility and route checks still run on this snapshot.
+      sectors[angle].emplace_back(safe_cells.count(i) && distance<=4.?-1.:
+        std::abs(distance-.8)+.05*std::hypot(x-mid_x,y-mid_y),i);
     }
     size_t longest=0;
     for(auto & sector:sectors){std::sort(sector.begin(),sector.end());longest=std::max(longest,sector.size());}

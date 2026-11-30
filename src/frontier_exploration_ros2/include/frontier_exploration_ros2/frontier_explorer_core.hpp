@@ -200,10 +200,12 @@ struct FrontierExplorerCoreCallbacks
   std::function<bool()> request_residual_observation;
   std::function<std::function<bool(int,int)>(const OccupancyGrid2d &)> floor_space_proof;
   std::function<bool()> frontier_goal_validation_pending;
+  std::function<bool()> frontier_validation_worker_running;
   std::function<std::optional<geometry_msgs::msg::PoseStamped>(
     const geometry_msgs::msg::Pose &,bool)> request_random_recovery;
   std::function<bool()> random_recovery_pending;
   std::function<void()> on_no_next_goal_timeout;
+  std::function<void()> on_exploration_gain;
   std::function<RelocationStep(const geometry_msgs::msg::Pose &,RelocationPoint)>
     request_symmetric_relocation_step;
   std::function<bool()> take_clearance_recovery_request;
@@ -550,6 +552,10 @@ public:
 
 private:
   NoNextGoalWatchdog no_next_goal_;
+  std::string last_residual_dispatch_;
+  int64_t last_residual_dispatch_ns_{-1};
+  bool request_residual_fallback(const char * branch, size_t candidates=0, size_t suppressed=0);
+  void arm_no_goal_recovery(double now);
   bool try_random_recovery(const geometry_msgs::msg::Pose & current,bool blocked);
   bool try_symmetric_relocation(const geometry_msgs::msg::Pose & current,bool trigger);
   SymmetricRelocation symmetric_relocation_;

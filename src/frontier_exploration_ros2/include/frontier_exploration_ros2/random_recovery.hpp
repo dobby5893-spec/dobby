@@ -124,6 +124,20 @@ struct RecoveryPolicy {
   }
 };
 
+// Idle relocation has its own bounded history. Measured motion can clear a
+// physical recovery episode, but cannot reopen an unproductive idle batch.
+struct IdleRecoveryHistory {
+  using Pose=go2_surface_3d_planner::SurfacePoint;
+  int attempts{0};
+  std::vector<Pose> destinations;
+  void clear() {attempts=0;destinations.clear();}
+  bool exhausted(int limit) const {return attempts>=limit;}
+  bool repeated(Pose p,double radius) const {
+    return std::any_of(destinations.begin(),destinations.end(),[&](const auto & old) {
+      return std::hypot(old.x-p.x,old.y-p.y)<radius;
+    });
+  }
+};
 struct RandomRecoveryConfig {
   double minimum_distance{.5},initial_radius{1.5},expanded_radius{3},avoid_radius{.5};
   unsigned samples_per_ring{48};

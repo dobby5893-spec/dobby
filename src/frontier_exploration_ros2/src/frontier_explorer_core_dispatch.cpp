@@ -51,6 +51,35 @@ void FrontierExplorerCore::report_frontier_validation(std::pair<double,double> r
   }
 }
 
+bool FrontierExplorerCore::request_residual_fallback(const char * branch,size_t candidates,size_t suppressed)
+{
+  const auto & validation=(suppressed>0 && candidates==suppressed && callbacks.frontier_validation_worker_running) ?
+    callbacks.frontier_validation_worker_running : callbacks.frontier_goal_validation_pending;
+  const bool validating=validation && validation();
+  const bool requested=!validating && callbacks.request_residual_observation && callbacks.request_residual_observation();
+  if(params.floor_cleanup_enabled) {
+    const auto now=callbacks.now_ns();
+    const auto state=std::string(branch)+(validating?":frontier_validation":requested?":residual_requested":":no_residual_work");
+    if(state!=last_residual_dispatch_ || now<last_residual_dispatch_ns_ ||
+       now-last_residual_dispatch_ns_>=30'000'000'000LL) {
+      last_residual_dispatch_=state;last_residual_dispatch_ns_=now;
+      callbacks.log_info("Exploration dispatch branch="+state+", frontier_candidates="+
+        std::to_string(candidates)+", suppressed="+std::to_string(suppressed)+
+        (suppressed?", suppression_reason=temporary_frontier_suppression":""));
+    }
+  }
+  return requested || (params.floor_cleanup_enabled && validating);
+}
+
+void FrontierExplorerCore::arm_no_goal_recovery(double now)
+{
+  if(!no_next_goal_.due(now) || (params.floor_cleanup_enabled && !floor_coverage_.hasActionableUnknown()))return;
+  no_next_goal_.attempted(now);
+  callbacks.log_warn("No executable next goal for "+std::to_string(no_next_goal_.seconds())+
+    " simulated seconds; trigger recovery after exploration dispatch checks");
+  if(callbacks.on_no_next_goal_timeout)callbacks.on_no_next_goal_timeout();
+}
+
 void FrontierExplorerCore::try_send_next_goal()
 {
   // Main scheduler entrypoint: exits early unless maps, pose, and lifecycle gates are ready.
@@ -130,12 +159,10 @@ void FrontierExplorerCore::try_send_next_goal()
   no_next_goal_.timeout=params.no_next_goal_timeout_s;
   no_next_goal_.observe(no_goal_now,map->map().info.origin.position.z);
   no_next_goal_.position(no_goal_now,current_pose->position.x,current_pose->position.y);
-  if(no_next_goal_.due(no_goal_now) &&
-     (!params.floor_cleanup_enabled || floor_coverage_.hasActionableUnknown())) {
-    no_next_goal_.attempted(no_goal_now);
-    callbacks.log_warn("No executable next goal for "+std::to_string(no_next_goal_.seconds())+
-      " simulated seconds; trigger recovery, historical open-area return first");
-    if(callbacks.on_no_next_goal_timeout)callbacks.on_no_next_goal_timeout();
+  // Standalone recovery retains its independent deadline. Managed floor
+  // exploration grants it only after ordinary and residual dispatch checks.
+  if(!params.floor_cleanup_enabled && no_next_goal_.due(no_goal_now)) {
+    arm_no_goal_recovery(no_goal_now);
     if(try_random_recovery(*current_pose,true))return;
   }
 
@@ -191,6 +218,7 @@ void FrontierExplorerCore::try_send_next_goal()
     callbacks.log_info("Observation information gain: new_area="+std::to_string(outcome.revealed_area)+
       " m2, no_gain_visits="+std::to_string(outcome.no_gain_visits)+
       ", cooling="+(outcome.cooling?"true":"false"));
+    if(outcome.revealed_area>=.05 && callbacks.on_exploration_gain)callbacks.on_exploration_gain();
     floor_coverage_.observationEvidence(
       {current_pose->position.x,current_pose->position.y},outcome.revealed_area>=.05 || approach_progress);
     pending_observation_progress_.reset();
@@ -290,6 +318,7 @@ void FrontierExplorerCore::try_send_next_goal()
   }
   const FrontierSequence & frontiers = actionable_frontiers;
   FrontierSequence filtered_frontiers = filter_frontiers_for_suppression(frontiers);
+  const size_t suppressed_frontiers=frontiers.size()-filtered_frontiers.size();
   if(relocation_arrival_anchor_) {
     if(callbacks.now_ns()*1e-9>=relocation_arrival_until_)relocation_arrival_anchor_.reset();
     else {
@@ -350,8 +379,7 @@ void FrontierExplorerCore::try_send_next_goal()
         region_task_.noCandidate(callbacks.now_ns()*1e-9);
         throttled_debug("Regional task retained: open unknown footprint has no visible safe candidate; expanding/recovering");
         frontier_snapshot.reset();decision_map_dirty=true;
-        if((!callbacks.frontier_goal_validation_pending || !callbacks.frontier_goal_validation_pending()) &&
-          callbacks.request_residual_observation && callbacks.request_residual_observation())return;
+        if(request_residual_fallback("regional_no_candidate",frontiers.size()))return;
         try_random_recovery(*current_pose,true);
         return;
       }
@@ -368,6 +396,7 @@ void FrontierExplorerCore::try_send_next_goal()
       all_frontiers_suppressed_reported = true;
     }
     widen_unknown_search();
+    if(request_residual_fallback("all_frontiers_suppressed",frontiers.size(),frontiers.size()))return;
     handle_all_frontiers_suppressed(*current_pose);
     return;
   }
@@ -391,7 +420,9 @@ void FrontierExplorerCore::try_send_next_goal()
         all_frontiers_suppressed_reported = true;
       }
       widen_unknown_search();
-    handle_all_frontiers_suppressed(*current_pose);
+      const auto count=escape_snapshot.frontiers.size();
+      if(request_residual_fallback("all_escape_frontiers_suppressed",count,count))return;
+      handle_all_frontiers_suppressed(*current_pose);
       return;
     }
 
@@ -465,8 +496,7 @@ void FrontierExplorerCore::try_send_next_goal()
       widen_unknown_search();
       floor_coverage_.exhaustedSearch(callbacks.now_ns()*1e-9,frontiers.empty(),
         callbacks.frontier_goal_validation_pending && callbacks.frontier_goal_validation_pending());
-      if((!callbacks.frontier_goal_validation_pending || !callbacks.frontier_goal_validation_pending()) &&
-         callbacks.request_residual_observation && callbacks.request_residual_observation())return;
+      if(request_residual_fallback("no_frontier"))return;
       if(try_random_recovery(*current_pose,true)) {return;}
       publish_frontier_markers(filtered_frontiers);
       no_frontiers_reported = false;
@@ -526,6 +556,7 @@ void FrontierExplorerCore::try_send_next_goal()
 
   if (!selection.frontier.has_value()) {
     widen_unknown_search();
+    if(request_residual_fallback("no_frontier_selection",frontiers.size(),suppressed_frontiers))return;
     if(try_random_recovery(*current_pose,true)) {return;}
     if (!no_reachable_frontier_reported) {
       callbacks.log_info(
@@ -541,6 +572,8 @@ void FrontierExplorerCore::try_send_next_goal()
     *current_pose,
     selection.frontier);
   if (frontier_sequence.empty()) {
+    if(!request_residual_fallback("empty_frontier_sequence",frontiers.size(),suppressed_frontiers))
+      try_random_recovery(*current_pose,true);
     return;
   }
 
@@ -549,13 +582,14 @@ void FrontierExplorerCore::try_send_next_goal()
     *current_pose,
     "Sending frontier goal (" + selection.mode + "): " + describe_frontier(frontier_sequence.front()),
     escape_mode_active);
-  if(!sent && (!callbacks.frontier_goal_validation_pending ||
-      !callbacks.frontier_goal_validation_pending()))widen_unknown_search();
+  if(!sent && !request_residual_fallback("frontier_not_dispatched",frontiers.size(),suppressed_frontiers))
+    widen_unknown_search();
 }
 
 void FrontierExplorerCore::reset_exploration_runtime_state(bool clear_maps)
 {
   no_next_goal_.clear();
+  last_residual_dispatch_.clear();last_residual_dispatch_ns_=-1;
   observation_continuation_reference_.reset();
   clear_post_goal_wait_state();
   clear_active_goal_progress_state();
@@ -1327,6 +1361,9 @@ bool FrontierExplorerCore::try_random_recovery(
 {
   if(goal_in_progress || !exploration_enabled || !map || !costmap ||
     !callbacks.request_random_recovery) return false;
+  if(params.floor_cleanup_enabled && blocked &&
+     is_inside_exploration_boundary({current.position.x,current.position.y},params.exploration_boundary_polygon,0.))
+    arm_no_goal_recovery(callbacks.now_ns()*1e-9);
   const auto goal=callbacks.request_random_recovery(current,blocked);
   if(callbacks.take_clearance_recovery_request && callbacks.take_clearance_recovery_request()) {
     geometry_msgs::msg::PoseStamped measured;
@@ -1611,8 +1648,7 @@ bool FrontierExplorerCore::send_frontier_goal(
   if (dispatch_sequence.empty()) {
     floor_coverage_.exhaustedSearch(callbacks.now_ns()*1e-9,false,
       callbacks.frontier_goal_validation_pending && callbacks.frontier_goal_validation_pending());
-    if((!callbacks.frontier_goal_validation_pending || !callbacks.frontier_goal_validation_pending()) &&
-       callbacks.request_residual_observation && callbacks.request_residual_observation())return true;
+    if(request_residual_fallback("no_verified_frontier",frontier_sequence.size()))return true;
     if(try_random_recovery(current_pose,true)) {return true;}
     if (callbacks.frontier_goal_validation_pending && callbacks.frontier_goal_validation_pending()) {
       callbacks.log_info("3D observation validation pending; exploration executor remains responsive");

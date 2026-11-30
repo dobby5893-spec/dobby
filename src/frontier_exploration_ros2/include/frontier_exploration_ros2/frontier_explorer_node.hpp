@@ -208,6 +208,7 @@ private:
   double last_open_sample_{-1};
   void recordVisitedOpen(const geometry_msgs::msg::Pose & current);
   KnownMapProgress random_map_progress_;
+  IdleRecoveryHistory idle_recovery_;
   RandomRecoveryConfig random_sampling_;
   std::mt19937 random_rng_{std::random_device{}()};
   uint64_t random_epoch_{0};
@@ -219,6 +220,7 @@ private:
     double floor_z{0};
     bool clearance_needed{false};
     bool historical_return{false};
+    bool idle_relocation{false};
     RecoveryStartState start_state{RecoveryStartState::ready};
     double start_gap{-1};
   };

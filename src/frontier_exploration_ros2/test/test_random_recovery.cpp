@@ -58,6 +58,24 @@ TEST(RecoveryPolicy, BackwardSimulationClockClearsOldEpisode) {
   RecoveryPolicy p;p.observe(100,0,0,10);p.blocked(100);p.begin(140);
   p.observe(0,0,0,10);EXPECT_FALSE(p.ready(0));EXPECT_EQ(p.attempts,0);
 }
+TEST(RandomRecovery, IdleRelocationHistorySurvivesSuccessfulPhysicalRecovery)
+{
+  IdleRecoveryHistory idle;
+  RecoveryPolicy movement;
+  idle.attempts=2;
+  idle.destinations={{1.,1.,0.,0.},{1.75,1.,0.,0.}};
+  movement.observe(5,1.,1.,0.);
+  movement.begin(5);
+  ASSERT_TRUE(movement.recovered(10,1.75,1.,true));
+  EXPECT_TRUE(idle.repeated({1.02,1.01,0.,0.},.5));
+  EXPECT_TRUE(idle.repeated({1.75,.97,0.,0.},.5));
+  EXPECT_FALSE(idle.repeated({2.5,1.,0.,0.},.5));
+  ++idle.attempts;
+  EXPECT_TRUE(idle.exhausted(movement.max_attempts));
+  idle.clear(); // A credited entrance update starts a fresh bounded batch.
+  EXPECT_FALSE(idle.exhausted(movement.max_attempts));
+  EXPECT_FALSE(idle.repeated({1.,1.,0.,0.},.5));
+}
 TEST(RandomRecovery, PointIsHalfToOneAndAHalfMetersAwayAndHasVerifiedRoute) {
   octomap::OcTree tree(.1);addFloor(tree);auto c=searchConfig();
   auto selected=selectRandomRecovery(tree,c,{0,0,0,0},openGrid(),{}, {},42);

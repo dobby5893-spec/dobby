@@ -25,7 +25,9 @@ inline const char * spatialVersionFailure(const AuditMapEvidence & evidence,cons
   return "map_source_mismatch";
  if(evidence.schema!=floorSchemaDigest(*pair.floor) ||
     std::abs(evidence.floor_z-pair.floor->info.origin.position.z)>1e-6)return "floor_schema_changed";
- if(!mapEvidenceVersionCompatible(evidence,pair))return "incomplete_candidate_evidence";
+ if(!evidence.present())return "candidate_generation_missing";
+ if(evidence.dependencies.empty())return "candidate_dependencies_missing";
+ if(!mapEvidenceVersionCompatible(evidence,pair))return "candidate_version_incompatible";
  return nullptr;
 }
 inline const char * spatialMapFailure(const AuditMapEvidence & evidence,const PairedFloorMap & pair,
@@ -149,6 +151,9 @@ struct SpatialRegion {
  }
 };
 struct SpatialPlan {
+ struct Rejections {
+  size_t footprint{0}, support{0}, collision{0}, clearance{0}, height{0}, stance{0}, origin_support{0};
+ } rejection;
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
  double elapsed{0};bool complete_input{true};
  std::optional<SpatialAttempt> selected;
@@ -227,6 +232,10 @@ public:
       r.proof_max_step=it->second.proof_max_step;
       r.verified_partitions=it->second.verified_partitions;r.checked_partitions=it->second.checked_partitions;
      }
+    }
+    if(r.frontier.empty() && !r.transition && r.region.state!="verified_inaccessible") {
+     r.enumerated=true;
+     r.rejected.emplace_back(-1,SpatialOutcome::MapInsufficient);
     }
     regions[w.region.id]=std::move(r);++revision;
    }else it->second.frontier=w.frontier;
@@ -349,5 +358,6 @@ bool observedClosedFence(const PairedFloorMap &,const ResidualRegion &,
 SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,
- const std::vector<SpatialAttempt> & recent={},double visit_cooldown=0.);
+ const std::vector<SpatialAttempt> & recent={},double visit_cooldown=0.,
+ const std::vector<ResidualPose> & safe_history={});
 } // namespace frontier_exploration_ros2

@@ -32,6 +32,23 @@ TEST(ActiveResidual, MultipleActualSafeXYViewsWithoutYawTasks) {
  std::set<std::pair<long,long>> xy;for(const auto & a:plan.region.attempts)if(a.second.outcome==SpatialOutcome::Ready)xy.insert({std::lround(a.second.pose.x*100),std::lround(a.second.pose.y*100)});
  EXPECT_GE(xy.size(),2u);EXPECT_GE(std::hypot(plan.selected->pose.x-.5,plan.selected->pose.y-1.5),.35);
 }
+TEST(ActiveResidual, NoLocalEntranceIsBoundedUncertaintyWithPairedEvidence)
+{
+ auto p=scene();
+ auto l=layout(*p);l.work.front().frontier.clear();
+ ActiveResidualBook book;book.sync(l,*p,{},0,.5);
+ EXPECT_FALSE(book.next(180));
+ EXPECT_FALSE(book.audit(180,{.5,1.5}).handoff());
+ auto task=region(*p);task.frontier.clear();
+ const auto plan=planSpatialRegion(*p,task,{.5,1.5,.21,0},SurfaceSearchConfig{},sensor(),{},0,5,4,4,1);
+ EXPECT_EQ(plan.region.classification(180),"map_insufficient");
+ EXPECT_FALSE(plan.selected);
+ EXPECT_EQ(spatialVersionFailure(plan.evidence,*p),nullptr);
+ auto incomplete=plan.evidence;incomplete.dependencies.clear();
+ EXPECT_STREQ(spatialVersionFailure(incomplete,*p),"candidate_dependencies_missing");
+ auto updated=*p;++updated.version.octomap_generation;
+ EXPECT_EQ(spatialVersionFailure(plan.evidence,updated),nullptr);
+}
 TEST(ActiveResidual, MovingSpatialOriginCanRemoveOcclusion) {
  octomap::OcTree tree(.1);for(int y=-10;y<=10;++y)for(int z=-2;z<10;++z)tree.updateNode(octomap::point3d(2.05,(y+.5)*.1,(z+.5)*.1),true);
  auto s=sensor();EXPECT_FALSE(auditCellVisible(tree,{1,0,0,0},{3,0},0,s));

@@ -1883,6 +1883,37 @@ TEST(RandomRecoveryFlow, UsesOwnedActionAndSettlesBeforeNormalExploration)
   EXPECT_FALSE(core->goal_in_progress);
   EXPECT_TRUE(core->awaiting_map_refresh);
 }
+TEST(RandomRecoveryFlow, SuccessfulRecoveryReturnsToResidualDispatchChecks)
+{
+  auto core=make_random_recovery_core();
+  core->params.floor_cleanup_enabled=true;
+  core->params.post_goal_settle_enabled=false;
+  bool recovered=false;
+  int requests_after_recovery=0,gain_notifications=0;
+  std::vector<GoalDispatchRequest> sent;
+  core->callbacks.on_exploration_gain=[&](){++gain_notifications;};
+  core->callbacks.request_residual_observation=[&]() {
+    if(recovered)++requests_after_recovery;
+    return recovered;
+  };
+  core->callbacks.request_random_recovery=[&](const auto &,bool)
+    ->std::optional<geometry_msgs::msg::PoseStamped>{
+    return recovered?std::nullopt:std::make_optional(recovery_pose());
+  };
+  core->callbacks.dispatch_goal_request=[&](const auto & request){sent.push_back(request);};
+  core->try_send_next_goal();
+  ASSERT_EQ(sent.size(),1u);
+  ASSERT_EQ(sent.front().goal_kind,"random_recovery");
+  auto handle=std::make_shared<FakeGoalHandle>();
+  core->goal_response_callback(sent.front().dispatch_id,handle,true,"");
+  recovered=true;
+  core->get_result_callback(sent.front().dispatch_id,action_msgs::msg::GoalStatus::STATUS_SUCCEEDED,0,"","");
+  EXPECT_EQ(requests_after_recovery,1);
+  EXPECT_EQ(gain_notifications,0);
+  EXPECT_EQ(sent.size(),1u);
+  EXPECT_FALSE(core->return_to_start_completed);
+}
+
 TEST(RandomRecoveryFlow, LatestCostmapCanRejectAnOtherwiseVerifiedEndpoint)
 {
   auto core=make_random_recovery_core();int sent=0;
