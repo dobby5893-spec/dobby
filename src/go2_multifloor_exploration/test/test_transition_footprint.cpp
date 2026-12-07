@@ -21,6 +21,26 @@ TEST(TransitionFootprint, MarksObservedConnectedStepsWithoutSwallowingAdjacentRo
  // Unobserved continuation and a disconnected elevated object stay unclassified.
  EXPECT_EQ(mask.cells[10*30+24],0);
 }
+TEST(TransitionFootprint, TreadReservationLeavesRoomUnderSuspendedFlight)
+{
+ octomap::OcTree tree(.05);
+ StairCandidate stair;
+ stair.chain={{.125,.125,.6,0.},{.325,.125,.7,0.}};
+ stair.region={.225,.125,0.,.3,.25,-.15,.85};
+ for(const auto & tread:stair.chain) {
+   tree.updateNode(octomap::point3d(tread.x,tread.y,tread.z-.025),true);
+   tree.updateNode(octomap::point3d(tread.x,tread.y,-.025),true);
+ }
+ for(int x=-10;x<=15;++x)for(int y=-8;y<=8;++y)
+   tree.updateNode(octomap::point3d((x+.5)*.05,(y+.5)*.05,-.025),true);
+ go2_surface_3d_planner::SurfaceSearchConfig config;
+ config.excluded_regions=stairTreadReservations(tree,{stair});
+ ASSERT_EQ(config.excluded_regions.size(),2u);
+ EXPECT_TRUE(go2_surface_3d_planner::SurfaceGraph(tree,config).isMotionValid(
+   {0.,.125,0.,0.},{.5,.125,0.,0.}));
+ EXPECT_FALSE(go2_surface_3d_planner::SurfaceGraph(tree,config).isWalkableSurface(stair.chain.front()));
+}
+
 TEST(TransitionFootprint, MissingStairEvidenceAndTimeoutNeverFillSpace) {
  octomap::OcTree tree(.05);
  auto empty=transitionFootprint(tree,{},10,10,.1,0,0,0,.12,std::chrono::steady_clock::now());

@@ -90,6 +90,34 @@ TEST(FloorIngress, KnownFreeIslandWithUnobservedVolumeRemainsAnExplorationTask)
  EXPECT_EQ(book.audit(10.,fixture.start).status(),CompletionStatus::INCOMPLETE);
 }
 
+TEST(FloorIngress, StairHintRequiresIndependentLowerFloorExclusion)
+{
+ ObservedEntrance fixture;
+ const auto layout=fixture.classified();
+ ASSERT_EQ(layout.work.size(),1u);
+ const auto & region=layout.work.front().region;
+ auto mask=*fixture.floor;
+ mask.data.assign(mask.data.size(),0);
+ for(int cell:region.cells)mask.data[cell]=100;
+
+ msg::FloorCompletion report;
+ report.start_x=fixture.start.first;report.start_y=fixture.start.second;
+ report.transition_area=report.remaining_area=region.area;report.transition_digest=floorDigest(mask);
+ report.ingress_radius=fixture.model.radius;report.ingress_offset=fixture.model.offset;
+ report.ingress_bottom=fixture.model.bottom;report.ingress_height=fixture.model.height;
+ report.ingress_step=fixture.model.step;report.ingress_support_probe=fixture.model.support_probe;
+ msg::FloorRegionEvidence proof;
+ proof.region_id=region.id;proof.area=region.area;proof.classification=msg::FloorRegionEvidence::TRANSITION;
+ proof.floor_cells.assign(region.cells.begin(),region.cells.end());
+ report.regions.push_back(proof);
+ const auto deadline=[] {return Clock::now()+std::chrono::seconds(1);};
+ EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline()));
+ EXPECT_TRUE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask));
+
+ fixture.open(12);
+ EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask));
+}
+
 TEST(FloorIngress, ObservedSolidBaseNeedsNoInteriorOrRoofEvidence)
 {
   ObservedEntrance fixture;

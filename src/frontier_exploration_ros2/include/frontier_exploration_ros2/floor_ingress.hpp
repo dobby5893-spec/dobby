@@ -34,8 +34,9 @@ struct FloorIngress
 {
   enum Block : uint8_t {Open, ObservedCollision, ObservedDrop};
   std::vector<uint8_t> blocked, possible;
-  bool complete{false};
+  bool complete{false},bounded_complete{false};
   bool height_context_unverified{false};
+  std::vector<uint8_t> elevation_context;
 
   bool excludes(const std::vector<int> & cells) const
   {
@@ -44,6 +45,24 @@ struct FloorIngress
     });
   }
 };
+
+inline bool verifiedTransitionBand(const nav_msgs::msg::OccupancyGrid & stair_hint,
+  const FloorIngress & ingress)
+{
+  return ingress.complete || (ingress.bounded_complete &&
+    ingress.elevation_context.size()==stair_hint.data.size() &&
+    std::equal(ingress.elevation_context.begin(),ingress.elevation_context.end(),stair_hint.data.begin(),
+      [](uint8_t uncertain,int8_t hint){return !uncertain || hint==100;}));
+}
+inline bool verifiedTransitionCell(const nav_msgs::msg::OccupancyGrid & floor,
+  const nav_msgs::msg::OccupancyGrid & stair_hint,const FloorIngress & ingress,int cell)
+{
+  // The stair chain only identifies a possible upper surface. A verified
+  // band and the current lower-floor ingress proof are both required.
+  return cell>=0 && size_t(cell)<floor.data.size() &&
+    size_t(cell)<stair_hint.data.size() && size_t(cell)<ingress.possible.size() &&
+    floor.data[cell]<0 && stair_hint.data[cell]==100 && !ingress.possible[cell];
+}
 
 // Preserve optimistic XY connectivity. For every rejected centre square,
 // prove collision across a continuous range of foot heights and every yaw.
@@ -68,6 +87,7 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   const auto expired=[&]{return std::chrono::steady_clock::now()>=deadline;};
   result.possible.resize(size_t(width)*height,0);
   result.blocked.resize(result.possible.size(),0);
+  result.elevation_context.resize(result.possible.size(),0);
   using HeightInterval=std::pair<double,double>;
   std::vector<std::vector<HeightInterval>> blocked_heights(result.blocked.size());
   const octomap::point3d low(ox-radius,oy-radius,feet_low-body.support_probe-3*voxel);
@@ -85,8 +105,13 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
       // to the target-specific spatial route worker.
       const auto air=pair.tree->search(it.getX(),it.getY(),rz+body.bottom+.5*voxel);
       const auto head=pair.tree->search(it.getX(),it.getY(),rz+body.height-.5*voxel);
-      if(air && head && !pair.tree->isNodeOccupied(air) && !pair.tree->isNodeOccupied(head))
-        result.height_context_unverified=true;
+      if(air && head && !pair.tree->isNodeOccupied(air) && !pair.tree->isNodeOccupied(head)) {
+        int x,y;
+        if(grid.worldToMapNoThrow(it.getX(),it.getY(),x,y)) {
+          result.elevation_context[y*width+x]=1;
+          result.height_context_unverified=true;
+        }
+      }
     }
     const double z_min=std::max(feet_low,lz-body.height+1e-8);
     const double z_max=std::min(feet_high,rz-body.bottom-1e-8);
@@ -107,7 +132,6 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
       if(void_column && dx==0 && dy==0)result.blocked[cell]=FloorIngress::ObservedDrop;
     }
   }
-  if(result.height_context_unverified)return result;
   for(size_t cell=0;cell<blocked_heights.size();++cell) {
     if(expired())return result;
     if(result.blocked[cell] || blocked_heights[cell].empty())continue;
@@ -143,7 +167,8 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
     for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)
       if(x+dx>=0 && x+dx<width && y+dy>=0 && y+dy<height)seed(x+dx,y+dy);
   }
-  result.complete=true;
+  result.bounded_complete=true;
+  result.complete=!result.height_context_unverified;
   return result;
 }
 }  // namespace frontier_exploration_ros2

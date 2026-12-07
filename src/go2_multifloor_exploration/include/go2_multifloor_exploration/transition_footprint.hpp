@@ -10,6 +10,29 @@ struct TransitionFootprint {
  bool complete{false};
  size_t marked{0};
 };
+// Flat-floor navigation reserves observed treads at their own height.
+// A single rectangle from the first tread to the landing would also veto
+// the lower corridor underneath a suspended upper flight.
+inline std::vector<SurfaceExclusionRegion> stairTreadReservations(
+ const octomap::OcTree & tree,const std::vector<StairCandidate> & stairs)
+{
+ std::vector<SurfaceExclusionRegion> result;
+ const double voxel=tree.getResolution();
+ for(const auto & stair:stairs)for(size_t i=0;i<stair.chain.size();++i) {
+  const auto & tread=stair.chain[i];
+  const auto support=tree.search(tread.x,tread.y,tread.z-.5*voxel);
+  const auto above=tree.search(tread.x,tread.y,tread.z+.5*voxel);
+  if(!support || !tree.isNodeOccupied(support) || (above && tree.isNodeOccupied(above)))continue;
+  double length=voxel;
+  if(i>0)length=std::max(length,.5*std::hypot(tread.x-stair.chain[i-1].x,tread.y-stair.chain[i-1].y));
+  if(i+1<stair.chain.size())
+   length=std::max(length,.5*std::hypot(tread.x-stair.chain[i+1].x,tread.y-stair.chain[i+1].y));
+  result.push_back({tread.x,tread.y,stair.region.yaw,length,stair.region.half_width,
+    tread.z-.5*voxel,stair.region.max_z});
+ }
+ return result;
+}
+
 // Flood only observed elevated top surfaces connected to a detected stair chain.
 // No region rectangle and no whole unknown component is filled.
 inline TransitionFootprint transitionFootprint(

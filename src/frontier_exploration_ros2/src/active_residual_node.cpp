@@ -368,8 +368,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
     now-residual_phase_started_>=params_.floor_cleanup_budget_s){finishResidualAttempt(SpatialOutcome::Timeout);return;}
 
  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
- nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint;
- {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;}
+ nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint,transition;
+ {
+  std::lock_guard<std::mutex> lock(surface_map_mutex_);
+  pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;transition=transition_mask_;
+ }
  if(!pair || !hint || floorDigest(*hint)!=pair->version.floor_digest ||
     now-rclcpp::Time(pair->floor->header.stamp).seconds()>1.5 || now-rclcpp::Time(pair->floor->header.stamp).seconds()<-.1) {
   if(active_plan_future_.valid() && active_plan_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
@@ -526,6 +529,13 @@ void FrontierExplorerNode::serviceActiveResidual() {
  const auto start=std::make_pair(pose->position.x,pose->position.y);
  const auto ingress_model=floorIngressModel(surface_goal_config_);
  auto layout_key=pair->version.floor_digest;
+ uint64_t transition_hash=0;
+ if(transition && floorSchemaDigest(*transition)==floorSchemaDigest(*pair->floor)) {
+  const auto age=now-rclcpp::Time(transition->header.stamp).seconds();
+  if(age>=-.1 && age<=10.)transition_hash=floorDigest(*transition);
+ }
+ if(!transition_hash)transition.reset();
+ mapHashMix(layout_key,transition_hash);
  int robot_x,robot_y;
  if(!grid.worldToMapNoThrow(start.first,start.second,robot_x,robot_y)){log_schedule("robot_outside_floor_grid");return;}
  mapHashMix(layout_key,robot_y*grid.getSizeX()+robot_x);
@@ -533,10 +543,13 @@ void FrontierExplorerNode::serviceActiveResidual() {
    active_sync_octomap_!=pair->version.octomap_generation;
  if(layout_changed) {
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-  active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
-    params_.exploration_boundary_margin_m,deadline);
-  if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   const auto ingress=inspectFloorIngress(*pair,start,ingress_model,deadline);
+  const bool transition_band=transition && verifiedTransitionBand(*transition,ingress);
+  active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
+    params_.exploration_boundary_margin_m,deadline,[&](int x,int y) {
+      return transition_band && verifiedTransitionCell(*pair->floor,*transition,ingress,y*grid.getSizeX()+x);
+    });
+  if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   if(!ingress.complete) {
    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
      "Residual ingress proof unavailable: %s; retaining potential entrances",
@@ -634,6 +647,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
  log_schedule("no_eligible_observation_audit");
  auto result=active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model);
  result.complete&=active_layout_.projection_complete;
+ if(result.transition>0.)result.transition_hash=transition_hash;
  sealResidualAudit(result,*pair,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,padding);
  result.epoch=random_epoch_;
  considerResidualCompletion(result,*pair,live.get(),now);

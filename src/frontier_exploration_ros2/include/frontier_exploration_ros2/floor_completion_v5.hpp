@@ -151,13 +151,19 @@ inline FloorIngressModel completionIngressModel(const msg::FloorCompletion & rep
 }
 
 inline bool completionIngressCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
-  const FloorIngressModel & model,std::chrono::steady_clock::time_point deadline)
+  const FloorIngressModel & model,std::chrono::steady_clock::time_point deadline,
+  const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr)
 {
-  if(!hasInaccessibleResiduals(report))return true;
+  if(!hasInaccessibleResiduals(report) && report.transition_area==0.)return true;
+  if(!pair.floor || !pair.tree)return false;
+  if(report.transition_area>0. && (!stair_hint || !report.transition_digest ||
+    floorSchemaDigest(*stair_hint)!=floorSchemaDigest(*pair.floor) ||
+    floorDigest(*stair_hint)!=report.transition_digest))return false;
   if(!model.valid() || model.values()!=completionIngressModel(report).values() ||
      report.boundary_x.size()!=report.boundary_y.size())return false;
   const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
-  if(!ingress.complete)return false;
+  if(!ingress.bounded_complete || (hasInaccessibleResiduals(report) && !ingress.complete))return false;
+  if(report.transition_area>0. && !verifiedTransitionBand(*stair_hint,ingress))return false;
   const OccupancyGrid2d grid(pair.floor);
   ExplorationBoundaryPolygon boundary;
   for(size_t i=0;i<report.boundary_x.size();++i)boundary.emplace_back(report.boundary_x[i],report.boundary_y[i]);
@@ -169,14 +175,16 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
 
   std::unordered_set<uint32_t> used;
   for(const auto & region:report.regions) {
+    const bool transition=region.classification==msg::FloorRegionEvidence::TRANSITION;
     if(region.classification!=msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE &&
-       region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE)continue;
+       region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE && !transition)continue;
     auto id=mapHashSeed();
     const bool inaccessible=region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
     if(inaccessible && !ingress.excludes(
         std::vector<int>(region.floor_cells.begin(),region.floor_cells.end())))return false;
     for(auto cell:region.floor_cells) {
       if(cell>=pair.floor->data.size() || pair.floor->data[cell]>=0 || !used.insert(cell).second ||
+         (transition && (!stair_hint || !verifiedTransitionCell(*pair.floor,*stair_hint,ingress,cell))) ||
          !is_inside_exploration_boundary(grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX()),
           boundary,report.boundary_margin))return false;
       mapHashMix(id,cell);
@@ -212,7 +220,12 @@ inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::F
     const bool enclosed = region.classification == Region::VERIFIED_ENCLOSED;
     const char * classification = nullptr;
     if (enclosed) {residual += region.area;classification="verified_enclosed";}
-    else if (region.classification == Region::TRANSITION) {transition += region.area;classification="transition";}
+    else if (region.classification == Region::TRANSITION) {
+      if(!m.transition_digest || !completionIngressModel(m).valid() || region.floor_cells.empty() ||
+         region.floor_cells.size()>180000 || !std::is_sorted(region.floor_cells.begin(),region.floor_cells.end()) ||
+         std::adjacent_find(region.floor_cells.begin(),region.floor_cells.end())!=region.floor_cells.end())return {};
+      transition += region.area;classification="transition";
+    }
     else if (region.classification == Region::VERIFIED_UNOBSERVABLE) {
       if(!completionObservabilityModel(m).valid() || region.floor_cells.empty() || region.floor_cells.size()>180000 ||
          !std::is_sorted(region.floor_cells.begin(),region.floor_cells.end()) ||

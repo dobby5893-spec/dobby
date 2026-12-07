@@ -297,15 +297,26 @@ private:
  // Recheck a changed source before consuming pending authority, including
  // geometry outside the local residual dependency that might open a route.
  bool ingressEvidenceCurrent(const Completion & message) const {
-  if(!maps::hasInaccessibleResiduals(message))return true;
+  if(!maps::hasInaccessibleResiduals(message) && message.transition_area==0.)return true;
   const auto model=maps::floorIngressModel(cfg_);
   if(!paired_floor_map_ || model.values()!=maps::completionIngressModel(message).values())return false;
   const auto & version=paired_floor_map_->version;
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
   if(ingress_check_ && *ingress_check_==key)return true;
-  if(!maps::completionIngressCurrent(message,*paired_floor_map_,model,
-    std::chrono::steady_clock::now()+std::chrono::milliseconds(600)))return false;
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(600);
+  std::optional<nav_msgs::msg::OccupancyGrid> stair_hint;
+  if(message.transition_area>0.) {
+   stair_hint=*paired_floor_map_->floor;
+   const auto & info=stair_hint->info;
+   auto footprint=transitionFootprint(*paired_floor_map_->tree,entries_,info.width,info.height,
+     info.resolution,info.origin.position.x,info.origin.position.y,info.origin.position.z,
+     cfg_.max_step_height,deadline);
+   if(!footprint.complete)return false;
+   stair_hint->data=std::move(footprint.cells);
+  }
+  if(!maps::completionIngressCurrent(message,*paired_floor_map_,model,deadline,
+     stair_hint?&*stair_hint:nullptr))return false;
   ingress_check_=key;
   return true;
  }
@@ -495,8 +506,9 @@ private:
  bool visited(double z) const {return std::any_of(visited_.begin(),visited_.end(),[&](double v){return std::abs(v-z)<visited_tolerance_;});}
  void publishRegions() {
   std_msgs::msg::Float64MultiArray m;m.layout.dim.resize(1);m.layout.dim[0].label=map_frame_;
-  m.layout.dim[0].size=entries_.size();m.layout.dim[0].stride=7;
-  for(const auto & e:entries_) {const auto & r=e.region;m.data.insert(m.data.end(),{r.x,r.y,r.yaw,r.half_length,r.half_width,r.min_z,r.max_z});}
+  const auto treads=map_?stairTreadReservations(*map_,entries_):std::vector<SurfaceExclusionRegion>{};
+  m.layout.dim[0].size=treads.size();m.layout.dim[0].stride=7;
+  for(const auto & r:treads)m.data.insert(m.data.end(),{r.x,r.y,r.yaw,r.half_length,r.half_width,r.min_z,r.max_z});
   regions_pub_->publish(m);
  }
  void remember(const StairScan & scan) {
@@ -507,7 +519,8 @@ private:
     if(entries_.size()<128) {entries_.push_back(c);changed=true;}
    }
   }
-  if(changed) publishRegions();
+  if(changed)ingress_check_.reset();
+  publishRegions();
  }
  void publishState() {
   std::ostringstream s;s<<"{\"phase\":"<<static_cast<int>(state_)<<",\"active_floor_z\":"<<active_floor_<<",\"visited_floors\":[";
