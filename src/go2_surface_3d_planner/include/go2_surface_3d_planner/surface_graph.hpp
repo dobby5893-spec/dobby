@@ -96,6 +96,40 @@ struct SurfaceSearchConfig
     std::chrono::steady_clock::time_point::max()};
 };
 
+// Floor3D's configured transit fallback, bounded by the existing hard minimum.
+std::optional<double> narrowTransitMargin(const SurfaceSearchConfig & config);
+
+enum class MotionFailure {None, Support, Collision, Clearance, UnknownClearance,
+  Height, Turn, Timeout};
+const char * motionFailureName(MotionFailure failure);
+
+struct MotionCheck {
+  MotionFailure failure{MotionFailure::None};
+  double minimum_gap{std::numeric_limits<double>::infinity()};
+  bool complete_gap{false};
+};
+
+struct SurfacePathMap {
+  const octomap::OcTree * tree;
+  SurfaceSearchConfig config;
+};
+
+struct SurfacePathFailure {
+  std::size_t map_index, segment;
+  SurfacePoint from, to;
+  MotionCheck motion;
+  double margin;
+};
+
+struct SurfacePathCheck {
+  std::optional<double> effective_margin;
+  std::optional<SurfacePathFailure> nominal_failure, narrow_failure;
+};
+
+// Recheck the unchanged path on every supplied map at one common margin.
+SurfacePathCheck verifySurfacePath(const std::vector<SurfacePathMap> & maps,
+  const std::vector<SurfacePoint> & points);
+
 class SurfaceSearchTimeout : public std::runtime_error
 {
 public:
@@ -145,6 +179,7 @@ public:
     const SurfacePoint & start, double required_margin, double max_distance,
     bool allow_partial = false) const;
   bool isMotionValid(const SurfacePoint & start, const SurfacePoint & end) const;
+  MotionCheck inspectMotion(const SurfacePoint & start, const SurfacePoint & end) const;
   std::vector<SurfacePoint> plan(
     const SurfacePoint & requested_start,
     const SurfacePoint & requested_goal) const;
@@ -175,6 +210,9 @@ private:
   double supportHeightAt(const SurfacePoint & point) const;
   bool hasClearance(const SurfacePoint & point) const;
   double bodyClearance(const SurfacePoint & point) const;
+  struct ClearanceDetails {bool known{true}, body_collision{false};};
+  double bodyClearance(const SurfacePoint & point, ClearanceDetails * details) const;
+  bool checkMotion(const SurfacePoint & start, const SurfacePoint & end, MotionCheck * details) const;
   bool walkable(const Key & key) const;
   std::vector<SurfacePoint> planAtMargin(const SurfacePoint & start, const SurfacePoint & goal) const;
   std::vector<Key> neighbors(const Key & key, const Key & min_key, const Key & max_key) const;

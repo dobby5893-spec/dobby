@@ -217,6 +217,66 @@ SurfaceGraph::SurfaceGraph(const octomap::OcTree & tree, SurfaceSearchConfig con
   config_.max_iterations = std::max(1, config_.max_iterations);
 }
 
+std::optional<double> narrowTransitMargin(const SurfaceSearchConfig & config)
+{
+  if(!std::isfinite(config.narrow_clearance_margin) || config.narrow_clearance_margin<=0.0) return {};
+  const double hard=std::max(0.01,config.narrow_clearance_margin);
+  return hard<config.clearance_margin?std::make_optional(hard):std::nullopt;
+}
+
+const char * motionFailureName(MotionFailure failure)
+{
+  switch(failure) {
+    case MotionFailure::None:return "none";
+    case MotionFailure::Support:return "support";
+    case MotionFailure::Collision:return "collision";
+    case MotionFailure::Clearance:return "clearance";
+    case MotionFailure::UnknownClearance:return "unknown_clearance";
+    case MotionFailure::Height:return "height";
+    case MotionFailure::Turn:return "turn";
+    case MotionFailure::Timeout:return "timeout";
+  }
+  return "unknown";
+}
+
+SurfacePathCheck verifySurfacePath(const std::vector<SurfacePathMap> & maps,
+  const std::vector<SurfacePoint> & points)
+{
+  SurfacePathCheck result;
+  if(maps.empty() || points.empty())return result;
+  const double nominal=maps.front().config.clearance_margin;
+  const auto narrow=narrowTransitMargin(maps.front().config);
+  for(const auto & entry:maps) {
+    if(!entry.tree || entry.config.clearance_margin!=nominal ||
+       narrowTransitMargin(entry.config)!=narrow)return result;
+  }
+  auto at_margin=[&](double margin) -> std::optional<SurfacePathFailure> {
+    for(std::size_t map_index=0;map_index<maps.size();++map_index) {
+      auto config=maps[map_index].config;config.clearance_margin=margin;
+      SurfaceGraph graph(*maps[map_index].tree,config);
+      const auto segments=std::max<std::size_t>(1,points.size()-1);
+      for(std::size_t i=0;i<segments;++i) {
+        const auto & a=points[i];
+        const auto & b=points[std::min(i+1,points.size()-1)];
+        try {if(graph.isMotionValid(a,b))continue;}
+        catch(const SurfaceSearchTimeout &) {
+          return SurfacePathFailure{map_index,i,a,b,MotionCheck{MotionFailure::Timeout},margin};
+        }
+        return SurfacePathFailure{map_index,i,a,b,graph.inspectMotion(a,b),margin};
+      }
+    }
+    return {};
+  };
+  result.nominal_failure=at_margin(nominal);
+  if(!result.nominal_failure){result.effective_margin=nominal;return result;}
+  // A support, turn, height, collision or timeout failure is independent of
+  // the allowed transit clearance. Recheck from the start on both maps.
+  if(!narrow || result.nominal_failure->motion.failure!=MotionFailure::Clearance)return result;
+  result.narrow_failure=at_margin(*narrow);
+  if(!result.narrow_failure)result.effective_margin=*narrow;
+  return result;
+}
+
 std::optional<SurfacePoint> selectExplorationGoal(
   const octomap::OcTree & tree, SurfaceSearchConfig config,
   const SurfacePoint & start, const SurfacePoint & requested, double max_retreat)
@@ -228,12 +288,13 @@ std::optional<SurfacePoint> selectExplorationGoal(
   if(config.infer_flat_support) {stance_start.z-=config.support_reference_height;}
   SurfaceGraph graph(tree, config);
   auto origin = graph.snapToSurface(stance_start);
-  if(!origin && config.narrow_clearance_margin>0.0 && config.narrow_clearance_margin<config.clearance_margin) {
+  const auto hard=narrowTransitMargin(config);
+  if(!origin && hard) {
     auto fine=config;fine.xy_resolution=std::min(fine.xy_resolution,tree.getResolution()*0.5);
     origin=SurfaceGraph(tree,fine).snapToSurface(stance_start);
   }
-  if(!origin && config.narrow_clearance_margin>0.0 && config.narrow_clearance_margin<config.clearance_margin) {
-    auto narrow=config;narrow.clearance_margin=std::max(0.01,config.narrow_clearance_margin);
+  if(!origin && hard) {
+    auto narrow=config;narrow.clearance_margin=*hard;
     narrow.xy_resolution=std::min(narrow.xy_resolution,tree.getResolution()*0.5);
     origin=SurfaceGraph(tree,narrow).snapToSurface(stance_start);
   }
@@ -269,8 +330,8 @@ std::optional<SurfacePoint> selectExplorationGoal(
   for(double yaw:headings) {
     auto endpoint=requested;endpoint.yaw=yaw;
     auto endpoint_config=route_config;
-    if(endpoint_config.narrow_clearance_margin>0 && endpoint_config.narrow_clearance_margin<endpoint_config.clearance_margin) {
-      endpoint_config.clearance_margin=std::max(.01,endpoint_config.narrow_clearance_margin);
+    if(hard) {
+      endpoint_config.clearance_margin=*hard;
       endpoint_config.xy_resolution=std::min(endpoint_config.xy_resolution,tree.getResolution()*0.5);
     }
     if(!SurfaceGraph(tree,endpoint_config).snapToSurface(endpoint)) {continue;}
@@ -308,8 +369,8 @@ std::optional<SurfacePoint> selectExplorationGoal(
       }
       try {
         auto endpoint_config=attempt_config;
-        if(endpoint_config.narrow_clearance_margin>0 && endpoint_config.narrow_clearance_margin<endpoint_config.clearance_margin) {
-          endpoint_config.clearance_margin=std::max(.01,endpoint_config.narrow_clearance_margin);
+        if(hard) {
+          endpoint_config.clearance_margin=*hard;
           endpoint_config.xy_resolution=std::min(endpoint_config.xy_resolution,tree.getResolution()*.5);
         }
         const auto snapped=SurfaceGraph(tree,endpoint_config).snapToSurface(candidate);
@@ -563,6 +624,11 @@ bool SurfaceGraph::hasPrimarySurface(const SurfacePoint & point) const
 
 double SurfaceGraph::bodyClearance(const SurfacePoint & point) const
 {
+  return bodyClearance(point,nullptr);
+}
+
+double SurfaceGraph::bodyClearance(const SurfacePoint & point, ClearanceDetails * details) const
+{
   checkSearchBudget();
   // Raw occupied voxel volumes versus the full two-cylinder body. The ground
   // below body_bottom supports the feet and is not a body collision.
@@ -580,7 +646,9 @@ double SurfaceGraph::bodyClearance(const SurfacePoint & point) const
   for(const auto & region:config_.excluded_regions) {
     if(point.z<region.min_z || point.z>region.max_z) continue;
     // A circumscribed disk conservatively reserves the complete body for flat navigation.
-    clearance=std::min(clearance,distanceToRegion(point.x,point.y,region)-r-config_.cylinder_offset);
+    const double gap=distanceToRegion(point.x,point.y,region)-r-config_.cylinder_offset;
+    if(details && gap<0.)details->body_collision=true;
+    clearance=std::min(clearance,gap);
   }
 
   for (auto it = tree_.begin_leafs_bbx(low, high); it != tree_.end_leafs_bbx(); ++it) {
@@ -591,7 +659,10 @@ double SurfaceGraph::bodyClearance(const SurfacePoint & point) const
       const double cx = point.x + sign * dx, cy = point.y + sign * dy;
       const double ex = std::max(0.0, std::abs(cx - it.getX()) - half);
       const double ey = std::max(0.0, std::abs(cy - it.getY()) - half);
-      clearance = std::min(clearance, std::hypot(ex, ey) - r);
+      const double gap=std::hypot(ex,ey)-r;
+      if(details && gap<0. && it.getZ()-half<point.z+config_.body_height-1e-9)
+        details->body_collision=true;
+      clearance=std::min(clearance,gap);
     }
 
   }
@@ -605,7 +676,10 @@ double SurfaceGraph::bodyClearance(const SurfacePoint & point) const
           if (std::hypot(x, y) > r) {continue;}
           for (double sign : {-1.0, 1.0}) {
             if (!known(point.x + sign * dx + x, point.y + sign * dy + y,
-              point.z + height)) {return -1.0;}
+              point.z + height)) {
+              if(details)details->known=false;
+              return -1.0;
+            }
           }
         }
       }
@@ -621,35 +695,72 @@ bool SurfaceGraph::hasClearance(const SurfacePoint & point) const
 
 bool SurfaceGraph::isMotionValid(const SurfacePoint & a, const SurfacePoint & b) const
 {
+  return checkMotion(a,b,nullptr);
+}
+
+MotionCheck SurfaceGraph::inspectMotion(const SurfacePoint & a,const SurfacePoint & b) const
+{
+  MotionCheck result;
+  try {checkMotion(a,b,&result);}
+  catch(const SurfaceSearchTimeout &) {result.failure=MotionFailure::Timeout;}
+  return result;
+}
+
+bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,MotionCheck * details) const
+{
   checkSearchBudget();
+  auto reject=[&](MotionFailure reason) {
+    if(details)details->failure=reason;
+    return false;
+  };
   for(const auto & region:config_.support_avoidance) {
     if(std::abs(a.z-region.z)>.15 || std::abs(b.z-region.z)>.15)continue;
     const double ax=a.x-region.x,ay=a.y-region.y,dx=b.x-a.x,dy=b.y-a.y;
     const double start=std::hypot(ax,ay),length2=dx*dx+dy*dy;
     // A robot already inside may leave monotonically; never block its exit.
     if(start<region.radius) {
-      if(ax*dx+ay*dy<-1e-10 || std::hypot(b.x-region.x,b.y-region.y)+1e-9<start)return false;
+      if(ax*dx+ay*dy<-1e-10 || std::hypot(b.x-region.x,b.y-region.y)+1e-9<start)return reject(MotionFailure::Support);
     } else {
       const double t=length2>1e-12?std::clamp(-(ax*dx+ay*dy)/length2,0.,1.):0.;
-      if(std::hypot(ax+t*dx,ay+t*dy)<region.radius-1e-9)return false;
+      if(std::hypot(ax+t*dx,ay+t*dy)<region.radius-1e-9)return reject(MotionFailure::Support);
     }
   }
   for(const auto & region:config_.turn_exclusions)
-    if(violatesTurnExclusion(a,b,region))return false;
+    if(violatesTurnExclusion(a,b,region))return reject(MotionFailure::Turn);
   if (std::abs(a.z - b.z) > config_.max_step_height + 1e-9 ||
     (std::hypot(a.x - b.x, a.y - b.y) < 1e-8 && std::abs(a.z - b.z) > 1e-8))
-  {return false;}
+  {return reject(MotionFailure::Height);}
   const double turn = std::remainder(b.yaw - a.yaw, 2.0 * M_PI);
   const int steps = std::max({1,
     static_cast<int>(std::ceil(distance3d(a, b) / config_.sweep_resolution)),
     static_cast<int>(std::ceil(std::abs(turn) / config_.sweep_angle))});
+  bool all_gaps_known=true;
   for (int i = 0; i <= steps; ++i) {
     const double t = static_cast<double>(i) / steps;
     const SurfacePoint point{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
       a.z + t * (b.z - a.z), a.yaw + t * turn};
-    if (!hasSupport(point) || !hasClearance(point)) {return false;}
+    if(!details) {
+      if(!hasSupport(point) || !hasClearance(point))return false;
+      continue;
+    }
+    const bool support=hasSupport(point);
+    ClearanceDetails clearance;
+    const double gap=bodyClearance(point,&clearance);
+    all_gaps_known=all_gaps_known && clearance.known;
+    if(clearance.known)details->minimum_gap=std::min(details->minimum_gap,gap);
+    // Continue the diagnostic sweep of the rejected segment to measure its
+    // minimum gap and find any hard failure hidden after a clearance failure.
+    if(!support)details->failure=MotionFailure::Support;
+    else if(details->failure!=MotionFailure::Support) {
+      if(clearance.body_collision)details->failure=MotionFailure::Collision;
+      else if(!clearance.known && details->failure!=MotionFailure::Collision)
+        details->failure=MotionFailure::UnknownClearance;
+      else if(details->failure==MotionFailure::None && gap<config_.clearance_margin-1e-9)
+        details->failure=MotionFailure::Clearance;
+    }
   }
-  return true;
+  if(details)details->complete_gap=all_gaps_known;
+  return !details || details->failure==MotionFailure::None;
 }
 
 
@@ -874,8 +985,8 @@ std::vector<SurfaceGraph::Key> SurfaceGraph::neighbors(
 std::vector<SurfacePoint> SurfaceGraph::plan(
   const SurfacePoint & start,const SurfacePoint & goal) const
 {
-  if(config_.narrow_clearance_margin<=0.0 ||
-    config_.narrow_clearance_margin>=config_.clearance_margin) {return planAtMargin(start,goal);}
+  const auto hard=narrowTransitMargin(config_);
+  if(!hard) {return planAtMargin(start,goal);}
   auto nominal=config_;
   if(nominal.search_deadline!=std::chrono::steady_clock::time_point::max()) {
     const auto now=std::chrono::steady_clock::now();
@@ -896,7 +1007,7 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     if(!path.empty()) {return path;}
   } catch(const SurfaceSearchTimeout &) {}
   auto narrow=config_;
-  narrow.clearance_margin=std::max(0.01,narrow.narrow_clearance_margin);
+  narrow.clearance_margin=*hard;
   // Search half-cell poses; collisions still use the full original voxels.
   narrow.xy_resolution=std::min(narrow.xy_resolution,tree_.getResolution()*0.5);
   return SurfaceGraph(tree_,narrow).planAtMargin(start,goal);

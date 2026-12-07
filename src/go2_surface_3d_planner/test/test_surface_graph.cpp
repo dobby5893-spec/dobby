@@ -595,6 +595,92 @@ TEST(SurfaceGraph, NarrowFallbackNeverBridgesMissingSupport)
   EXPECT_TRUE(SurfaceGraph(tree,cfg).plan({0,0,0,0},{1,0,0,0}).empty());
 }
 
+TEST(SurfaceGraph, SharedTransitVerificationRequiresOneMarginAcrossBothMaps)
+{
+  using go2_surface_3d_planner::MotionFailure;
+  using go2_surface_3d_planner::verifySurfacePath;
+  octomap::OcTree open(.1);
+  addFloor(open,2.,1.);
+  open.updateInnerOccupancy();
+  auto corridor=open;
+  for(double x=.35;x<.85;x+=.1) {
+    for(double y:{-.25,.25})corridor.updateNode(octomap::point3d(x,y,.25),true);
+  }
+  corridor.updateInnerOccupancy();
+  auto cfg=config();
+  cfg.collision_radius=.18;
+  cfg.clearance_margin=.04;
+  cfg.narrow_clearance_margin=.01;
+  const std::vector<SurfacePoint> route{{0,0,0,0},{.5,0,0,0},{1.2,0,0,0}};
+
+  EXPECT_EQ(verifySurfacePath({{&open,cfg},{&open,cfg}},route).effective_margin,.04);
+  auto narrow=verifySurfacePath({{&open,cfg},{&corridor,cfg}},route);
+  EXPECT_EQ(narrow.effective_margin,.01);
+  ASSERT_TRUE(narrow.nominal_failure);
+  EXPECT_EQ(narrow.nominal_failure->map_index,1U);
+  EXPECT_EQ(narrow.nominal_failure->segment,0U);
+  EXPECT_EQ(narrow.nominal_failure->motion.failure,MotionFailure::Clearance);
+  EXPECT_NEAR(narrow.nominal_failure->motion.minimum_gap,.02,1e-6);
+  EXPECT_TRUE(narrow.nominal_failure->motion.complete_gap);
+
+  auto disabled=cfg;
+  disabled.narrow_clearance_margin=0.;
+  const auto disabled_check=verifySurfacePath({{&open,disabled},{&corridor,disabled}},route);
+  EXPECT_FALSE(disabled_check.effective_margin);
+  EXPECT_FALSE(disabled_check.narrow_failure);
+
+  auto undersized=cfg;
+  undersized.collision_radius=.195;
+  undersized.narrow_clearance_margin=.005;  // Floor3D safety floor is still 1 cm.
+  auto below_hard=verifySurfacePath({{&open,undersized},{&corridor,undersized}},route);
+  EXPECT_FALSE(below_hard.effective_margin);
+  ASSERT_TRUE(below_hard.narrow_failure);
+  EXPECT_DOUBLE_EQ(below_hard.narrow_failure->margin,.01);
+  EXPECT_EQ(below_hard.narrow_failure->motion.failure,MotionFailure::Clearance);
+}
+
+TEST(SurfaceGraph, NarrowTransitDoesNotOverrideLiveCollisionSupportOrTimeout)
+{
+  using go2_surface_3d_planner::MotionFailure;
+  using go2_surface_3d_planner::verifySurfacePath;
+  octomap::OcTree paired(.1);
+  addFloor(paired,2.,1.);
+  paired.updateNode(octomap::point3d(.35,.25,.25),true);
+  paired.updateInnerOccupancy();
+  const std::vector<SurfacePoint> route{{0,0,0,0},{.5,0,0,0},{1.2,0,0,0}};
+  auto cfg=config();
+  cfg.collision_radius=.18;
+  cfg.clearance_margin=.04;
+  cfg.narrow_clearance_margin=.01;
+
+  auto live=paired;
+  live.updateNode(octomap::point3d(.95,.05,.25),true);
+  live.updateInnerOccupancy();
+  auto collision=verifySurfacePath({{&paired,cfg},{&live,cfg}},route);
+  EXPECT_FALSE(collision.effective_margin);
+  ASSERT_TRUE(collision.narrow_failure);
+  EXPECT_EQ(collision.narrow_failure->map_index,1U);
+  EXPECT_EQ(collision.narrow_failure->segment,1U);
+  EXPECT_EQ(collision.narrow_failure->motion.failure,MotionFailure::Collision);
+
+  auto unsupported=paired;
+  for(double x=.6;x<1.;x+=.05)for(double y=-.3;y<.35;y+=.05) {
+    unsupported.setNodeValue(octomap::point3d(x,y,-.05),unsupported.getClampingThresMinLog());
+  }
+  unsupported.updateInnerOccupancy();
+  auto support=verifySurfacePath({{&paired,cfg},{&unsupported,cfg}},route);
+  EXPECT_FALSE(support.effective_margin);
+  ASSERT_TRUE(support.narrow_failure);
+  EXPECT_EQ(support.narrow_failure->motion.failure,MotionFailure::Support);
+
+  cfg.search_deadline=std::chrono::steady_clock::now()-std::chrono::seconds(1);
+  auto expired=verifySurfacePath({{&paired,cfg}},route);
+  EXPECT_FALSE(expired.effective_margin);
+  ASSERT_TRUE(expired.nominal_failure);
+  EXPECT_EQ(expired.nominal_failure->motion.failure,MotionFailure::Timeout);
+  EXPECT_FALSE(expired.narrow_failure);
+}
+
 TEST(SurfaceGraph, HalfVoxelPoseSearchPreservesNominalMarginBetweenGridCentres)
 {
   octomap::OcTree tree(.1);addFloor(tree,2.,1.);

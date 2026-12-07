@@ -276,15 +276,16 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
 
   auto verify_config=config;
   verify_config.search_deadline=std::chrono::steady_clock::time_point::max();
-  SurfaceGraph nominal_graph(*map,verify_config);
-  bool nominal_route=true;
-  for (std::size_t i=1;i<points.size();++i) {
-    if(!nominal_graph.isMotionValid(points[i-1],points[i])) {nominal_route=false;break;}
-  }
-  if(!nominal_route) {
-    RCLCPP_WARN(node_->get_logger(),
-      "Verified narrow passage route: nominal margin %.3fm, hard margin %.3fm; full body and support sweeps preserved",
-      config.clearance_margin,config.narrow_clearance_margin);
+  if(const auto hard=narrowTransitMargin(config)) {
+    const auto verified=verifySurfacePath({{map.get(),verify_config}},points);
+    if(!verified.effective_margin) {
+      throw nav2_core::PlannerException("Surface3DPlanner failed final swept-path verification");
+    }
+    if(*verified.effective_margin==*hard) {
+      RCLCPP_WARN(node_->get_logger(),
+        "Verified narrow passage route: nominal margin %.3fm, hard margin %.3fm; full body and support sweeps preserved",
+        config.clearance_margin,*hard);
+    }
   }
 
   nav_msgs::msg::Path path;

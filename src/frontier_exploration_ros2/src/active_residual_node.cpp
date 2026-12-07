@@ -125,12 +125,22 @@ void FrontierExplorerNode::dispatchResidualPath() {
  if(core_->goal_in_progress){reject("navigation_owner_changed");return;}
  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
  nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint;
- {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;}
+ double live_time;
+ uint64_t live_digest;
+ {
+  std::lock_guard<std::mutex> lock(surface_map_mutex_);
+  pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;
+  live_time=surface_map_time_s_;live_digest=surface_map_source_digest_;
+ }
  if(!pair || !hint || !live || floorDigest(*hint)!=pair->version.floor_digest) {
   residual_wait_reason_="paired_map_pending";return;
  }
- const double age=get_clock()->now().seconds()-rclcpp::Time(pair->floor->header.stamp).seconds();
+ const double now=get_clock()->now().seconds();
+ const double age=now-rclcpp::Time(pair->floor->header.stamp).seconds();
  if(age<-.1 || age>1.5){residual_wait_reason_="floor_slice_age";return;}
+ if(live_time<0 || now-live_time<-.1 || now-live_time>3.) {
+  residual_wait_reason_="live_octomap_age";return;
+ }
  if(const auto reason=spatialVersionFailure(residual_option_evidence_,*pair)){reject(reason);return;}
  const auto actual=getCurrentPose();
  if(!actual){residual_wait_reason_="localization_unavailable";return;}
@@ -169,73 +179,89 @@ void FrontierExplorerNode::dispatchResidualPath() {
   }
  }
 
- // Revalidate the returned route and observation against relevant geometry,
- // instead of treating every change in the old rectangular digest as unsafe.
- const char * changed=spatialMapFailure(residual_option_evidence_,*pair,live.get());
- if(!changed && residual_option_evidence_.spatial_band) {
-  const auto [bottom,top]=*residual_option_evidence_.spatial_band;
-  const auto & route_bounds=residual_option_evidence_.dependencies.back();
-  const double body_radius=surface_goal_config_.collision_radius+std::abs(surface_goal_config_.cylinder_offset)+
-    surface_goal_config_.clearance_margin;
-  for(const auto & pose:path.poses) {
-   const auto & p=pose.pose.position;
-   if(p.x-body_radius<route_bounds.min_x || p.x+body_radius>route_bounds.max_x ||
-      p.y-body_radius<route_bounds.min_y || p.y+body_radius>route_bounds.max_y ||
-      p.z-surface_goal_config_.support_probe_depth<bottom || p.z+surface_goal_config_.body_height>top) {
-    changed="returned_route_outside_candidate_volume";break;
-   }
-  }
- }
- if(changed) {
-  auto config=surface_goal_config_;config.continuous_floor_region.clear();
-  VisibilitySensor sensor;
-  ResidualPose start;
-  try {
-   const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
-   const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);
-   const auto & q=feet.transform.rotation;
-   start={feet.transform.translation.x,feet.transform.translation.y,feet.transform.translation.z,residualYaw(q)};
-   config.support_reference_height=actual->position.z-start.z;
-   sensor.x=mount.transform.translation.x;sensor.y=mount.transform.translation.y;sensor.z=mount.transform.translation.z;
-   sensor.qx=mount.transform.rotation.x;sensor.qy=mount.transform.rotation.y;
-   sensor.qz=mount.transform.rotation.z;sensor.qw=mount.transform.rotation.w;
-   sensor.min_pitch=visibility_min_pitch_*M_PI/180.;sensor.max_pitch=visibility_max_pitch_*M_PI/180.;
-  }catch(const tf2::TransformException &){residual_wait_reason_="observation_tf_unavailable";return;}
-  config.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
+ // Always recheck the returned geometry, including the real start connector.
+ // Even a source-identical snapshot does not describe a planner's chosen path.
+ using namespace go2_surface_3d_planner;
+ auto config=surface_goal_config_;config.continuous_floor_region.clear();
+ VisibilitySensor sensor;
+ ResidualPose start;
+ try {
+  const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+  const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);
+  const double feet_age=now-rclcpp::Time(feet.header.stamp).seconds();
+  if(feet_age<-.1 || feet_age>.5){residual_wait_reason_="observation_tf_stale";return;}
+  start={feet.transform.translation.x,feet.transform.translation.y,feet.transform.translation.z,
+    residualYaw(feet.transform.rotation)};
+  config.support_reference_height=actual->position.z-start.z;
+  sensor.x=mount.transform.translation.x;sensor.y=mount.transform.translation.y;sensor.z=mount.transform.translation.z;
+  sensor.qx=mount.transform.rotation.x;sensor.qy=mount.transform.rotation.y;
+  sensor.qz=mount.transform.rotation.z;sensor.qw=mount.transform.rotation.w;
+  sensor.min_pitch=visibility_min_pitch_*M_PI/180.;sensor.max_pitch=visibility_max_pitch_*M_PI/180.;
+ }catch(const tf2::TransformException &){residual_wait_reason_="observation_tf_unavailable";return;}
+
+ std::vector<SurfacePoint> points{start};
+ points.reserve(path.poses.size()+1);
+ for(const auto & p:path.poses)points.push_back({
+   p.pose.position.x,p.pose.position.y,p.pose.position.z,residualYaw(p.pose.orientation)});
+ config.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
+ const auto hard=narrowTransitMargin(config);
+ auto log_failure=[&](const SurfacePathFailure & failure,const char * stage) {
+  const auto & from=failure.from;const auto & to=failure.to;
+  RCLCPP_WARN(get_logger(),
+    "Residual path check token=%lu stage=%s source=%s segment=%zu from=(%.3f,%.3f,%.3f,%.3f) to=(%.3f,%.3f,%.3f,%.3f) margin=%.3f narrow_enabled=%d narrow_margin=%.3f min_sampled_gap=%.4f complete_gap=%d reason=%s paired=(%lu,%lu,%lu,%ld) live=(%lu,%.6f)",
+    residual_token_,stage,failure.map_index==0?"paired":"live",failure.segment,
+    from.x,from.y,from.z,from.yaw,to.x,to.y,to.z,to.yaw,failure.margin,int(hard.has_value()),
+    hard.value_or(config.clearance_margin),
+    std::isfinite(failure.motion.minimum_gap)?failure.motion.minimum_gap:std::numeric_limits<double>::quiet_NaN(),
+    int(failure.motion.complete_gap),motionFailureName(failure.motion.failure),pair->version.octomap_generation,
+    pair->version.floor_map_generation,pair->version.source_digest,pair->source_stamp_ns,live_digest,live_time);
+ };
+ std::vector<SurfacePathMap> maps;
+ try {
   for(const auto * tree:{pair->tree.get(),live.get()}) {
    auto current=config;
-   try {
-    const ResidualPose body{actual->position.x,actual->position.y,actual->position.z,residualYaw(actual->orientation)};
-    if(!go2_surface_3d_planner::configureSupportPlane(current,*tree,body)) {
-     reject("start_support_unverified");return;
-    }
-    go2_surface_3d_planner::SurfaceGraph graph(*tree,current);
-    if(!graph.isWalkableSurface(terminal)){reject("returned_endpoint_support_or_clearance_changed");return;}
-    auto previous=start;
-    for(const auto & p:path.poses) {
-     const ResidualPose next{p.pose.position.x,p.pose.position.y,p.pose.position.z,residualYaw(p.pose.orientation)};
-     if(!graph.isMotionValid(previous,next)){reject("route_swept_volume_changed");return;}
-     previous=next;
-    }
-    // Floor3D may snap the goal to a supported terminal within its tolerance.
-    // The returned terminal is where the controller can stop. Checking an
-    // invented final segment to the unsnapped request rejects valid routes.
-    bool visible=false;
-    for(int cell:residual_option_->visible_cells) {
-     if(std::chrono::steady_clock::now()>=config.search_deadline)
-      throw go2_surface_3d_planner::SurfaceSearchTimeout();
-     if(cell<0 || size_t(cell)>=pair->floor->data.size() || pair->floor->data[cell]>=0)continue;
-     const auto position=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
-     if(hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
-    }
-    if(!visible){reject("observation_visibility_changed");return;}
-   }catch(const go2_surface_3d_planner::SurfaceSearchTimeout &){reject("spatial_revalidation_timeout");return;}
+   const ResidualPose body{actual->position.x,actual->position.y,actual->position.z,residualYaw(actual->orientation)};
+   if(!configureSupportPlane(current,*tree,body)) {
+    log_failure({maps.size(),0,points[0],points[1],MotionCheck{MotionFailure::Support},config.clearance_margin},"origin");
+    reject("start_support_unverified");return;
+   }
+   // The observation stop retains the nominal standstill margin even if
+   // the route travels through a narrow gap.
+   SurfaceGraph graph(*tree,current);
+   if(!graph.isWalkableSurface(terminal)) {
+    log_failure({maps.size(),points.size()-2,terminal,terminal,graph.inspectMotion(terminal,terminal),
+      config.clearance_margin},"observation_stance");
+    reject("returned_endpoint_support_or_clearance_changed");return;
+   }
+   bool visible=false;
+   for(int cell:residual_option_->visible_cells) {
+    if(std::chrono::steady_clock::now()>=config.search_deadline)throw SurfaceSearchTimeout();
+    if(cell<0 || size_t(cell)>=pair->floor->data.size() || pair->floor->data[cell]>=0)continue;
+    const auto position=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+    if(hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
+   }
+   if(!visible){reject("observation_visibility_changed");return;}
+   maps.push_back({tree,std::move(current)});
    if(pair->tree.get()==live.get())break;
   }
-  RCLCPP_INFO(get_logger(),"Residual route and terminal revalidated token=%lu region=%lu path_poses=%zu change=%s requested=(%.3f,%.3f,%.3f) terminal=(%.3f,%.3f,%.3f)",
-   residual_token_,residual_region_,path.poses.size(),changed,target.x,target.y,target.z,
-   terminal.x,terminal.y,terminal.z);
+ }catch(const SurfaceSearchTimeout &) {
+  log_failure({maps.size(),0,start,terminal,MotionCheck{MotionFailure::Timeout},config.clearance_margin},"observation_precheck");
+  reject("spatial_revalidation_timeout");return;
  }
+ const auto verified=verifySurfacePath(maps,points);
+ if(verified.nominal_failure)log_failure(*verified.nominal_failure,"nominal_transit");
+ if(verified.narrow_failure)log_failure(*verified.narrow_failure,"narrow_transit");
+ if(!verified.effective_margin) {
+  const auto & failure=verified.narrow_failure?verified.narrow_failure:verified.nominal_failure;
+  reject(failure && failure->motion.failure==MotionFailure::Timeout?
+    "spatial_revalidation_timeout":"route_swept_volume_changed");
+  return;
+ }
+ RCLCPP_INFO(get_logger(),
+   "Residual route and terminal revalidated token=%lu region=%lu path_poses=%zu margin=%.3f narrow=%d snapshots=%zu paired=(%lu,%lu,%lu) live=%lu requested=(%.3f,%.3f,%.3f) terminal=(%.3f,%.3f,%.3f)",
+   residual_token_,residual_region_,path.poses.size(),*verified.effective_margin,int(*verified.effective_margin<config.clearance_margin),maps.size(),pair->version.octomap_generation,
+   pair->version.floor_map_generation,pair->version.source_digest,live_digest,target.x,target.y,target.z,
+   terminal.x,terminal.y,terminal.z);
  if(!core_->map || !core_->costmap){residual_wait_reason_="connected_costmap_pending";return;}
  ConnectedDispatch connected(*core_->costmap,*core_->map,core_->local_costmap,*actual,params_.global_frame,
   0.,params_.occ_threshold,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);

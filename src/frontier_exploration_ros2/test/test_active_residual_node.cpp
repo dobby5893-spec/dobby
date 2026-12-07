@@ -37,6 +37,30 @@ struct ActiveResidualNodeTestAccess {
   ASSERT_TRUE(plan.selected);auto selected=*plan.selected;selected.pose.z+=requested_height_offset;auto evidence=plan.evidence;ASSERT_TRUE(n.active_residual_.apply(std::move(plan)));
   n.floor_cleanup_mode_=true;n.beginResidualNav2Check(selected,id,evidence);
  }
+ static void beginTransit(FrontierExplorerNode & n,double y,bool narrow,bool wall,bool live_obstacle=false) {
+  auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto tree=std::make_shared<octomap::OcTree>(*pair->tree);
+  if(wall) {
+   for(double x=1.25;x<1.85;x+=.1)
+    tree->setNodeValue(octomap::point3d(x,1.75,.35),tree->getClampingThresMaxLog());
+  }
+  tree->updateInnerOccupancy();pair->tree=tree;
+  n.paired_floor_map_=pair;n.surface_map_=tree;n.surface_map_time_s_=n.now().seconds();
+  if(live_obstacle) {
+   auto live=std::make_shared<octomap::OcTree>(*tree);
+   live->setNodeValue(octomap::point3d(2.05,1.45,.35),live->getClampingThresMaxLog());
+   live->updateInnerOccupancy();n.surface_map_=live;
+  }
+  n.surface_goal_config_.clearance_margin=.04;
+  n.surface_goal_config_.narrow_clearance_margin=narrow?.01:0.;
+  pose(n,.5,y);
+  SpatialAttempt attempt;attempt.pose={2.75,y,0.,0.};
+  attempt.visible_cells={15*50+35,16*50+35};
+  auto evidence=beginMapEvidence(*pair,.5,y);
+  sealDependency(evidence,{0,0,0,5.,3.,0,0},*pair);
+  n.floor_cleanup_mode_=true;
+  n.beginResidualNav2Check(attempt,n.active_residual_.regions.begin()->first,evidence);
+ }
  static int phase(FrontierExplorerNode & n){return int(n.residual_phase_);}
  static SpatialOutcome outcome(FrontierExplorerNode & n) {
   EXPECT_FALSE(n.active_residual_.history.empty());
@@ -59,7 +83,8 @@ struct ActiveResidualNodeTestAccess {
    auto tree=std::make_shared<octomap::OcTree>(*p->tree);tree->updateNode(n.residual_unknown_window_.keys.front(),false);p->tree=tree;n.surface_map_=tree;
   }
   ++p->version.octomap_generation;++p->version.floor_map_generation;p->source_stamp_ns=source<0?n.now().nanoseconds():source;p->source_stamp=p->source_stamp_ns*1e-9;
-  n.paired_floor_map_=p;n.surface_hint_map_=f;
+  // This fixture publishes the unchanged live tree as well as its latest slice.
+  n.paired_floor_map_=p;n.surface_hint_map_=f;n.surface_map_time_s_=p->source_stamp;
  }
  static void updatePlannedEntrance(FrontierExplorerNode & n,int64_t source) {
   map(n,false,source);
@@ -408,5 +433,46 @@ TEST_F(ActiveResidualNode, RevalidationUsesTheSupportedPlannerTerminal) {
  A::changeOffRouteVoxel(*n);
  wait([&]{return A::phase(*n)==3;});
  EXPECT_EQ(navigation_calls,1);
+}
+}
+
+
+namespace frontier_exploration_ros2 {
+TEST_F(ActiveResidualNode, NominalTransitDispatchesNavigateToPose)
+{
+ A::beginTransit(*n,y,true,false);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, NarrowTransitDispatchesNavigateToPoseWithSafeTerminal)
+{
+ y=1.47;
+ A::beginTransit(*n,y,true,true);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, SubCentimeterTransitDoesNotDispatch)
+{
+ y=1.485;
+ A::beginTransit(*n,y,true,true);
+ wait([&]{return A::phase(*n)==0;});
+ EXPECT_EQ(navigation_calls,0);
+ EXPECT_EQ(A::outcome(*n),SpatialOutcome::StaleMap);
+}
+TEST_F(ActiveResidualNode, DisabledNarrowTransitDoesNotDispatch)
+{
+ y=1.47;
+ A::beginTransit(*n,y,false,true);
+ wait([&]{return A::phase(*n)==0;});
+ EXPECT_EQ(navigation_calls,0);
+ EXPECT_EQ(A::outcome(*n),SpatialOutcome::StaleMap);
+}
+TEST_F(ActiveResidualNode, NarrowTransitCannotOverrideNewObstacleInLiveMap)
+{
+ y=1.47;
+ A::beginTransit(*n,y,true,true,true);
+ wait([&]{return A::phase(*n)==0;});
+ EXPECT_EQ(navigation_calls,0);
+ EXPECT_EQ(A::outcome(*n),SpatialOutcome::StaleMap);
 }
 }
