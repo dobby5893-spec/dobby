@@ -158,6 +158,23 @@ def launch_setup(context):
          "exploration_enabled": start_exploration},
     )
 
+    def navigation_parameters(prior):
+        with open(frontier_params) as stream:
+            frontier_nodes = yaml.safe_load(stream)
+        polygon = next((node["ros__parameters"]["exploration_boundary_polygon"]
+                        for node in frontier_nodes.values()
+                        if "exploration_boundary_polygon" in node.get("ros__parameters", {})), [])
+        if not polygon:
+            return ground_parameter_file(navigation_params, prior)
+        with open(navigation_params) as stream:
+            navigation_nodes = yaml.safe_load(stream)
+        for node, plugin in (("planner_server", "Floor3D"), ("controller_server", "FollowPath")):
+            navigation_nodes[node]["ros__parameters"][plugin]["exploration_boundary_polygon"] = polygon
+        with tempfile.NamedTemporaryFile(mode="w", prefix="go2_nav_boundary_", suffix=".yaml",
+                                         delete=False) as stream:
+            yaml.safe_dump(navigation_nodes, stream)
+            return ground_parameter_file(stream.name, prior)
+
     def navigation_action(params):
         return GroupAction(actions=[
             SetParameter(name="bond_timeout", value=30.0),
@@ -168,6 +185,29 @@ def launch_setup(context):
     scan_planner = include(
         "scan_planner_nav2_controller", "scan_planner_go2.launch.py",
         {"use_sim_time": use_sim_time})
+
+    def frontier_parameters(prior, nav_params):
+        with open(nav_params) as stream:
+            nodes = yaml.safe_load(stream)
+        for name in ("local_costmap", "global_costmap"):
+            costmap = nodes[name][name]["ros__parameters"]
+            for layer in costmap["plugins"]:
+                settings = costmap[layer]
+                if not settings.get("enabled", True):
+                    continue
+                layer_type = settings.get("plugin")
+                if layer_type == "nav2_costmap_2d::InflationLayer":
+                    continue
+                if (layer_type != "nav2_costmap_2d::StaticLayer" or
+                        settings.get("map_topic") != "/map_floor"):
+                    return ground_parameter_file(frontier_params, prior)
+        with open(frontier_params) as stream:
+            frontier_nodes = yaml.safe_load(stream)
+        frontier_nodes["frontier_explorer"]["ros__parameters"]["projection_costmaps_static_only"] = True
+        with tempfile.NamedTemporaryFile(mode="w", prefix="go2_frontier_projection_", suffix=".yaml",
+                                         delete=False) as stream:
+            yaml.safe_dump(frontier_nodes, stream)
+            return ground_parameter_file(stream.name, prior)
 
     def frontier_action(params):
         return include("frontier_exploration_ros2", "frontier_explorer.launch.py", {
@@ -208,6 +248,8 @@ def launch_setup(context):
     ground_enabled = LaunchConfiguration('continuous_ground_floor').perform(context).lower() == 'true'
 
     def dependent_actions(prior):
+        nav_params = navigation_parameters(prior)
+        frontier_config = frontier_parameters(prior, nav_params)
         parameters = []
         if prior:
             # A file preserves a double-array parameter on Humble.
@@ -218,10 +260,10 @@ def launch_setup(context):
         # Direct floor nodes inherit the same prior through this scope.
         return [GroupAction(actions=parameters + [
             floors,
-            TimerAction(period=4., actions=[navigation_action(ground_parameter_file(navigation_params, prior))]),
+            TimerAction(period=4., actions=[navigation_action(nav_params)]),
             TimerAction(period=7., actions=[scan_planner]),
             TimerAction(period=10., actions=[nav_rviz, pointcloud_rviz, trial_recorder, checkpoint]),
-            TimerAction(period=17., actions=[frontier_action(ground_parameter_file(frontier_params, prior))], condition=IfCondition(start_exploration)),
+            TimerAction(period=17., actions=[frontier_action(frontier_config)], condition=IfCondition(start_exploration)),
         ])]
 
     actions = [RegisterEventHandler(OnProcessExit(on_exit=physics_process_exited)),

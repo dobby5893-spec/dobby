@@ -47,6 +47,12 @@ public:
    for(auto k:t.cells)if(!known_.count(k))t.unrevealed.insert(k);
    task_=std::move(t);planning_sample_=now;planning_stamp_=stamp(map);last_empty_round_=now-3.;return true;
  }
+ // A spatial task supplies its own voxel gain, independent of 2D unknowns.
+ bool startSpatial(const OccupancyGrid2d & map,Point reference,double now) {
+   if(task_ || !is_inside_exploration_boundary(reference,boundary,boundary_margin))return false;
+   Task task;task.anchor=task.reference=reference;task_=std::move(task);
+   planning_sample_=now;planning_stamp_=stamp(map);return true;
+ }
  bool matches(const OccupancyGrid2d & map,Point reference) const {
    return task_ && associated(map,component(map,reference,reference),task_->cells);
  }

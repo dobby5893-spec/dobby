@@ -1,4 +1,5 @@
 #include "go2_surface_3d_planner/surface_graph.hpp"
+#include "go2_surface_3d_planner/exploration_boundary.hpp"
 
 #include <gtest/gtest.h>
 #include <octomap/OcTree.h>
@@ -593,6 +594,17 @@ TEST(SurfaceGraph, NarrowFallbackNeverBridgesMissingSupport)
   auto cfg=config();cfg.collision_radius=.18;cfg.clearance_margin=.04;
   cfg.narrow_clearance_margin=.01;cfg.snap_radius=0;
   EXPECT_TRUE(SurfaceGraph(tree,cfg).plan({0,0,0,0},{1,0,0,0}).empty());
+}
+
+TEST(SurfaceGraph, ReplannedSegmentCannotCrossConcavityBetweenInsidePoses)
+{
+  using go2_surface_3d_planner::ExplorationBoundaryPolygon;
+  using go2_surface_3d_planner::boundary_reentry_path;
+  const ExplorationBoundaryPolygon boundary{{0,0},{3,0},{3,3},{2,3},{2,1},{1,1},{1,3},{0,3}};
+  const SurfacePoint start{.5,2,0,0};
+  EXPECT_FALSE(boundary_reentry_path(start,std::vector<SurfacePoint>{{2.5,2,0,0}},boundary,0.));
+  const std::vector<SurfacePoint> inside{{.5,.5,0,0},{2.5,.5,0,0},{2.5,2,0,0}};
+  EXPECT_TRUE(boundary_reentry_path(start,inside,boundary,0.));
 }
 
 TEST(SurfaceGraph, SharedTransitVerificationRequiresOneMarginAcrossBothMaps)

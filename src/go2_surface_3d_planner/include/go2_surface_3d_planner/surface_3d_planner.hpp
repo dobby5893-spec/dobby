@@ -2,6 +2,8 @@
 #define GO2_SURFACE_3D_PLANNER__SURFACE_3D_PLANNER_HPP_
 
 #include "go2_surface_3d_planner/surface_graph.hpp"
+#include "go2_surface_3d_planner/exploration_boundary.hpp"
+#include "nav_msgs/msg/occupancy_grid.hpp"
 
 #include <nav2_core/global_planner.hpp>
 #include <octomap/OcTree.h>
@@ -45,10 +47,13 @@ private:
   std::string octomap_topic_{"/octomap_full"};
   double transform_tolerance_{0.2};
   SurfaceSearchConfig search_config_;
+  ExplorationBoundaryPolygon exploration_boundary_;
   std::shared_ptr<tf2_ros::Buffer> tf_;
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr map_sub_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr regions_sub_;
   std::vector<SurfaceExclusionRegion> stair_regions_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr floor_sub_;
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr floor_slice_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr failed_turn_sub_;
   std::vector<std::pair<double,TurnExclusionRegion>> failed_turns_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr unsupported_sub_;

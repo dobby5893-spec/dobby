@@ -7,6 +7,7 @@
 #include <vector>
 #include "frontier_exploration_ros2/exploration_boundary.hpp"
 #include "frontier_exploration_ros2/frontier_types.hpp"
+#include "go2_surface_3d_planner/surface_graph.hpp"
 
 namespace frontier_exploration_ros2
 {
@@ -133,6 +134,73 @@ public:
       }
     }
     return best;
+  }
+
+  // A projected hit is attributable only when the navigation cell and
+  // the source slice describe exactly the same square and both mark it
+  // occupied. Unknowns, inflation, and unmatched obstacle hits remain vetoes.
+  static bool projectionTransitCurrent(
+    const OccupancyGrid2d & floor, const OccupancyGrid2d & global, const OccupancyGrid2d & local,
+    const std::string & frame, const std::vector<go2_surface_3d_planner::SurfacePoint> & path,
+    const go2_surface_3d_planner::SurfaceSearchConfig & body)
+  {
+    if (!valid(floor,frame) || !valid(global,frame) || !valid(local,frame) || path.empty()) {
+      return false;
+    }
+    const auto aligned = [&](const OccupancyGrid2d & candidate) {
+      const auto & origin = floor.map().info.origin.position;
+      const auto & other = candidate.map().info.origin.position;
+      const double resolution = floor.map().info.resolution;
+      const double dx = (other.x-origin.x)/resolution, dy = (other.y-origin.y)/resolution;
+      return std::abs(candidate.map().info.resolution-resolution)<1e-8 &&
+        std::abs(dx-std::round(dx))<1e-5 && std::abs(dy-std::round(dy))<1e-5;
+    };
+    if (!aligned(global) || !aligned(local)) {return false;}
+    const auto accepts = [&](const OccupancyGrid2d & map, double cx, double cy, bool rolling) {
+      const double resolution = map.map().info.resolution;
+      const auto & origin = map.map().info.origin.position;
+      const double radius = body.collision_radius+body.clearance_margin;
+      const int min_x = int(std::floor((cx-radius-origin.x)/resolution));
+      const int max_x = int(std::floor((cx+radius-origin.x)/resolution));
+      const int min_y = int(std::floor((cy-radius-origin.y)/resolution));
+      const int max_y = int(std::floor((cy+radius-origin.y)/resolution));
+      for (int y=min_y;y<=max_y;++y) {
+        for (int x=min_x;x<=max_x;++x) {
+          const auto position=map.mapToWorld(x,y);
+          const double dx=std::max(0.,std::abs(cx-position.first)-resolution*.5);
+          const double dy=std::max(0.,std::abs(cy-position.second)-resolution*.5);
+          if (std::hypot(dx,dy)>radius) {continue;}
+          if (x<0 || y<0 || x>=map.getSizeX() || y>=map.getSizeY()) {
+            if (!rolling) {return false;}
+            continue;
+          }
+          const int cost=map.getCost(x,y);
+          int fx,fy;
+          if (!floor.worldToMapNoThrow(position.first,position.second,fx,fy)) {return false;}
+          const int observed=floor.getCost(fx,fy);
+          if ((cost!=0 || observed!=0) && !(cost==100 && observed==100)) {return false;}
+        }
+      }
+      return true;
+    };
+    auto previous=path.front();
+    for (const auto & next:path) {
+      const double turn=std::remainder(next.yaw-previous.yaw,2*M_PI);
+      const int steps=std::max({1,int(std::ceil(std::hypot(next.x-previous.x,next.y-previous.y)/body.sweep_resolution)),
+        int(std::ceil(std::abs(turn)/body.sweep_angle))});
+      for (int i=0;i<=steps;++i) {
+        if (std::chrono::steady_clock::now()>=body.search_deadline) {return false;}
+        const double t=double(i)/steps,yaw=previous.yaw+t*turn;
+        const double x=previous.x+t*(next.x-previous.x),y=previous.y+t*(next.y-previous.y);
+        for (double sign:{-1.,1.}) {
+          const double cx=x+sign*body.cylinder_offset*std::cos(yaw);
+          const double cy=y+sign*body.cylinder_offset*std::sin(yaw);
+          if (!accepts(global,cx,cy,false) || !accepts(local,cx,cy,true)) {return false;}
+        }
+      }
+      previous=next;
+    }
+    return true;
   }
 
 private:

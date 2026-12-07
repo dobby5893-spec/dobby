@@ -172,17 +172,40 @@ void FrontierExplorerNode::dispatchResidualPath() {
  if(!knownFreeBodyFootprint(grid,terminal,surface_goal_config_,params_.exploration_boundary_polygon)) {
   reject("returned_endpoint_footprint_changed");return;
  }
+ if(!core_->map || !core_->costmap){residual_wait_reason_="connected_costmap_pending";return;}
+ ConnectedDispatch connected(*core_->costmap,*core_->map,core_->local_costmap,*actual,params_.global_frame,
+  0.,params_.occ_threshold,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+ bool projection_transit=!connected.failure.empty() || !connected.choose({target.x,target.y},1e-6,1e-6);
  for(const auto & p:path.poses) {
-  int x,y;if(!grid.worldToMapNoThrow(p.pose.position.x,p.pose.position.y,x,y) || grid.getCost(x,y)!=0 ||
-     !is_inside_exploration_boundary({p.pose.position.x,p.pose.position.y},params_.exploration_boundary_polygon,0.)) {
-   reject("route_floor_cells_changed");return;
+  int x,y;
+  if(!grid.worldToMapNoThrow(p.pose.position.x,p.pose.position.y,x,y) || grid.getCost(x,y)<0) {
+   reject("route_floor_unknown");return;
+  }
+  projection_transit|=grid.getCost(x,y)>0;
+ }
+ if(projection_transit) {
+  // A merged lethal cell could come from a live layer on top of a static
+  // hit. Only the launch-proven static/inflation configuration permits
+  // interpreting overlap as a projection; the live 3D scan still vetoes.
+  if(!get_parameter("projection_costmaps_static_only").as_bool()) {
+   reject("projection_costmap_provenance_unknown");return;
+  }
+  const auto fresh=[&](const OccupancyGrid2d & m) {
+   const double age=now-rclcpp::Time(m.map().header.stamp).seconds();
+   return age>=-.1 && age<=3.;
+  };
+  if(!core_->local_costmap || floorDigest(core_->map->map())!=pair->version.floor_digest ||
+     !fresh(*core_->costmap) || !fresh(*core_->local_costmap)) {
+   residual_wait_reason_="projection_costmap_evidence_pending";return;
   }
  }
-
  // Always recheck the returned geometry, including the real start connector.
  // Even a source-identical snapshot does not describe a planner's chosen path.
  using namespace go2_surface_3d_planner;
  auto config=surface_goal_config_;config.continuous_floor_region.clear();
+ // Static projection exceptions require observed body-volume clearance on
+ // both maps in addition to the original support and collision checks.
+ if(projection_transit)config.require_known_clearance=true;
  VisibilitySensor sensor;
  ResidualPose start;
  try {
@@ -203,6 +226,10 @@ void FrontierExplorerNode::dispatchResidualPath() {
  points.reserve(path.poses.size()+1);
  for(const auto & p:path.poses)points.push_back({
    p.pose.position.x,p.pose.position.y,p.pose.position.z,residualYaw(p.pose.orientation)});
+ if(!boundary_return_path(start,points,params_.exploration_boundary_polygon,
+   params_.exploration_boundary_margin_m)) {
+  reject("route_exploration_boundary");return;
+ }
  config.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
  const auto hard=narrowTransitMargin(config);
  auto log_failure=[&](const SurfacePathFailure & failure,const char * stage) {
@@ -236,7 +263,8 @@ void FrontierExplorerNode::dispatchResidualPath() {
    bool visible=false;
    for(int cell:residual_option_->visible_cells) {
     if(std::chrono::steady_clock::now()>=config.search_deadline)throw SurfaceSearchTimeout();
-    if(cell<0 || size_t(cell)>=pair->floor->data.size() || pair->floor->data[cell]>=0)continue;
+    if(cell<0 || size_t(cell)>=pair->floor->data.size() ||
+       (!residual_option_->projection_only && pair->floor->data[cell]>=0))continue;
     const auto position=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
     if(hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
    }
@@ -257,17 +285,19 @@ void FrontierExplorerNode::dispatchResidualPath() {
     "spatial_revalidation_timeout":"route_swept_volume_changed");
   return;
  }
+ if(projection_transit) {
+  auto projection_config=config;projection_config.clearance_margin=*verified.effective_margin;
+  if(!ConnectedDispatch::projectionTransitCurrent(grid,*core_->costmap,*core_->local_costmap,
+     params_.global_frame,points,projection_config)) {
+   reject("projection_or_dynamic_costmap_conflict");return;
+  }
+  RCLCPP_INFO(get_logger(),"Residual transit verified with attributed static projection token=%lu",residual_token_);
+ }
  RCLCPP_INFO(get_logger(),
    "Residual route and terminal revalidated token=%lu region=%lu path_poses=%zu margin=%.3f narrow=%d snapshots=%zu paired=(%lu,%lu,%lu) live=%lu requested=(%.3f,%.3f,%.3f) terminal=(%.3f,%.3f,%.3f)",
    residual_token_,residual_region_,path.poses.size(),*verified.effective_margin,int(*verified.effective_margin<config.clearance_margin),maps.size(),pair->version.octomap_generation,
    pair->version.floor_map_generation,pair->version.source_digest,live_digest,target.x,target.y,target.z,
    terminal.x,terminal.y,terminal.z);
- if(!core_->map || !core_->costmap){residual_wait_reason_="connected_costmap_pending";return;}
- ConnectedDispatch connected(*core_->costmap,*core_->map,core_->local_costmap,*actual,params_.global_frame,
-  0.,params_.occ_threshold,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
- if(!connected.failure.empty() || !connected.choose({target.x,target.y},1e-6,1e-6)) {
-  finishResidualAttempt(SpatialOutcome::NavigationFailed,"connected_dispatch_rejected");return;
- }
  residual_option_->nav_checked=true;residual_phase_=ResidualPhase::Navigating;residual_dispatch_=core_->current_dispatch_id+1;
  residual_nav_started_=get_clock()->now().seconds();
  residual_nav_watchdog_=create_wall_timer(std::chrono::seconds(1),[this] {
@@ -390,7 +420,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
    // It supplies current geometry, but cannot attribute pre-baseline gain
    // to this observation. Ask Frontier to re-evaluate the new map.
    const auto & targets=residual_option_->visible_cells;
-   if(!targets.empty() && std::all_of(targets.begin(),targets.end(),[&](int cell) {
+   if(!residual_option_->projection_only && !targets.empty() &&
+      std::all_of(targets.begin(),targets.end(),[&](int cell) {
      return cell>=0 && size_t(cell)<pair->floor->data.size() && pair->floor->data[cell]>=0;
    })) {
     residual_option_->fresh_cloud=true;
@@ -412,7 +443,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
     OccupancyGrid2d grid(pair->floor);
     auto & cells=residual_option_->visible_cells;
     cells.erase(std::remove_if(cells.begin(),cells.end(),[&](int cell) {
-      return cell<0 || size_t(cell)>=pair->floor->data.size() || pair->floor->data[cell]>=0 ||
+      return cell<0 || size_t(cell)>=pair->floor->data.size() ||
+        (!residual_option_->projection_only && pair->floor->data[cell]>=0) ||
         !hasObservationRay(*pair->tree,view,grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX()),pair->floor->info.origin.position.z,sensor);
     }),cells.end());
     const auto measured_sensor=tf_buffer_->lookupTransform(params_.global_frame,visibility_sensor_frame_,
@@ -435,10 +467,13 @@ void FrontierExplorerNode::serviceActiveResidual() {
    active_observation_window_.no_gain_wait_s=params_.region_no_gain_wait_s;
    active_observation_window_.no_gain_budget_s=params_.region_no_gain_budget_s;
    OccupancyGrid2d observation_grid(*pair->floor);std::optional<std::pair<double,double>> reference;
-   for(int cell:region->second.frontier)if(observation_grid.getCost(cell%pair->floor->info.width,cell/pair->floor->info.width)<0) {
+   for(int cell:region->second.frontier)if(residual_option_->projection_only ||
+     observation_grid.getCost(cell%pair->floor->info.width,cell/pair->floor->info.width)<0) {
     reference=observation_grid.mapToWorld(cell%pair->floor->info.width,cell/pair->floor->info.width);break;
    }
-   if(!reference || !active_observation_window_.start(observation_grid,*reference,now)) {
+   if(!reference || !(residual_option_->projection_only?
+      active_observation_window_.startSpatial(observation_grid,*reference,now):
+      active_observation_window_.start(observation_grid,*reference,now))) {
     finishResidualAttempt(SpatialOutcome::StaleMap,"observation_baseline_region_changed");return;
    }
    active_observation_window_.arrived(OccupancyGrid2d(*pair->floor),{pose->position.x,pose->position.y},now,residual_option_->pose.yaw);
@@ -503,6 +538,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   const auto ingress=inspectFloorIngress(*pair,start,ingress_model,deadline);
   classifyResidualIngress(active_layout_,grid,ingress);
+  if(ingress.complete && !appendProjectionObservationTasks(active_layout_,*pair,ingress,surface_goal_config_,
+     params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline)) {
+   log_schedule("projection_inventory_unavailable");residual_audit_stability_.reset();return;
+  }
   active_layout_digest_=layout_key;
  }
  double sensor_offset=0,sensor_height=0;
@@ -593,6 +632,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
  sealResidualAudit(result,*pair,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,padding);
  result.epoch=random_epoch_;
  considerResidualCompletion(result,*pair,live.get(),now);
- RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,"Active residual assessment %s: %s",completionStatusName(result.status()),result.records().c_str());
+ RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000, "Active residual assessment %s: projection_pending=%zu %s",completionStatusName(result.status()),
+   result.projection_pending,result.records().c_str());
 }
 } // namespace frontier_exploration_ros2

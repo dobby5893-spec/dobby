@@ -131,6 +131,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
       }
     });
   surface_goal_validation_enabled_ = this->declare_parameter<bool>("surface_goal_validation_enabled",false);
+  declare_parameter<bool>("projection_costmaps_static_only",false);
   localization_watchdog_enabled_=declare_parameter<bool>("localization_watchdog_enabled",false);
   surface_goal_max_retreat_ = this->declare_parameter<double>("surface_goal_max_retreat",1.5);
   surface_goal_config_.snap_radius = 0.15;

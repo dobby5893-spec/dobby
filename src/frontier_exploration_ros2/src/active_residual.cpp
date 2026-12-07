@@ -167,7 +167,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    const ResidualPose origin{body.x,body.y,body.z-config.support_reference_height,body.yaw};
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
-    budgetCheck(deadline);auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;
+    budgetCheck(deadline);auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;option.projection_only=out.region.projection_only;
     const auto target_cell=*std::min_element(frontier.begin(),frontier.end(),[&](int a,int b) {
      const auto p=grid.mapToWorld(a%width,a/width),q=grid.mapToWorld(b%width,b/width);
      return std::hypot(p.first-xy.first,p.second-xy.second)<std::hypot(q.first-xy.first,q.second-xy.second);
@@ -304,12 +304,13 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     for(auto & sector:sectors){std::sort(sector.begin(),sector.end());longest=std::max(longest,sector.size());}
     std::vector<int> order;order.reserve(count);
     for(size_t i=0;i<longest;++i)for(const auto & sector:sectors)if(i<sector.size())order.push_back(sector[i].second);
-    const auto reachable=auditReachability(grid,out.evidence);
     if(out.region.scan_remaining<0)out.region.scan_remaining=count;
     for(;out.region.scan_remaining>0 && tested<batch;) {
      budgetCheck(deadline);const int cell=order[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
-     if(!reachable[cell] || grid.getCost(cell%width,cell/width)!=0)continue;
+     // A 2D disconnection identifies a hypothesis for SurfaceGraph,
+     // not a veto. Station footprints and every 3D route still require evidence.
+     if(grid.getCost(cell%width,cell/width)!=0)continue;
      auto xy=grid.mapToWorld(cell%width,cell/width);if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
      bool near=false;for(int target:frontier) {
       auto t=grid.mapToWorld(target%width,target/width);double d=std::hypot(t.first-xy.first,t.second-xy.second);if(d>=.1 && d<=4.){near=true;break;}

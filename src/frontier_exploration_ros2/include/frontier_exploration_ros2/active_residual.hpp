@@ -82,7 +82,7 @@ struct SpatialAttempt {
  uint64_t changed_digest{0};
  std::string terminal_reason;
  size_t free_voxels{0},occupied_voxels{0};double free_area{0},occupied_area{0},union_area{0},volume{0};
- bool nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
+ bool projection_only{false},nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
 };
 struct SpatialRegion {
  ResidualRegion region;std::vector<int> frontier;
@@ -92,7 +92,7 @@ struct SpatialRegion {
   size_t count=0;for(const auto & part:verified_partitions)count+=part.cells.size();
   return count;
  }
- bool transition{false},enumerated{false},verified_enclosed{false};
+ bool projection_only{false},transition{false},enumerated{false},verified_enclosed{false};
  int cursor{0},scan_remaining{-1};
  double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},executions{0},round_progress{0};unsigned rounds{0};
  ObservabilityModel proof_model;
@@ -213,7 +213,7 @@ public:
    auto d=dependency(w.region,grid,padding);auto h=regionalFloorDigest(grid,d,membership);
    const double floor_z=pair.floor->info.origin.position.z;
    mapHashMix(h,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));mapHashMix(h,w.stair);
-   mapHashMix(h,w.region.state=="verified_inaccessible");
+   mapHashMix(h,w.region.state=="verified_inaccessible");mapHashMix(h,w.projection_only);
    for(int cell:w.frontier)mapHashMix(h,cell);
    alive.insert(w.region.id);auto it=regions.find(w.region.id);
    const bool checked=it!=regions.end() && (it->second.verified_enclosed ||
@@ -221,7 +221,7 @@ public:
    const bool proof_current=checked && it->second.proof_geometry_digest &&
      it->second.proof_geometry_digest==proofRegionMapDigest(pair,w.region,it->second.proof_model,it->second.proof_max_step);
    if(it==regions.end() || it->second.dependency_hash!=h || (checked && !proof_current)) {
-    SpatialRegion r;r.region=w.region;r.frontier=w.frontier;r.transition=w.stair;r.dependency_hash=h;
+    SpatialRegion r;r.region=w.region;r.frontier=w.frontier;r.transition=w.stair;r.projection_only=w.projection_only;r.dependency_hash=h;
     // Preserve the next position in the lattice. Revisit a full pass in
     // rotated order, since newly opened space may precede the old cursor.
     if(it!=regions.end()) {
@@ -310,6 +310,7 @@ public:
   };
   for(const auto & item:regions) {
    const auto & state=item.second;
+   if(state.projection_only){++a.projection_pending;continue;}
    auto r=state.region;r.state=state.classification(budget);
    if(!state.verified_partitions.empty()) {
     std::vector<int> proven;

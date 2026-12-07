@@ -98,6 +98,16 @@ void Surface3DPlanner::configure(
       });
   }
   if(plugin_name_=="Floor3D") {
+    exploration_boundary_=decode_exploration_boundary(getOrDeclareParameter<std::vector<double>>(
+      node_,plugin_name_+".exploration_boundary_polygon",{}));
+    floor_sub_=node_->create_subscription<nav_msgs::msg::OccupancyGrid>("/map_floor",
+      rclcpp::QoS(1).reliable().transient_local(),[this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr slice) {
+        const auto & info=slice->info;
+        if(slice->header.frame_id!=planner_frame_ || info.resolution<=0. ||
+           slice->data.size()!=size_t(info.width)*info.height) {return;}
+        std::lock_guard<std::mutex> lock(map_mutex_);
+        floor_slice_=std::move(slice);
+      });
     failed_turn_sub_=node_->create_subscription<geometry_msgs::msg::PoseStamped>(
       "/planning/go2_failed_turn",rclcpp::QoS(8).reliable().transient_local(),
       [this](geometry_msgs::msg::PoseStamped::SharedPtr message) {
@@ -145,11 +155,11 @@ void Surface3DPlanner::configure(
 void Surface3DPlanner::cleanup()
 {
   map_sub_.reset();
-  regions_sub_.reset();
+  regions_sub_.reset();floor_sub_.reset();
   failed_turn_sub_.reset();failed_turns_.clear();unsupported_sub_.reset();unsupported_.clear();
   stair_regions_.clear();
   std::lock_guard<std::mutex> lock(map_mutex_);
-  map_.reset();
+  map_.reset();floor_slice_.reset();
 }
 
 void Surface3DPlanner::activate()
@@ -207,9 +217,11 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
   const geometry_msgs::msg::PoseStamped & goal)
 {
   std::shared_ptr<const octomap::OcTree> map;
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr floor;
   {
     std::lock_guard<std::mutex> lock(map_mutex_);
     map = map_;
+    floor = floor_slice_;
   }
   if (!map) {
     throw nav2_core::PlannerException("Surface3DPlanner is waiting for /octomap_full");
@@ -218,6 +230,9 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
   const auto start_map = toPlannerFrame(start);
   const auto goal_map = toPlannerFrame(goal);
   auto config = search_config_;
+  if (!is_inside_exploration_boundary(goal_map.pose.position.x,goal_map.pose.position.y,exploration_boundary_)) {
+    throw nav2_core::PlannerException("Floor3D goal crosses exploration boundary");
+  }
   {
     std::lock_guard<std::mutex> lock(map_mutex_);
     config.excluded_regions=stair_regions_;
@@ -275,13 +290,55 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
   }
 
   auto verify_config=config;
-  verify_config.search_deadline=std::chrono::steady_clock::time_point::max();
-  if(const auto hard=narrowTransitMargin(config)) {
+  // The action can request a new path independently of Explorer's preview.
+  // Reapply observed-body-space validation whenever that path crosses a
+  // floor projection. Absence of current projection data also requires it.
+  if(plugin_name_=="Floor3D") {
+    const double age=floor?(node_->now()-rclcpp::Time(floor->header.stamp)).seconds():
+      std::numeric_limits<double>::infinity();
+    const auto projected_block=[&](double x,double y) {
+      const auto & info=floor->info;
+      const int ix=int(std::floor((x-info.origin.position.x)/info.resolution));
+      const int iy=int(std::floor((y-info.origin.position.y)/info.resolution));
+      return ix<0 || iy<0 || ix>=int(info.width) || iy>=int(info.height) ||
+        floor->data[iy*info.width+ix]!=0;
+    };
+    verify_config.require_known_clearance|=age<-.1 || age>1.5;
+    if(!verify_config.require_known_clearance) {
+      auto a=points.front();
+      for(const auto & b:points) {
+        const int steps=std::max(1,int(std::ceil(std::hypot(a.x-b.x,a.y-b.y)/config.sweep_resolution)));
+        for(int i=0;i<=steps;++i) {
+          const double t=double(i)/steps;
+          if(projected_block(a.x+t*(b.x-a.x),a.y+t*(b.y-a.y))) {
+            verify_config.require_known_clearance=true;
+            break;
+          }
+        }
+        if(verify_config.require_known_clearance)break;
+        a=b;
+      }
+    }
+  }
+  // Search and final validation consume the same existing planning budget.
+  // Returning a path after the verification deadline would authorize an unchecked sweep.
+  if (plugin_name_=="Floor3D" && !exploration_boundary_.empty()) {
+    const auto & actual=start_map.pose.position;
+    if (!boundary_reentry_path(actual,points,exploration_boundary_,0.)) {
+      throw nav2_core::PlannerException("Floor3D path crosses exploration boundary");
+    }
+  }
+  if(plugin_name_=="Floor3D") {
+    const auto hard=narrowTransitMargin(config);
     const auto verified=verifySurfacePath({{map.get(),verify_config}},points);
     if(!verified.effective_margin) {
+      const auto & failure=verified.narrow_failure?verified.narrow_failure:verified.nominal_failure;
+      if(failure && failure->motion.failure==MotionFailure::Timeout) {
+        throw nav2_core::PlannerException("Floor3D final swept-path verification timed out");
+      }
       throw nav2_core::PlannerException("Surface3DPlanner failed final swept-path verification");
     }
-    if(*verified.effective_margin==*hard) {
+    if(hard && *verified.effective_margin==*hard) {
       RCLCPP_WARN(node_->get_logger(),
         "Verified narrow passage route: nominal margin %.3fm, hard margin %.3fm; full body and support sweeps preserved",
         config.clearance_margin,*hard);

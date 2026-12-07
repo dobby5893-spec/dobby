@@ -61,6 +61,27 @@ struct ActiveResidualNodeTestAccess {
   n.floor_cleanup_mode_=true;
   n.beginResidualNav2Check(attempt,n.active_residual_.regions.begin()->first,evidence);
  }
+ static void beginProjectedTransit(FrontierExplorerNode & n,bool dynamic_obstacle) {
+  n.set_parameter(rclcpp::Parameter("projection_costmaps_static_only",true));
+  auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*pair->floor);
+  for(int y=0;y<int(floor->info.height);++y)floor->data[y*50+15]=100;
+  floor->header.stamp=n.now();pair->floor=floor;pair->version.floor_digest=floorDigest(*floor);
+  n.paired_floor_map_=pair;n.surface_hint_map_=floor;n.surface_map_time_s_=n.now().seconds();
+  auto cost=std::make_shared<nav_msgs::msg::OccupancyGrid>(*floor);
+  if(dynamic_obstacle)cost->data[15*50+19]=100;
+  n.core_->map=OccupancyGrid2d(*floor);n.core_->costmap=OccupancyGrid2d(*floor);
+  n.core_->local_costmap=OccupancyGrid2d(*cost);
+  const auto id=n.active_residual_.regions.begin()->first;
+  VisibilitySensor sensor;sensor.z=.2;
+  auto plan=planSpatialRegion(*pair,n.active_residual_.regions.at(id),{.5,1.5,.21,0},
+   n.surface_goal_config_,sensor,{},0,5,4,4,n.random_epoch_);
+  ASSERT_TRUE(plan.selected);
+  const auto option=*plan.selected;
+  ASSERT_GT(option.pose.x,1.6);
+  const auto evidence=plan.evidence;ASSERT_TRUE(n.active_residual_.apply(std::move(plan)));
+  n.floor_cleanup_mode_=true;n.beginResidualNav2Check(option,id,evidence);
+ }
  static int phase(FrontierExplorerNode & n){return int(n.residual_phase_);}
  static SpatialOutcome outcome(FrontierExplorerNode & n) {
   EXPECT_FALSE(n.active_residual_.history.empty());
@@ -474,5 +495,22 @@ TEST_F(ActiveResidualNode, NarrowTransitCannotOverrideNewObstacleInLiveMap)
  wait([&]{return A::phase(*n)==0;});
  EXPECT_EQ(navigation_calls,0);
  EXPECT_EQ(A::outcome(*n),SpatialOutcome::StaleMap);
+}
+}
+
+
+namespace frontier_exploration_ros2 {
+TEST_F(ActiveResidualNode, ProjectedBarrierDoesNotDiscardVerifiedSpatialRoute)
+{
+ A::beginProjectedTransit(*n,false);
+ wait([&]{return A::phase(*n)==3;});
+ EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, ProjectedBarrierCannotMaskUnattributedLocalObstacle)
+{
+ A::beginProjectedTransit(*n,true);
+ wait([&]{return A::phase(*n)==0;});
+ EXPECT_EQ(navigation_calls,0);
+ EXPECT_EQ(A::lastVisit(*n).terminal_reason,"projection_or_dynamic_costmap_conflict");
 }
 }

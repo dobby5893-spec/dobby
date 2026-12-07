@@ -52,12 +52,12 @@ struct ResidualAudit {
  ObservabilityModel proof_model;
  std::optional<FloorIngressModel> ingress_model;
  double verification_deferred{0};
- size_t sites{0};std::vector<ResidualRegion> regions;
+ size_t sites{0},projection_pending{0};std::vector<ResidualRegion> regions;
  std::optional<std::pair<double,double>> reference,view;
  CompletionStatus status() const {
   if(!std::isfinite(remaining) || remaining<0 || closed!=0 ||
      std::abs(remaining-deferred-pending-transition-unobservable)>1e-4)return CompletionStatus::ERROR;
-  if(!complete || pending>0)return CompletionStatus::INCOMPLETE;
+  if(!complete || pending>0 || projection_pending>0)return CompletionStatus::INCOMPLETE;
   double total=0,verified_unobservable=0;bool blocked=false;
   for(const auto & region:regions) {
    if(!std::isfinite(region.area) || region.area<=0)return CompletionStatus::ERROR;
@@ -105,7 +105,10 @@ inline uint64_t residualMapFingerprint(const OccupancyGrid2d & m) {
  return hash;
 }
 struct ResidualLayout {
- struct Work {ResidualRegion region;std::vector<int> frontier;bool stair;int proof;};
+ struct Work {
+  ResidualRegion region;std::vector<int> frontier;bool stair;int proof;
+  bool projection_only{false};
+ };
  bool complete{true};double remaining{0};std::vector<Work> work;std::vector<int> reachable;
 };
 inline ResidualLayout extractResidualLayout(
@@ -172,6 +175,80 @@ inline ResidualLayout extractResidualLayout(
  }
  out.reachable=std::move(queue);return out;
 }
+// Known-free islands disconnected in 2D can still contain unobserved body
+// space. Only probe cells near a projected obstacle or in an isolated
+// known-free component. The extra tasks never alter the raw floor grid.
+inline bool appendProjectionObservationTasks(ResidualLayout & layout,const PairedFloorMap & pair,
+ const FloorIngress & ingress,const go2_surface_3d_planner::SurfaceSearchConfig & model,
+ const ExplorationBoundaryPolygon & boundary,double margin,
+ std::chrono::steady_clock::time_point deadline)
+{
+ using namespace go2_surface_3d_planner;
+ const OccupancyGrid2d grid(pair.floor);
+ const int width=grid.getSizeX(),height=grid.getSizeY();
+ const auto & data=pair.floor->data;
+ if(!ingress.complete || ingress.possible.size()!=data.size())return false;
+ std::vector<bool> reached(data.size(),false),needs_view(data.size(),false);
+ for(int cell:layout.reachable)reached[cell]=true;
+ auto config=model;
+ config.infer_flat_support=false;
+ config.continuous_floor_region.clear();
+ config.snap_radius=0.;
+ config.search_deadline=deadline;
+ SurfaceGraph graph(*pair.tree,config);
+ const double floor=pair.floor->info.origin.position.z;
+ const auto near_free=[&](int x,int y) {
+  for(const auto & [dx,dy]:std::array<std::pair<int,int>,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+   const int nx=x+dx,ny=y+dy;
+   if(nx>=0 && ny>=0 && nx<width && ny<height && data[ny*width+nx]==0)return true;
+  }
+  return false;
+ };
+ try {
+  for(size_t i=0;i<data.size();++i) {
+   if(std::chrono::steady_clock::now()>=deadline)return false;
+   const int x=i%width,y=i/width;
+   if(data[i]<0 || !ingress.possible[i] ||
+      (data[i]==0?reached[i]:!near_free(x,y)))continue;
+   const auto xy=grid.mapToWorld(x,y);
+   if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
+   // At least one observed supported stance must be physically possible;
+   // solely unknown columns and ordinary solid walls are not new tasks.
+   for(double yaw:{0.,M_PI/2.,M_PI/4.,-M_PI/4.}) {
+    const auto stance=graph.snapToSurface({xy.first,xy.second,floor,yaw});
+    if(!stance || std::abs(stance->z-floor)>model.max_step_height)continue;
+    for(double z=stance->z+model.body_bottom+.5*pair.tree->getResolution();
+      z<stance->z+model.body_height;z+=pair.tree->getResolution()) {
+     if(!pair.tree->search(xy.first,xy.second,z)){needs_view[i]=true;break;}
+    }
+    break;
+   }
+  }
+ } catch(const SurfaceSearchTimeout &) {return false;}
+ const double area=grid.map().info.resolution*grid.map().info.resolution;
+ for(size_t i=0;i<needs_view.size();++i) {
+  if(std::chrono::steady_clock::now()>=deadline)return false;
+  if(!needs_view[i])continue;
+  std::vector<int> cells{int(i)};
+  needs_view[i]=false;
+  for(size_t k=0;k<cells.size();++k) {
+   if(std::chrono::steady_clock::now()>=deadline)return false;
+   const int x=cells[k]%width,y=cells[k]/width;
+   for(int ny=std::max(0,y-1);ny<=std::min(height-1,y+1);++ny) {
+    for(int nx=std::max(0,x-1);nx<=std::min(width-1,x+1);++nx) {
+     const int next=ny*width+nx;
+     if(needs_view[next]){needs_view[next]=false;cells.push_back(next);}
+    }
+   }
+  }
+  std::sort(cells.begin(),cells.end());
+  auto id=sortedRegionIdentity(cells);mapHashMix(id,0x50524f4aULL);
+  ResidualRegion region{id,cells.size()*area,"unverified",cells};
+  layout.work.push_back({std::move(region),std::move(cells),false,0,true});
+ }
+ return true;
+}
+
 // Keep the raw 2D unknown inventory intact. Observations target possible
 // entrances along its boundary; interior targets are only a legacy fallback.
 inline void classifyResidualIngress(ResidualLayout & layout,const OccupancyGrid2d & grid,

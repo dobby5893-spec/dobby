@@ -20,6 +20,7 @@
 #include "tf2_ros/buffer.h"
 #include "scan_planner_nav2_controller/pose_path_tracker.hpp"
 #include "go2_surface_3d_planner/surface_graph.hpp"
+#include "go2_surface_3d_planner/exploration_boundary.hpp"
 #include "octomap_msgs/msg/octomap.hpp"
 
 namespace scan_planner_nav2_controller
@@ -105,11 +106,13 @@ private:
   double clearance_recovery_target_{0.05};
   rclcpp::Time replan_stamp_{0,0,RCL_ROS_TIME};
   go2_surface_3d_planner::SurfaceSearchConfig surface_config_;
+  go2_surface_3d_planner::ExplorationBoundaryPolygon exploration_boundary_;
   std::atomic<bool> stair_mode_{false},stair_path_{false};
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stair_mode_sub_;
   std::optional<go2_surface_3d_planner::SurfaceSearchConfig> last_support_plane_;
   std::mutex surface_mutex_;
   std::shared_ptr<const octomap::OcTree> surface_map_;
+  double surface_map_stamp_{-1.};
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr surface_sub_;
 };
 

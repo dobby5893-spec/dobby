@@ -64,6 +64,32 @@ struct ObservedEntrance
   }
 };
 
+TEST(FloorIngress, KnownFreeIslandWithUnobservedVolumeRemainsAnExplorationTask)
+{
+ ObservedEntrance fixture;
+ std::fill(fixture.floor->data.begin(),fixture.floor->data.end(),0);
+ fixture.tree->clear();
+ for(int y=0;y<fixture.height;++y)for(int x=0;x<fixture.width;++x) {
+  if(x==19)fixture.floor->data[y*fixture.width+x]=100;
+  fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,-.025),3.f);
+  if(x<19)fixture.wall(x,y,false);
+ }
+ const auto pair=fixture.pair();
+ const auto original=pair.floor->data;
+ const auto deadline=Clock::now()+std::chrono::seconds(2);
+ auto layout=extractResidualLayout(OccupancyGrid2d(pair.floor),fixture.start,{},0.,deadline);
+ ASSERT_TRUE(layout.work.empty());
+ const auto ingress=inspectFloorIngress(pair,fixture.start,fixture.model,deadline);
+ ASSERT_TRUE(appendProjectionObservationTasks(layout,pair,ingress,{}, {},0.,deadline));
+ ASSERT_FALSE(layout.work.empty());
+ EXPECT_TRUE(std::all_of(layout.work.begin(),layout.work.end(),[](const auto & w){return w.projection_only;}));
+ EXPECT_DOUBLE_EQ(layout.remaining,0.);
+ EXPECT_EQ(pair.floor->data,original);
+ ActiveResidualBook book;
+ book.sync(layout,pair,{},0.,.3);
+ EXPECT_EQ(book.audit(10.,fixture.start).status(),CompletionStatus::INCOMPLETE);
+}
+
 TEST(FloorIngress, ObservedSolidBaseNeedsNoInteriorOrRoofEvidence)
 {
   ObservedEntrance fixture;

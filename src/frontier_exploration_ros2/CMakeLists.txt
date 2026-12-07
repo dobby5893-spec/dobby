@@ -61,6 +61,7 @@ target_include_directories(${PROJECT_NAME}_core PUBLIC
 )
 target_compile_features(${PROJECT_NAME}_core PUBLIC cxx_std_17)
 ament_target_dependencies(${PROJECT_NAME}_core
+  go2_surface_3d_planner
   action_msgs
   geometry_msgs
   nav_msgs
@@ -336,6 +337,7 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/include
   )
   ament_target_dependencies(test_qos_utils
+    go2_surface_3d_planner
     action_msgs
     geometry_msgs
     nav_msgs

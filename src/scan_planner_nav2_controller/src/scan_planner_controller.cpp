@@ -95,6 +95,9 @@ void ScanPlannerController::configure(
     surface_config_.body_bottom = go2_surface_3d_planner::getOrDeclareParameter<double>(node_,plugin_name_ + ".body_bottom", 0.15);
     surface_config_.body_height = go2_surface_3d_planner::getOrDeclareParameter<double>(node_,plugin_name_ + ".body_height", 0.48);
     surface_config_.clearance_margin = safety_margin_;
+    exploration_boundary_=go2_surface_3d_planner::decode_exploration_boundary(
+      go2_surface_3d_planner::getOrDeclareParameter<std::vector<double>>(
+        node_,plugin_name_+".exploration_boundary_polygon",{}));
     surface_config_.infer_flat_support = go2_surface_3d_planner::getOrDeclareParameter<bool>(node_,plugin_name_ + ".infer_flat_support", true);
     surface_config_.continuous_floor_region = go2_surface_3d_planner::getOrDeclareParameter<std::vector<double>>(node_, "continuous_floor_region", {});
     stair_mode_sub_=node_->create_subscription<std_msgs::msg::Bool>("/multifloor/stair_mode",rclcpp::QoS(1).reliable().transient_local(),
@@ -112,6 +115,7 @@ void ScanPlannerController::configure(
         tree.release();
         std::lock_guard<std::mutex> lock(surface_mutex_);
         surface_map_.reset(typed);
+        surface_map_stamp_=rclcpp::Time(message->header.stamp).seconds();
       });
     RCLCPP_INFO(node_->get_logger(), "Verified pose-path execution enabled: raw 3D body sweep, margin %.3fm", safety_margin_);
   }
@@ -306,8 +310,14 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     mapped = tf_->transform(mapped, planner_frame_, tf2::durationFromSec(transform_tolerance_));
   }
   std::shared_ptr<const octomap::OcTree> map;
-  {std::lock_guard<std::mutex> lock(surface_mutex_); map = surface_map_;}
+  double surface_stamp;
+  {std::lock_guard<std::mutex> lock(surface_mutex_);map=surface_map_;surface_stamp=surface_map_stamp_;}
   if (!map) {throw nav2_core::PlannerException("Pose controller waiting for 3D support map");}
+  const bool flat_motion=!stair_mode_.load();
+  const double map_age=node_->now().seconds()-surface_stamp;
+  if(flat_motion && (surface_stamp<0. || map_age<-.1 || map_age>3.)) {
+    throw nav2_core::PlannerException("Pose safety stop: live OctoMap is stale");
+  }
   PoseCommand requested;
   bool stalled_turn=false;PoseReference failed_target{};
   double height_offset = 0.0;
@@ -370,7 +380,8 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       const double speed=std::min(0.06,std::max(0.0,motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load())));
       const auto escape=recovery_graph.findClearanceRecovery(
         *stance,required_gap,speed*horizon,true);
-      if(escape) {
+      if(escape && (!flat_motion || go2_surface_3d_planner::boundary_reentry_step(
+        {stance->x,stance->y},{escape->x,escape->y},exploration_boundary_))) {
         geometry_msgs::msg::TwistStamped command;
         command.header.stamp=node_->now();
         command.header.frame_id=costmap_ros_->getBaseFrameID();
@@ -465,6 +476,8 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
           previous.x + dt * (std::cos(mid_yaw) * command.vx - std::sin(mid_yaw) * command.vy),
           previous.y + dt * (std::sin(mid_yaw) * command.vx + std::cos(mid_yaw) * command.vy),
           previous.z, previous.yaw + dt * command.wz};
+        if(flat_motion && !go2_surface_3d_planner::boundary_reentry_step(
+          {previous.x,previous.y},{next.x,next.y},exploration_boundary_))return false;
         const auto surface = graph.snapToSurface(next);
         if (!surface || !graph.isMotionValid(previous, *surface)) {
           const auto state=graph.diagnosePose(next);
