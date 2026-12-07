@@ -135,6 +135,47 @@ TEST(FloorIngress, EntranceOnOppositeSideCannotBeExcludedFromCurrentApproach)
   for(int cell:layout.work.front().frontier)EXPECT_EQ(cell%fixture.width,39);
 }
 
+TEST(FloorIngress, LowObstacleCannotCloseAllFeetHeights)
+{
+ ObservedEntrance fixture(0,false);
+ for(int y=9;y<=26;++y)for(int x=20;x<=40;++x) {
+   if(x!=20 && x!=40 && y!=9 && y!=26)continue;
+   // The hit at z=.325 blocks the nominal cross-section. A continuous
+   // alternative height just above it remains physically unruled out.
+   for(int layer=2;layer<7;++layer)
+     fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(layer+.5)*.05),3.f);
+ }
+ const auto layout=fixture.classified();
+ ASSERT_EQ(layout.work.size(),1u);
+ EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
+}
+
+TEST(FloorIngress, RaisedObservedGroundLeavesFixedHeightProofInapplicable)
+{
+ ObservedEntrance fixture;
+ for(int y=13;y<21;++y)for(int x=8;x<18;++x) {
+   const float px=(x+.5)*.05f,py=(y+.5)*.05f;
+   fixture.tree->setNodeValue(octomap::point3d(px,py,.275f),3.f);
+   for(int layer=6;layer<17;++layer)
+     fixture.tree->setNodeValue(octomap::point3d(px,py,(layer+.5)*.05f),-2.f);
+ }
+ const auto map=fixture.pair();
+ const auto terrain=inspectFloorIngress(map,fixture.start,fixture.model,Clock::now()+std::chrono::seconds(2));
+ EXPECT_FALSE(terrain.complete);
+ EXPECT_TRUE(terrain.height_context_unverified);
+ EXPECT_FALSE(terrain.excludes({18*fixture.width+28}));
+}
+
+TEST(FloorIngress, OpeningBetweenCellCentresRemainsPossible)
+{
+ // A 40 cm opening exceeds the orientation-independent inner body width.
+ // A coarse centre sample cannot certify this gap as blocked.
+ ObservedEntrance fixture(8);
+ const auto layout=fixture.classified();
+ ASSERT_EQ(layout.work.size(),1u);
+ EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
+}
+
 TEST(FloorIngress, ProjectionWithoutBodyHeightReturnsAndTimeoutStayUnverified)
 {
   ObservedEntrance fixture(0,false);
@@ -149,10 +190,17 @@ TEST(FloorIngress, ProjectionWithoutBodyHeightReturnsAndTimeoutStayUnverified)
 TEST(FloorIngress, ObservedDropDiffersFromUnknownSupport)
 {
   ObservedEntrance fixture(12);
-  fixture.floor->info.origin.position.z=-.23;
-  // The observer is outside a uniformly free, pruned 0.8 m cube. The
-  // floor-height band through the cube has been observed as empty.
+  fixture.floor->info.origin.position.z=-.31;
+  // A shallow observed void alone does not cover the entire support
+  // height range. Confirm that enlarging the observed volume adds proof.
   for(int x=32;x<48;++x)for(int y=16;y<32;++y)for(int z=-16;z<0;++z)
+    fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),-2.f);
+  fixture.tree->prune();
+  auto insufficient=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,
+    Clock::now()+std::chrono::seconds(1));
+  ASSERT_TRUE(insufficient.complete);
+  EXPECT_NE(insufficient.blocked[20*fixture.width+36],FloorIngress::ObservedDrop);
+  for(int x=32;x<64;++x)for(int y=0;y<32;++y)for(int z=-32;z<0;++z)
     fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),-2.f);
   fixture.tree->prune();
   const auto ingress=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,Clock::now()+std::chrono::seconds(1));

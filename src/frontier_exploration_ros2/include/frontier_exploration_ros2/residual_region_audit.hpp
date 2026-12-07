@@ -109,7 +109,8 @@ struct ResidualLayout {
   ResidualRegion region;std::vector<int> frontier;bool stair;int proof;
   bool projection_only{false};
  };
- bool complete{true};double remaining{0};std::vector<Work> work;std::vector<int> reachable;
+ bool complete{true},projection_complete{true};
+ double remaining{0};std::vector<Work> work;std::vector<int> reachable;
 };
 inline ResidualLayout extractResidualLayout(
  const OccupancyGrid2d & map,std::pair<double,double> robot,
@@ -187,7 +188,7 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
  const OccupancyGrid2d grid(pair.floor);
  const int width=grid.getSizeX(),height=grid.getSizeY();
  const auto & data=pair.floor->data;
- if(!ingress.complete || ingress.possible.size()!=data.size())return false;
+ if(ingress.complete && ingress.possible.size()!=data.size())return false;
  std::vector<bool> reached(data.size(),false),needs_view(data.size(),false);
  for(int cell:layout.reachable)reached[cell]=true;
  auto config=model;
@@ -208,7 +209,7 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
   for(size_t i=0;i<data.size();++i) {
    if(std::chrono::steady_clock::now()>=deadline)return false;
    const int x=i%width,y=i/width;
-   if(data[i]<0 || !ingress.possible[i] ||
+   if(data[i]<0 || (ingress.complete && !ingress.possible[i]) ||
       (data[i]==0?reached[i]:!near_free(x,y)))continue;
    const auto xy=grid.mapToWorld(x,y);
    if(!is_inside_exploration_boundary(xy,boundary,margin))continue;

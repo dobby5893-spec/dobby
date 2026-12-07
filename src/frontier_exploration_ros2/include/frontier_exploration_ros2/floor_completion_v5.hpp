@@ -173,9 +173,10 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
        region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE)continue;
     auto id=mapHashSeed();
     const bool inaccessible=region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
+    if(inaccessible && !ingress.excludes(
+        std::vector<int>(region.floor_cells.begin(),region.floor_cells.end())))return false;
     for(auto cell:region.floor_cells) {
       if(cell>=pair.floor->data.size() || pair.floor->data[cell]>=0 || !used.insert(cell).second ||
-         (inaccessible && ingress.possible[cell]) ||
          !is_inside_exploration_boundary(grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX()),
           boundary,report.boundary_margin))return false;
       mapHashMix(id,cell);

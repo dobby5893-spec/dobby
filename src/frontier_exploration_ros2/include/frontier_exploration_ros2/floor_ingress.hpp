@@ -4,6 +4,7 @@
 #include "go2_surface_3d_planner/surface_graph.hpp"
 #include <array>
 #include <tuple>
+#include <vector>
 
 namespace frontier_exploration_ros2
 {
@@ -34,6 +35,7 @@ struct FloorIngress
   enum Block : uint8_t {Open, ObservedCollision, ObservedDrop};
   std::vector<uint8_t> blocked, possible;
   bool complete{false};
+  bool height_context_unverified{false};
 
   bool excludes(const std::vector<int> & cells) const
   {
@@ -43,62 +45,84 @@ struct FloorIngress
   }
 };
 
-// Reuse the floor-grid connectivity model, but allow unknown cells and even
-// occupied projections unless body-height OctoMap hits prove a collision.
-// An occupied cross-section at the common height intersects the body for
-// all feet heights in the existing floor-target step band. A disk of radius
-// sqrt(r²-offset²) fits inside the two-cylinder union at every yaw.
+// Preserve optimistic XY connectivity. For every rejected centre square,
+// prove collision across a continuous range of foot heights and every yaw.
+// Unknown voxels never contribute to this proof.
 inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   std::chrono::steady_clock::time_point deadline)
 {
   FloorIngress result;
-  if(!body.valid())return result;
+  if(!body.valid() || !pair.floor || !pair.tree)return result;
   const OccupancyGrid2d grid(pair.floor);
   const int width=grid.getSizeX(), height=grid.getSizeY();
   int sx,sy;
-  if(!grid.worldToMapNoThrow(robot.first,robot.second,sx,sy) || grid.getCost(sx,sy)!=0)return result;
+  if(!grid.valid() || !grid.worldToMapNoThrow(robot.first,robot.second,sx,sy))return result;
   const auto & info=pair.floor->info;
   const double res=info.resolution,ox=info.origin.position.x,oy=info.origin.position.y;
-  const double z=info.origin.position.z+(body.bottom+body.height)*.5;
+  const double floor=info.origin.position.z;
   const double radius=std::sqrt(body.radius*body.radius-body.offset*body.offset)-1e-6;
-  if(radius<=0)return result;
+  if(radius<=0 || !std::isfinite(floor) || res<=0)return result;
   const double voxel=pair.tree->getResolution();
-  // A fully observed void must span every candidate feet height and the
-  // centre probe beneath it. Unknown or partial columns never reject a pose.
-  const double void_bottom=info.origin.position.z-2*body.step-body.support_probe-3*voxel;
-  const double void_top=info.origin.position.z+body.step+voxel;
+  const double feet_low=floor-2*body.step,feet_high=floor+2*body.step;
   const auto expired=[&]{return std::chrono::steady_clock::now()>=deadline;};
   result.possible.resize(size_t(width)*height,0);
   result.blocked.resize(result.possible.size(),0);
-  auto addBlockedCells=[&](double plane,FloorIngress::Block reason) {
-    const octomap::point3d lo(ox-radius,oy-radius,plane),hi(ox+width*res+radius,oy+height*res+radius,plane);
-    for(auto it=pair.tree->begin_leafs_bbx(lo,hi), end=pair.tree->end_leafs_bbx();it!=end;++it) {
-      if(expired())return false;
-      const double half=it.getSize()*.5;
-      const bool occupied=pair.tree->isNodeOccupied(*it);
-      if(reason==FloorIngress::ObservedCollision) {
-        if(!occupied || std::abs(it.getZ()-plane)>=half-1e-8)continue;
-      }else if(occupied || it.getZ()-half>void_bottom || it.getZ()+half<void_top)continue;
-      const double left=it.getX()-half,right=it.getX()+half;
-      const double lower=it.getY()-half,upper=it.getY()+half;
-      const int min_x=std::max(0,int(std::floor((left-radius-ox)/res)));
-      const int max_x=std::min(width-1,int(std::floor((right+radius-ox)/res)));
-      const int min_y=std::max(0,int(std::floor((lower-radius-oy)/res)));
-      const int max_y=std::min(height-1,int(std::floor((upper+radius-oy)/res)));
-      for(int y=min_y;y<=max_y;++y)for(int x=min_x;x<=max_x;++x) {
-        // Reject a whole cell only if every continuous centre in its square
-        // intersects an obstacle or is above the same fully observed void.
-        const double dx=std::max({left-(ox+x*res),ox+(x+1)*res-right,0.});
-        const double dy=std::max({lower-(oy+y*res),oy+(y+1)*res-upper,0.});
-        const bool blocked=occupied ? dx*dx+dy*dy<radius*radius : dx==0 && dy==0;
-        if(blocked && !result.blocked[y*width+x])result.blocked[y*width+x]=reason;
+  using HeightInterval=std::pair<double,double>;
+  std::vector<std::vector<HeightInterval>> blocked_heights(result.blocked.size());
+  const octomap::point3d low(ox-radius,oy-radius,feet_low-body.support_probe-3*voxel);
+  const octomap::point3d high(ox+width*res+radius,oy+height*res+radius,feet_high+body.height);
+  for(auto it=pair.tree->begin_leafs_bbx(low,high),end=pair.tree->end_leafs_bbx();it!=end;++it) {
+    if(expired())return result;
+    const double half=it.getSize()*.5;
+    const double lx=it.getX()-half,rx=it.getX()+half,ly=it.getY()-half,ry=it.getY()+half;
+    const double lz=it.getZ()-half,rz=it.getZ()+half;
+    const bool occupied=pair.tree->isNodeOccupied(*it);
+    if(occupied && (rz>feet_high || rz<feet_low) &&
+       rz>=feet_low-body.step && rz<=feet_high+body.step) {
+      // An exposed support surface beyond the verified local step band
+      // makes the fixed-floor proof inapplicable. Leave entry verification
+      // to the target-specific spatial route worker.
+      const auto air=pair.tree->search(it.getX(),it.getY(),rz+body.bottom+.5*voxel);
+      const auto head=pair.tree->search(it.getX(),it.getY(),rz+body.height-.5*voxel);
+      if(air && head && !pair.tree->isNodeOccupied(air) && !pair.tree->isNodeOccupied(head))
+        result.height_context_unverified=true;
+    }
+    const double z_min=std::max(feet_low,lz-body.height+1e-8);
+    const double z_max=std::min(feet_high,rz-body.bottom-1e-8);
+    const bool void_column=!occupied && lz<=feet_low-body.step-body.support_probe-3*voxel &&
+      rz>=feet_high+voxel;
+    if((occupied && z_min>z_max) || (!occupied && !void_column))continue;
+    const int min_x=std::max(0,int(std::floor((lx-radius-ox)/res)));
+    const int max_x=std::min(width-1,int(std::floor((rx+radius-ox)/res)));
+    const int min_y=std::max(0,int(std::floor((ly-radius-oy)/res)));
+    const int max_y=std::min(height-1,int(std::floor((ry+radius-oy)/res)));
+    for(int y=min_y;y<=max_y;++y)for(int x=min_x;x<=max_x;++x) {
+      // The farthest corner of this centre square must intersect the
+      // occupied leaf even for the orientation-invariant inner body disk.
+      const double dx=std::max({lx-(ox+x*res),ox+(x+1)*res-rx,0.});
+      const double dy=std::max({ly-(oy+y*res),oy+(y+1)*res-ry,0.});
+      const auto cell=y*width+x;
+      if(occupied && dx*dx+dy*dy<radius*radius)blocked_heights[cell].emplace_back(z_min,z_max);
+      if(void_column && dx==0 && dy==0)result.blocked[cell]=FloorIngress::ObservedDrop;
+    }
+  }
+  if(result.height_context_unverified)return result;
+  for(size_t cell=0;cell<blocked_heights.size();++cell) {
+    if(expired())return result;
+    if(result.blocked[cell] || blocked_heights[cell].empty())continue;
+    auto & intervals=blocked_heights[cell];
+    std::sort(intervals.begin(),intervals.end());
+    double covered=feet_low;
+    for(const auto & [bottom,top]:intervals) {
+      if(bottom>covered)break;
+      covered=std::max(covered,top);
+      if(covered>=feet_high) {
+        result.blocked[cell]=FloorIngress::ObservedCollision;
+        break;
       }
     }
-    return true;
-  };
-  if(!addBlockedCells(z,FloorIngress::ObservedCollision) ||
-     !addBlockedCells((void_bottom+void_top)*.5,FloorIngress::ObservedDrop))return result;
+  }
 
   if(result.blocked[sy*width+sx])return result;
   std::vector<int> queue;

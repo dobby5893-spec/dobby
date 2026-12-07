@@ -537,11 +537,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
     params_.exploration_boundary_margin_m,deadline);
   if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   const auto ingress=inspectFloorIngress(*pair,start,ingress_model,deadline);
-  classifyResidualIngress(active_layout_,grid,ingress);
-  if(ingress.complete && !appendProjectionObservationTasks(active_layout_,*pair,ingress,surface_goal_config_,
-     params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline)) {
-   log_schedule("projection_inventory_unavailable");residual_audit_stability_.reset();return;
+  if(!ingress.complete) {
+   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
+     "Residual ingress proof unavailable: %s; retaining potential entrances",
+     ingress.height_context_unverified?"terrain extends beyond flat-floor evidence":"incomplete map or proof budget");
   }
+  classifyResidualIngress(active_layout_,grid,ingress);
+  active_layout_.projection_complete=appendProjectionObservationTasks(active_layout_,*pair,ingress,
+    surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline);
+  if(!active_layout_.projection_complete)log_schedule("projection_inventory_unavailable");
   active_layout_digest_=layout_key;
  }
  double sensor_offset=0,sensor_height=0;
@@ -629,6 +633,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
  }
  log_schedule("no_eligible_observation_audit");
  auto result=active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model);
+ result.complete&=active_layout_.projection_complete;
  sealResidualAudit(result,*pair,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,padding);
  result.epoch=random_epoch_;
  considerResidualCompletion(result,*pair,live.get(),now);

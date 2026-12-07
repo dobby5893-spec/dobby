@@ -300,15 +300,16 @@ private:
   if(!maps::hasInaccessibleResiduals(message))return true;
   const auto model=maps::floorIngressModel(cfg_);
   if(!paired_floor_map_ || model.values()!=maps::completionIngressModel(message).values())return false;
-  const auto key=std::make_tuple(message.report_id,paired_floor_map_->version.floor_map_generation,
-    paired_floor_map_->version.octomap_generation);
+  const auto & version=paired_floor_map_->version;
+  const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
+    version.octomap_generation,version.floor_digest,version.source_digest);
   if(ingress_check_ && *ingress_check_==key)return true;
   if(!maps::completionIngressCurrent(message,*paired_floor_map_,model,
     std::chrono::steady_clock::now()+std::chrono::milliseconds(600)))return false;
   ingress_check_=key;
   return true;
  }
- mutable std::optional<std::tuple<std::string,uint64_t,uint64_t>> ingress_check_;
+ mutable std::optional<std::tuple<std::string,uint64_t,uint64_t,uint64_t,uint64_t>> ingress_check_;
  bool completionModelMatches(const Completion & message) const {
   if(!message.unobservable_area)return true;
   const auto model=currentObservabilityModel();
