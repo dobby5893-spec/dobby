@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 #include <octomap/OcTree.h>
 
+#include <algorithm>
 #include <cmath>
+#include <functional>
 
 namespace
 {
@@ -82,6 +84,59 @@ TEST(SurfaceGraph, ClimbsConnectedStepsInThreeDimensions)
     EXPECT_LE(std::abs(path[i].z - path[i - 1].z), 0.11 + 1e-9);
   }
   EXPECT_TRUE(contains_vertical_motion);
+}
+
+void addObservedTerrain(octomap::OcTree & tree, const std::function<int(int)> & top)
+{
+  const double voxel=tree.getResolution();
+  for(int ix=-8;ix<=58;++ix)for(int iy=-12;iy<=12;++iy) {
+    const double x=(ix+.5)*voxel,y=(iy+.5)*voxel;
+    for(int iz=-6;iz<top(ix);++iz)
+      tree.setNodeValue(octomap::point3d(x,y,(iz+.5)*voxel),3.f);
+    for(int iz=top(ix);iz<=18;++iz)
+      tree.setNodeValue(octomap::point3d(x,y,(iz+.5)*voxel),-2.f);
+  }
+}
+
+TEST(SurfaceGraph, TallVerticalFaceProvidesNoIntermediateStandingSurface)
+{
+  octomap::OcTree tree(.05);
+  addObservedTerrain(tree,[](int x){return x<18?0:6;});
+  SurfaceSearchConfig cfg;
+  cfg.search_padding_xy=.25;cfg.snap_radius=.1;cfg.snap_vertical_range=.1;
+  const SurfaceGraph graph(tree,cfg);
+  ASSERT_TRUE(graph.isWalkableSurface({.3,0.,0.}));
+  ASSERT_TRUE(graph.isWalkableSurface({2.4,0.,.30}));
+  EXPECT_FALSE(graph.snapToSurface({.95,0.,.15}));
+  EXPECT_TRUE(graph.plan({.3,0.,0.},{2.4,0.,.30}).empty());
+}
+
+TEST(SurfaceGraph, ThreeObservedShortStepsPermitCumulativeClimb)
+{
+  octomap::OcTree tree(.05);
+  addObservedTerrain(tree,[](int x){return 2*((x>=14)+(x>=26)+(x>=38));});
+  SurfaceSearchConfig cfg;
+  cfg.search_padding_xy=.25;cfg.snap_radius=.1;cfg.snap_vertical_range=.1;
+  const SurfaceGraph graph(tree,cfg);
+  const auto path=graph.plan({.3,0.,0.},{2.4,0.,.30});
+  ASSERT_GE(path.size(),4u);
+  EXPECT_NEAR(path.front().z,0.,.025);
+  EXPECT_NEAR(path.back().z,.30,.025);
+  for(size_t i=1;i<path.size();++i)EXPECT_TRUE(graph.isMotionValid(path[i-1],path[i]));
+}
+
+TEST(SurfaceGraph, ObservedRampPermitsSameCumulativeClimb)
+{
+  octomap::OcTree tree(.05);
+  addObservedTerrain(tree,[](int x){return std::clamp((x-8)/4,0,6);});
+  SurfaceSearchConfig cfg;
+  cfg.search_padding_xy=.25;cfg.snap_radius=.1;cfg.snap_vertical_range=.1;
+  const SurfaceGraph graph(tree,cfg);
+  const auto path=graph.plan({.3,0.,0.},{2.4,0.,.30});
+  ASSERT_GE(path.size(),4u);
+  EXPECT_NEAR(path.front().z,0.,.025);
+  EXPECT_NEAR(path.back().z,.30,.025);
+  for(size_t i=1;i<path.size();++i)EXPECT_TRUE(graph.isMotionValid(path[i-1],path[i]));
 }
 
 TEST(SurfaceGraph, SnapsNoisyFloorHeightToVoxelTopRatherThanOccupiedCentre)

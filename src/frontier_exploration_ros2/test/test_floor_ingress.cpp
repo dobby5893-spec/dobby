@@ -279,6 +279,27 @@ TEST(FloorIngress, RefinedCropCanCloseAThinGapWithoutRulingOutAnotherEntrance)
  EXPECT_FALSE(refinedFloorIngressExcludes(pair,fixture.start,fixture.model,ingress,cells,deadline()));
 }
 
+TEST(FloorIngress, OrientationProofKeepsStraightTransitAndRejectsAnInsufficientWidth)
+{
+ ObservedEntrance fixture(6);
+ auto model=fixture.model;
+ model.radius=.22;model.offset=.17;
+ auto pair=fixture.pair();
+ const auto deadline=[] {return Clock::now()+std::chrono::seconds(2);};
+ auto layout=extractResidualLayout(OccupancyGrid2d(pair.floor),fixture.start,{},0.,deadline());
+ ASSERT_EQ(layout.work.size(),1u);
+ const auto cells=layout.work.front().region.cells;
+ auto ingress=inspectFloorIngress(pair,fixture.start,model,deadline());
+ ASSERT_TRUE(ingress.complete);
+ EXPECT_FALSE(ingress.excludes(cells));
+ EXPECT_TRUE(refinedFloorIngressExcludes(pair,fixture.start,model,ingress,cells,deadline()));
+
+ fixture.open(11);
+ pair=fixture.pair();
+ ingress=inspectFloorIngress(pair,fixture.start,model,deadline());
+ EXPECT_FALSE(refinedFloorIngressExcludes(pair,fixture.start,model,ingress,cells,deadline()));
+}
+
 TEST(FloorIngress, OpeningBetweenCellCentresRemainsPossible)
 {
  // A 40 cm opening exceeds the orientation-independent inner body width.

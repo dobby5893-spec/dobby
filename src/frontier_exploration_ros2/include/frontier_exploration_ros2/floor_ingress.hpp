@@ -75,7 +75,7 @@ struct IngressHeightBand {double low, high;};
 inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   IngressHeightBand feet, IngressHeightBand & expanded,
-  std::chrono::steady_clock::time_point deadline,bool allow_external_start=false)
+  std::chrono::steady_clock::time_point deadline,bool allow_external_start=false,int yaw_bins=1)
 {
   FloorIngress result;
   if(!body.valid() || !pair.floor || !pair.tree)return result;
@@ -91,15 +91,24 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   const double radius=std::sqrt(body.radius*body.radius-body.offset*body.offset)-1e-6;
   if(radius<=0 || !std::isfinite(floor) || res<=0)return result;
   const double voxel=pair.tree->getResolution();
+  const double reach=yaw_bins==1?radius:body.radius+std::abs(body.offset);
+  const double sector_radius=body.radius-2*std::abs(body.offset)*std::sin(M_PI/(2*yaw_bins))-1e-6;
+  std::vector<std::pair<double,double>> offsets;
+  for(int yaw=0;yaw<yaw_bins;++yaw) {
+    const double heading=2*M_PI*yaw/yaw_bins;
+    offsets.emplace_back(body.offset*std::cos(heading),body.offset*std::sin(heading));
+  }
   const auto [feet_low, feet_high]=feet;
   const auto expired=[&]{return std::chrono::steady_clock::now()>=deadline;};
   result.possible.resize(size_t(width)*height,0);
   result.blocked.resize(result.possible.size(),0);
   result.elevation_context.resize(result.possible.size(),0);
   using HeightInterval=std::pair<double,double>;
-  std::vector<std::vector<HeightInterval>> blocked_heights(result.blocked.size());
-  const octomap::point3d low(ox-radius,oy-radius,feet_low-body.step-body.support_probe-3*voxel);
-  const octomap::point3d high(ox+width*res+radius,oy+height*res+radius,feet_high+body.height);
+  const size_t states=result.blocked.size()*yaw_bins;
+  std::vector<std::vector<HeightInterval>> blocked_heights(states);
+  std::vector<uint8_t> impossible(states,0),visited(states,0);
+  const octomap::point3d low(ox-reach,oy-reach,feet_low-body.step-body.support_probe-3*voxel);
+  const octomap::point3d high(ox+width*res+reach,oy+height*res+reach,feet_high+body.height);
   for(auto it=pair.tree->begin_leafs_bbx(low,high),end=pair.tree->end_leafs_bbx();it!=end;++it) {
     if(expired())return result;
     const double half=it.getSize()*.5;
@@ -127,54 +136,85 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
     const bool void_column=!occupied && lz<=feet_low-body.step-body.support_probe-3*voxel &&
       rz>=feet_high+voxel;
     if((occupied && z_min>z_max) || (!occupied && !void_column))continue;
-    const int min_x=std::max(0,int(std::floor((lx-radius-ox)/res)));
-    const int max_x=std::min(width-1,int(std::floor((rx+radius-ox)/res)));
-    const int min_y=std::max(0,int(std::floor((ly-radius-oy)/res)));
-    const int max_y=std::min(height-1,int(std::floor((ry+radius-oy)/res)));
+    const int min_x=std::max(0,int(std::floor((lx-reach-ox)/res)));
+    const int max_x=std::min(width-1,int(std::floor((rx+reach-ox)/res)));
+    const int min_y=std::max(0,int(std::floor((ly-reach-oy)/res)));
+    const int max_y=std::min(height-1,int(std::floor((ry+reach-oy)/res)));
     for(int y=min_y;y<=max_y;++y)for(int x=min_x;x<=max_x;++x) {
-      // The farthest corner of this centre square must intersect the
-      // occupied leaf even for the orientation-invariant inner body disk.
-      const double dx=std::max({lx-(ox+x*res),ox+(x+1)*res-rx,0.});
-      const double dy=std::max({ly-(oy+y*res),oy+(y+1)*res-ry,0.});
-      const auto cell=y*width+x;
-      if(occupied && dx*dx+dy*dy<radius*radius)blocked_heights[cell].emplace_back(z_min,z_max);
+      const auto distance=[&](double shift_x,double shift_y) {
+        const double left=ox+x*res+shift_x,bottom=oy+y*res+shift_y;
+        return std::make_pair(std::max({lx-left,left+res-rx,0.}),
+          std::max({ly-bottom,bottom+res-ry,0.}));
+      };
+      const auto [dx,dy]=distance(0.,0.);
+      const int cell=y*width+x;
       if(void_column && dx==0 && dy==0)result.blocked[cell]=FloorIngress::ObservedDrop;
-    }
-  }
-  for(size_t cell=0;cell<blocked_heights.size();++cell) {
-    if(expired())return result;
-    if(result.blocked[cell] || blocked_heights[cell].empty())continue;
-    auto & intervals=blocked_heights[cell];
-    std::sort(intervals.begin(),intervals.end());
-    double covered=feet_low;
-    for(const auto & [bottom,top]:intervals) {
-      if(bottom>covered)break;
-      covered=std::max(covered,top);
-      if(covered>=feet_high) {
-        result.blocked[cell]=FloorIngress::ObservedCollision;
-        break;
+      if(!occupied)continue;
+      const bool inner=dx*dx+dy*dy<radius*radius;
+      for(int yaw=0;yaw<yaw_bins;++yaw) {
+        bool collision=inner;
+        if(!collision && yaw_bins>1 && sector_radius>0.) {
+          const auto [shift_x,shift_y]=offsets[yaw];
+          for(double sign:{-1.,1.}) {
+            const auto [sector_dx,sector_dy]=distance(sign*shift_x,sign*shift_y);
+            // Shrink by the largest cylinder displacement over the sector.
+            // Every position and heading represented by this state collides.
+            if(sector_dx*sector_dx+sector_dy*sector_dy<sector_radius*sector_radius) {
+              collision=true;
+              break;
+            }
+          }
+        }
+        if(collision)blocked_heights[cell*yaw_bins+yaw].emplace_back(z_min,z_max);
       }
     }
+  }
+  for(size_t cell=0;cell<result.blocked.size();++cell) {
+    if(expired())return result;
+    if(result.blocked[cell]==FloorIngress::ObservedDrop)continue;
+    bool all_headings_blocked=true;
+    for(int yaw=0;yaw<yaw_bins;++yaw) {
+      const size_t state=cell*yaw_bins+yaw;
+      auto & intervals=blocked_heights[state];
+      std::sort(intervals.begin(),intervals.end());
+      double covered=feet_low;
+      for(const auto & [bottom,top]:intervals) {
+        if(bottom>covered)break;
+        covered=std::max(covered,top);
+      }
+      impossible[state]=covered>=feet_high;
+      all_headings_blocked&=bool(impossible[state]);
+    }
+    if(all_headings_blocked)result.blocked[cell]=FloorIngress::ObservedCollision;
   }
 
   if(inside_start && result.blocked[sy*width+sx])return result;
   std::vector<int> queue;
-  auto seed=[&](int x,int y) {
-    const int index=y*width+x;
-    if(!result.blocked[index] && !result.possible[index]) {
-      queue.push_back(index);
-      result.possible[index]=1;
+  auto seed=[&](int x,int y,int yaw) {
+    const int cell=y*width+x,state=cell*yaw_bins+yaw;
+    if(!result.blocked[cell] && !impossible[state] && !visited[state]) {
+      queue.push_back(state);
+      visited[state]=1;
+      result.possible[cell]=1;
     }
   };
-  if(inside_start)seed(sx,sy);
   // Grid edges are not walls. A passage lost beyond the map remains possible.
-  for(int x=0;x<width;++x){seed(x,0);seed(x,height-1);}
-  for(int y=0;y<height;++y){seed(0,y);seed(width-1,y);}
+  for(int yaw=0;yaw<yaw_bins;++yaw) {
+    if(inside_start)seed(sx,sy,yaw);
+    for(int x=0;x<width;++x){seed(x,0,yaw);seed(x,height-1,yaw);}
+    for(int y=0;y<height;++y){seed(0,y,yaw);seed(width-1,y,yaw);}
+  }
   for(size_t i=0;i<queue.size();++i) {
     if(expired())return result;
-    const int x=queue[i]%width,y=queue[i]/width;
-    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx)
-      if(x+dx>=0 && x+dx<width && y+dy>=0 && y+dy<height)seed(x+dx,y+dy);
+    const int state=queue[i],cell=state/yaw_bins;
+    const int x=cell%width,y=cell/width,yaw=state%yaw_bins;
+    // Allow simultaneous translation and yaw changes, including diagonals.
+    // A continuous configuration-space path can only cross adjacent states.
+    const int turn=yaw_bins==1?0:1;
+    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+      if(x+dx<0 || x+dx>=width || y+dy<0 || y+dy>=height)continue;
+      for(int dt=-turn;dt<=turn;++dt)seed(x+dx,y+dy,(yaw+dt+yaw_bins)%yaw_bins);
+    }
   }
   result.bounded_complete=true;
   return result;
@@ -249,13 +289,23 @@ inline bool refinedFloorIngressExcludes(const PairedFloorMap & pair,
   local.floor=crop;
   const detail::IngressHeightBand band{floor_ingress.low_feet,floor_ingress.high_feet};
   auto expanded=band;
-  const auto refined=detail::inspectFloorIngressBand(local,robot,body,band,expanded,deadline,true);
-  if(!refined.bounded_complete || expanded.low!=band.low || expanded.high!=band.high)return false;
-  for(int cell:cells) {
-    const int x=factor*(cell%width-min_x),y=factor*(cell/width-min_y);
-    for(int dy=0;dy<factor;++dy)for(int dx=0;dx<factor;++dx)
-      if(refined.possible[(y+dy)*fine_width+x+dx])return false;
-  }
-  return true;
+  const auto excludes=[&](int yaw_bins,std::chrono::steady_clock::time_point budget) {
+    expanded=band;
+    const auto refined=detail::inspectFloorIngressBand(local,robot,body,band,expanded,budget,true,yaw_bins);
+    if(!refined.bounded_complete || expanded.low!=band.low || expanded.high!=band.high)return false;
+    for(int cell:cells) {
+      const int x=factor*(cell%width-min_x),y=factor*(cell/width-min_y);
+      for(int dy=0;dy<factor;++dy)for(int dx=0;dx<factor;++dx)
+        if(refined.possible[(y+dy)*fine_width+x+dx])return false;
+    }
+    return true;
+  };
+  if(excludes(1,deadline))return true;
+  if(size_t(fine_width)*fine_height>8192u)return false;
+  const auto orientation_budget=std::min(deadline,
+    std::chrono::steady_clock::now()+std::chrono::milliseconds(160));
+  // Finite bins partition continuous headings. Collision proof covers the
+  // entire extent of each blocked bin; sampling a stance cannot close it.
+  return excludes(16,orientation_budget);
 }
 }  // namespace frontier_exploration_ros2

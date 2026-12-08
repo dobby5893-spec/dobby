@@ -346,6 +346,12 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   // Path tracking may retain its own offset, but it must not redefine the floor.
   try {
     const auto feet=tf_->lookupTransform(planner_frame_, "base_footprint", tf2::TimePointZero);
+    const auto now=node_->now();
+    const rclcpp::Time stance_stamp(feet.header.stamp,now.get_clock_type());
+    const double stance_age=(now-stance_stamp).seconds();
+    if(flat_motion && (stance_stamp.nanoseconds()==0 || stance_age<-.1 || stance_age>.5)) {
+      throw nav2_core::PlannerException("Pose safety stop: localization transform is stale");
+    }
     collision_config.support_reference_height=p.z-feet.transform.translation.z;
   } catch (const tf2::TransformException &) {
     throw nav2_core::PlannerException("Pose controller waiting for current stance transform");
