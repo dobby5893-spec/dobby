@@ -150,6 +150,36 @@ TEST(ActiveResidual, UnrelatedRegionalUpdateRetainsOtherRegionsCursor) {
  for(const auto & r:b.regions){retained+=r.second.cursor==13 && r.second.scan_remaining==7;reset+=r.second.cursor==13 && r.second.scan_remaining==-1;}
  EXPECT_EQ(retained,1);EXPECT_EQ(reset,1);
 }
+TEST(ActiveResidual, RemoteRouteGeometryReopensAnExhaustedTaskWithoutNewLocalMap)
+{
+ auto p=scene(180);
+ auto l=layout(*p);
+ ASSERT_EQ(l.work.size(),1u);
+ ActiveResidualBook book;
+ book.sync(l,*p,{},0,.5);
+ auto & exhausted=book.regions.begin()->second;
+ exhausted.enumerated=true;
+ exhausted.spent=180.;
+ const auto id=exhausted.region.id;
+ exhausted.route_dependency=MapDependency{id,8.,.5,13.,2.5,0,0};
+ exhausted.route_height_band=std::make_pair(-.3,.9);
+ exhausted.route_dependency->octomap_hash=observedVolumeDigest(
+   *p->tree,*exhausted.route_dependency,-.3,.9);
+ SpatialAttempt observed;
+ observed.arrived=true;observed.fresh_cloud=true;
+ book.record(id,observed);
+ ++p->version.octomap_generation;
+ book.sync(l,*p,{},0,.5);
+ EXPECT_TRUE(book.waitingForEvidence(180.));
+ auto updated=std::make_shared<octomap::OcTree>(*p->tree);
+ updated->updateNode(octomap::point3d(12.,1.5,.30),true);
+ p->tree=updated;
+ ++p->version.octomap_generation;
+ book.sync(l,*p,{},0,.5);
+ EXPECT_EQ(book.next(180.),id);
+ EXPECT_EQ(book.history.size(),1u);
+}
+
 TEST(ActiveResidual, NewMeasuredOriginReevaluatesFailureWithoutErasingRealObservations) {
  ActiveResidualBook b;SpatialRegion r;r.region.id=1;r.enumerated=true;r.route_origin=std::make_pair(0.,0.);
  SpatialAttempt failed;failed.cell=1;failed.outcome=SpatialOutcome::NavigationFailed;r.attempts[1]=failed;

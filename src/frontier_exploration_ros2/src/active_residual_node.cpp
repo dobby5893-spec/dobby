@@ -74,7 +74,13 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
  if(!actual || std::hypot(actual->position.x-residual_option_->pose.x,actual->position.y-residual_option_->pose.y)>surface_goal_config_.goal_tolerance ||
     !measuredClearanceRestored(true)){finishResidualAttempt(SpatialOutcome::LocalizationInvalid);return;}
  residual_option_->arrived=true;residual_option_->pose.x=actual->position.x;residual_option_->pose.y=actual->position.y;
- residual_option_->pose.z=actual->position.z;residual_option_->pose.yaw=residualYaw(actual->orientation);
+ try {
+  const auto stance=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+  residual_option_->pose.z=stance.transform.translation.z;
+ } catch(const tf2::TransformException &) {
+  // The planned feet height remains a better reference than body-centre Z.
+ }
+ residual_option_->pose.yaw=residualYaw(actual->orientation);
  residual_arrived_at_=get_clock()->now().seconds();
  residual_scan_after_=get_clock()->now().nanoseconds();residual_input_scans_.clear();residual_phase_=ResidualPhase::AwaitBaseline;
  // Do not retain a full source tree while waiting for observation.
@@ -572,10 +578,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   const auto ingress=inspectFloorIngress(*pair,start,ingress_model,deadline);
   const bool transition_band=transition && verifiedTransitionBand(*transition,ingress);
+  const bool verified_spatial_start=grid.getCost(robot_x,robot_y)!=0 &&
+    ingress.complete && measuredClearanceRestored(false);
   active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
     params_.exploration_boundary_margin_m,deadline,[&](int x,int y) {
       return transition_band && verifiedTransitionCell(*pair->floor,*transition,ingress,y*grid.getSizeX()+x);
-    });
+    },{},verified_spatial_start);
   if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   if(!ingress.complete) {
    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
@@ -599,7 +607,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
   active_residual_.sync(active_layout_,*pair,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,padding,
     -std::max(2*surface_goal_config_.support_probe_depth,3*pair->tree->getResolution()),
     std::max(surface_goal_config_.body_height,sensor_height)+2*surface_goal_config_.max_step_height+3*pair->tree->getResolution());
-  if(active_residual_.revision!=revision)residual_audit_stability_.reset();
+  if(active_residual_.revision!=revision) {
+   residual_audit_stability_.reset();
+   if(residual_waiting_evidence_)entrance_search_requested_=true;
+  }
   active_sync_octomap_=pair->version.octomap_generation;active_sync_floor_=pair->version.floor_map_generation;
   publishFloorSpaceExclusions(active_layout_,active_residual_.regions,pair->floor->data.size());
  }
@@ -608,6 +619,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
   SpatialPlan result;
   try{result=active_plan_future_.get();}catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
   const auto * cause=result.epoch!=random_epoch_?"worker_epoch_changed":spatialVersionFailure(result.evidence,*pair);
+  if(!cause && result.region.route_dependency && result.region.route_height_band) {
+   const auto & route=*result.region.route_dependency;
+   const auto [low,high]=*result.region.route_height_band;
+   if(route.octomap_hash!=observedVolumeDigest(*pair->tree,route,low,high))
+    cause="worker_route_geometry_changed";
+  }
   if(!cause && std::hypot(pose->position.x-result.evidence.start_x,pose->position.y-result.evidence.start_y)>.3)
    cause="worker_start_moved";
   if(cause) {

@@ -117,16 +117,19 @@ inline ResidualLayout extractResidualLayout(
  const ExplorationBoundaryPolygon & boundary,double margin,
  std::chrono::steady_clock::time_point deadline,
  const std::function<bool(int,int)> & transition_cell={},
- const std::function<int(int,int)> & runtime_cell={}) {
+ const std::function<int(int,int)> & runtime_cell={},bool verified_spatial_start=false) {
  ResidualLayout out;
  const int w=map.getSizeX(),h=map.getSizeY();const double area=map.map().info.resolution*map.map().info.resolution;
  auto valid=[&](int x,int y){return x>=0 && y>=0 && x<w && y<h;};
  auto timed=[&](){return std::chrono::steady_clock::now()>=deadline;};
  std::vector<uint8_t> reach(w*h,0),seen(w*h,0);
  int sx,sy;
- if(!map.worldToMapNoThrow(robot.first,robot.second,sx,sy) || map.getCost(sx,sy)!=0 ||
-    !is_inside_exploration_boundary(robot,boundary,margin)) {out.complete=false;return out;}
- std::vector<int> queue{sy*w+sx};reach[sy*w+sx]=1;
+ if(!map.worldToMapNoThrow(robot.first,robot.second,sx,sy) ||
+    (map.getCost(sx,sy)!=0 && !verified_spatial_start) || !is_inside_exploration_boundary(robot,boundary,margin)) {out.complete=false;return out;}
+ // A verified spatial stance can project into an occupied or unknown cell.
+ // Keep the raw inventory and skip the fast 2D flood from such a stance.
+ std::vector<int> queue;
+ if(map.getCost(sx,sy)==0){queue.push_back(sy*w+sx);reach[sy*w+sx]=1;}
  const std::pair<int,int> cardinal[]={{1,0},{-1,0},{0,1},{0,-1}};
  for(size_t head=0;head<queue.size();++head) {
   if(timed()){out.complete=false;return out;}

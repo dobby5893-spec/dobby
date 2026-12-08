@@ -94,9 +94,11 @@ struct SpatialRegion {
  }
  bool projection_only{false},transition{false},enumerated{false},verified_enclosed{false};
  int cursor{0},scan_remaining{-1};
- double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},executions{0},round_progress{0};unsigned rounds{0};
+ double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},input_hash{0},executions{0},round_progress{0};unsigned rounds{0};
  ObservabilityModel proof_model;
  uint64_t proof_geometry_digest{0};double proof_max_step{0};
+ std::optional<MapDependency> route_dependency;
+ std::optional<std::pair<double,double>> route_height_band;
  std::optional<std::pair<double,double>> route_origin;std::set<std::pair<int64_t,int64_t>> evaluated_origins;
  std::map<int,SpatialAttempt> attempts;
  std::vector<std::pair<int,SpatialOutcome>> rejected;unsigned retry_limit{4};
@@ -211,7 +213,8 @@ public:
   // Fixed map-frame origin for cache identity. Changing the robot's pose alone
   // does not erase completed spatial observations.
   (void)boundary;(void)margin;
-  const std::vector<uint8_t> membership(grid.getSizeX()*grid.getSizeY(),0);
+  std::vector<uint8_t> membership(grid.getSizeX()*grid.getSizeY(),0);
+  for(int cell:layout.reachable)membership[cell]=1;
   for(const auto & w:layout.work) {
    auto d=dependency(w.region,grid,padding);auto h=regionalFloorDigest(grid,d,membership);
    const double floor_z=pair.floor->info.origin.position.z;
@@ -223,7 +226,14 @@ public:
      it->second.region.observation_proof || !it->second.verified_partitions.empty());
    const bool proof_current=checked && it->second.proof_geometry_digest &&
      it->second.proof_geometry_digest==proofRegionMapDigest(pair,w.region,it->second.proof_model,it->second.proof_max_step);
-   if(it==regions.end() || it->second.dependency_hash!=h || (checked && !proof_current)) {
+   bool route_changed=false;
+   if(it!=regions.end() && !it->second.resolved() &&
+      it->second.route_dependency && it->second.route_height_band) {
+    const auto & route=*it->second.route_dependency;
+    const auto [low,high]=*it->second.route_height_band;
+    route_changed=route.octomap_hash!=observedVolumeDigest(*pair.tree,route,low,high);
+   }
+   if(it==regions.end() || it->second.input_hash!=h || route_changed || (checked && !proof_current)) {
     SpatialRegion r;r.region=w.region;r.frontier=w.frontier;r.transition=w.stair;r.projection_only=w.projection_only;r.dependency_hash=h;
     // Preserve the next position in the lattice. Revisit a full pass in
     // rotated order, since newly opened space may precede the old cursor.
@@ -236,6 +246,9 @@ public:
       r.verified_partitions=it->second.verified_partitions;r.checked_partitions=it->second.checked_partitions;
      }
     }
+    // Fence asynchronous results computed under the previous route geometry.
+    mapHashMix(r.dependency_hash,revision+1);
+    r.input_hash=h;
     if(r.frontier.empty() && !r.transition && r.region.state!="verified_inaccessible") {
      r.enumerated=true;
      r.rejected.emplace_back(-1,SpatialOutcome::MapInsufficient);

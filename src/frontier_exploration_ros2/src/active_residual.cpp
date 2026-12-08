@@ -133,6 +133,8 @@ bool observationCoversCandidate(const PairedFloorMap & pair,const SpatialAttempt
  return visit.arrived && visit.fresh_cloud && visit.observed_geometry &&
    (visit.outcome==SpatialOutcome::ObservedGain || visit.outcome==SpatialOutcome::ObservedNoGain) &&
    std::hypot(visit.pose.x-candidate.pose.x,visit.pose.y-candidate.pose.y)<=.35 &&
+   std::abs(visit.pose.z-candidate.pose.z)<=pair.tree->getResolution() &&
+   std::abs(std::remainder(visit.pose.yaw-candidate.pose.yaw,2*M_PI))<=M_PI/8 &&
    !candidate.visible_cells.empty() && !candidate.expected_voxels.empty() &&
    std::includes(visit.visible_cells.begin(),visit.visible_cells.end(),candidate.visible_cells.begin(),candidate.visible_cells.end()) &&
    std::includes(visit.expected_voxels.begin(),visit.expected_voxels.end(),
@@ -258,6 +260,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        [&](const auto & entry) {
         const auto & visit=entry.second;
         return entry.first!=cell && std::hypot(visit.pose.x-option.pose.x,visit.pose.y-option.pose.y)<=.35 &&
+          std::abs(visit.pose.z-option.pose.z)<=voxel &&
+          std::abs(std::remainder(visit.pose.yaw-option.pose.yaw,2*M_PI))<=M_PI/8 &&
           std::includes(visit.expected_voxels.begin(),visit.expected_voxels.end(),
             option.expected_voxels.begin(),option.expected_voxels.end()) &&
           (visit.outcome==SpatialOutcome::Ready ||
@@ -268,6 +272,21 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      option.region_bounds=region_box;
      auto route_config=config;route_config.search_deadline=std::min(deadline,Clock::now()+
        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(4.,std::max(.5,budget/10.)))));
+     const double route_padding=config.search_padding_xy+padding+config.goal_tolerance;
+     MapDependency box{out.region.region.id,std::min(origin.x,stance->x)-route_padding,
+       std::min(origin.y,stance->y)-route_padding,std::max(origin.x,stance->x)+route_padding,
+       std::max(origin.y,stance->y)+route_padding,0,0};
+     const double z_padding=config.search_padding_z+config.support_probe_depth+config.body_height+2*voxel;
+     auto heights=std::make_pair(std::min(origin.z,stance->z)-z_padding,std::max(origin.z,stance->z)+z_padding);
+     if(out.region.route_dependency && out.region.route_height_band) {
+      const auto & prior=*out.region.route_dependency;
+      box.min_x=std::min(box.min_x,prior.min_x);box.min_y=std::min(box.min_y,prior.min_y);
+      box.max_x=std::max(box.max_x,prior.max_x);box.max_y=std::max(box.max_y,prior.max_y);
+      heights.first=std::min(heights.first,out.region.route_height_band->first);
+      heights.second=std::max(heights.second,out.region.route_height_band->second);
+     }
+     out.region.route_dependency=box;
+     out.region.route_height_band=heights;
      try {
       auto path=SurfaceGraph(*pair.tree,route_config).plan(origin,*stance);
       // Preserve v4's existing coarse-to-fine route verification, including
@@ -350,8 +369,6 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       auto t=grid.mapToWorld(target%width,target/width);double d=std::hypot(t.first-xy.first,t.second-xy.second);if(d>=.1 && d<=4.){near=true;break;}
      }
      if(!near || std::hypot(xy.first-body.x,xy.second-body.y)<=.35)continue;
-     const auto exact=out.region.attempts.find(cell);
-     if(exact!=out.region.attempts.end() && exact->second.arrived)continue;
      const auto cooling=std::find_if(recent.begin(),recent.end(),[&](const auto & visit) {
        return visit.cell==cell && pair.source_stamp<visit.verified_at+visit_cooldown && !visit.fresh_cloud;
      });
@@ -367,6 +384,11 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    }
   }
  }catch(const SurfaceSearchTimeout &){out.complete_input=false;}
+ if(out.region.route_dependency && out.region.route_height_band) {
+  auto & route=*out.region.route_dependency;
+  const auto [low,high]=*out.region.route_height_band;
+  route.octomap_hash=observedVolumeDigest(*pair.tree,route,low,high);
+ }
  if(out.selected) {
   // The SurfaceGraph search may leave the region's viewing envelope.
   const double route_padding=config.search_padding_xy+padding+config.goal_tolerance;
