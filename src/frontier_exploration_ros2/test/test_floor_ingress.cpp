@@ -94,6 +94,29 @@ TEST(FloorIngress, KnownFreeIslandWithUnobservedVolumeRemainsAnExplorationTask)
  EXPECT_EQ(book.audit(10.,fixture.start).status(),CompletionStatus::INCOMPLETE);
 }
 
+TEST(FloorIngress, ProjectionInventoryRetainsObservedLandingWithoutAValidHeading)
+{
+ ObservedEntrance fixture;
+ std::fill(fixture.floor->data.begin(),fixture.floor->data.end(),0);
+ fixture.tree->clear();
+ const int x=20,y=18;
+ const int cell=y*fixture.width+x;
+ fixture.floor->data[cell]=100;
+ const octomap::point3d landing((x+.5)*.05,(y+.5)*.05,.275);
+ fixture.tree->setNodeValue(landing,3.f);
+ fixture.tree->setNodeValue(octomap::point3d(landing.x(),landing.y(),.325),-2.f);
+ const auto pair=fixture.pair();
+ const auto deadline=Clock::now()+std::chrono::seconds(2);
+ auto layout=extractResidualLayout(OccupancyGrid2d(pair.floor),fixture.start,{},0.,deadline);
+ const auto ingress=inspectFloorIngress(pair,fixture.start,fixture.model,deadline);
+ ASSERT_TRUE(appendProjectionObservationTasks(layout,pair,ingress,{}, {},0.,deadline));
+ ASSERT_EQ(layout.work.size(),1u);
+ EXPECT_EQ(layout.work.front().frontier,std::vector<int>{cell});
+ EXPECT_TRUE(layout.work.front().projection_only);
+ EXPECT_DOUBLE_EQ(layout.remaining,0.);
+ EXPECT_EQ(pair.floor->data[cell],100);
+}
+
 TEST(FloorIngress, StairHintRequiresIndependentLowerFloorExclusion)
 {
  ObservedEntrance fixture;

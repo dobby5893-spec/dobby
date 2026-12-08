@@ -381,6 +381,8 @@ bool hasObservationRay(const octomap::OcTree &,const ResidualPose &,std::pair<do
  double,const VisibilitySensor &);
 uint64_t observationGeometryDigest(const PairedFloorMap &,const SpatialAttempt &,double,double);
 bool observationCoversCandidate(const PairedFloorMap &,const SpatialAttempt &,const SpatialAttempt &,double,double);
+bool bodyFootprintInsideFloor(const OccupancyGrid2d &,const ResidualPose &,
+ const go2_surface_3d_planner::SurfaceSearchConfig &,const ExplorationBoundaryPolygon &);
 bool knownFreeBodyFootprint(const OccupancyGrid2d &,const ResidualPose &,const go2_surface_3d_planner::SurfaceSearchConfig &,
  const ExplorationBoundaryPolygon & boundary={});
 UnknownVoxelWindow captureUnknownVoxels(const PairedFloorMap &,const ResidualRegion &,

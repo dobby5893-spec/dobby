@@ -50,8 +50,9 @@ bool hasObservationRay(const octomap::OcTree & tree,const ResidualPose & pose,st
  }
  return false;
 }
-bool knownFreeBodyFootprint(const OccupancyGrid2d & grid,const ResidualPose & pose,
- const SurfaceSearchConfig & config,const ExplorationBoundaryPolygon & boundary) {
+namespace {
+bool validateBodyFootprint(const OccupancyGrid2d & grid,const ResidualPose & pose,
+ const SurfaceSearchConfig & config,const ExplorationBoundaryPolygon & boundary, bool require_free) {
  const auto & info=grid.map().info;const double res=info.resolution,r=config.collision_radius+config.clearance_margin;
  for(double sign:{-1.,1.}) {
   const double cx=pose.x+sign*config.cylinder_offset*std::cos(pose.yaw),cy=pose.y+sign*config.cylinder_offset*std::sin(pose.yaw);
@@ -61,10 +62,21 @@ bool knownFreeBodyFootprint(const OccupancyGrid2d & grid,const ResidualPose & po
   for(int y=low_y;y<=high_y;++y)for(int x=low_x;x<=high_x;++x) {
    auto p=grid.mapToWorld(x,y);double dx=std::max(0.,std::abs(cx-p.first)-res*.5),dy=std::max(0.,std::abs(cy-p.second)-res*.5);
    if(std::hypot(dx,dy)>r)continue;
-   if(grid.getCost(x,y)!=0 || !is_inside_exploration_boundary(p,boundary,0.))return false;
+   if((require_free && grid.getCost(x,y)!=0) || !is_inside_exploration_boundary(p,boundary,0.))return false;
   }
  }return true;
 }
+}  // namespace
+
+bool knownFreeBodyFootprint(const OccupancyGrid2d & grid,const ResidualPose & pose,
+ const SurfaceSearchConfig & config,const ExplorationBoundaryPolygon & boundary) {
+ return validateBodyFootprint(grid,pose,config,boundary,true);
+}
+bool bodyFootprintInsideFloor(const OccupancyGrid2d & grid,const ResidualPose & pose,
+ const SurfaceSearchConfig & config,const ExplorationBoundaryPolygon & boundary) {
+ return validateBodyFootprint(grid,pose,config,boundary,false);
+}
+
 UnknownVoxelWindow captureUnknownVoxels(const PairedFloorMap & pair,const ResidualRegion & region,
  double below,double above,Clock::time_point deadline,size_t limit) {
  UnknownVoxelWindow w;w.resolution=pair.tree->getResolution();std::set<std::tuple<unsigned,unsigned,unsigned>> seen;
@@ -177,12 +189,22 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     bool supported=false,hidden=false,map_unknown=false,in_fov=false,route_rejected=false,stance_diagnosed=false;
     // Orientation bins select a safe navigation stance at ONE XY, following
     // the existing v4 audit. They never create separate in-place scan tasks.
+    const bool projected=grid.getCost(cell%width,cell/width)!=0;
+    const double offset=std::min(double(grid.map().info.resolution),voxel)*.25;
+    const auto offsets=residualStanceOffsets(offset);
+    for(const auto & [dx,dy]:offsets) {
     for(int k=0;k<=config.yaw_bins;++k) {
      budgetCheck(deadline);const int bin=(k+int(attempt-1)*std::max(1,config.yaw_bins/int(std::max(1u,retries))))%config.yaw_bins;
      const double yaw=(k==0 && attempt==1)?preferred:bin*2*M_PI/config.yaw_bins;
-     option.pose={xy.first,xy.second,pair.floor->info.origin.position.z,yaw};
-     if(!knownFreeBodyFootprint(grid,option.pose,config,boundary)){++out.rejection.footprint;continue;}
+     option.pose={xy.first+dx,xy.second+dy,floor_z,yaw};
+     if(!is_inside_exploration_boundary({option.pose.x,option.pose.y},boundary,margin) ||
+        !bodyFootprintInsideFloor(grid,option.pose,config,boundary)){++out.rejection.footprint;continue;}
+     const bool spatial_stance=projected || !knownFreeBodyFootprint(grid,option.pose,config,boundary);
      auto stance_config=config;stance_config.snap_radius=0;
+     if(spatial_stance) {
+      stance_config.infer_flat_support=false;
+      stance_config.require_known_clearance=true;
+     }
      SurfaceGraph graph(*pair.tree,stance_config);
      auto stance=graph.snapToSurface(option.pose);
      if(!stance) {
@@ -199,7 +221,6 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       }
       continue;
      }
-     if(std::abs(stance->z-pair.floor->info.origin.position.z)>config.max_step_height){++out.rejection.height;continue;}
      supported=true;option.pose=*stance;option.visible_cells.clear();
      option.expected_voxels.clear();
      std::set<uint64_t> potential;
@@ -273,6 +294,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      if(option.outcome==SpatialOutcome::Ready && (!out.selected || option.information_score>out.selected->information_score))out.selected=option;
      out.region.attempts[cell]=std::move(option);return true;
     }
+    }
     SpatialOutcome failure=!supported?SpatialOutcome::SupportUnverified:map_unknown?SpatialOutcome::MapInsufficient:
       !in_fov?SpatialOutcome::OutsideFov:hidden?SpatialOutcome::Occluded:SpatialOutcome::MapInsufficient;
     if(route_rejected)failure=SpatialOutcome::NoRoute;
@@ -323,7 +345,6 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
      // A 2D disconnection identifies a hypothesis for SurfaceGraph,
      // not a veto. Station footprints and every 3D route still require evidence.
-     if(grid.getCost(cell%width,cell/width)!=0)continue;
      auto xy=grid.mapToWorld(cell%width,cell/width);if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
      bool near=false;for(int target:frontier) {
       auto t=grid.mapToWorld(target%width,target/width);double d=std::hypot(t.first-xy.first,t.second-xy.second);if(d>=.1 && d<=4.){near=true;break;}
@@ -339,7 +360,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       if(out.region.retry_visited_at==0 || until<out.region.retry_visited_at)out.region.retry_visited_at=until;
       continue;
      }
-     try{if(evaluate(cell,1))++tested;}catch(const SurfaceSearchTimeout &){SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
+     ++tested;
+     try{evaluate(cell,1);}catch(const SurfaceSearchTimeout &){SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
     }
     out.region.enumerated=out.region.scan_remaining==0;
    }

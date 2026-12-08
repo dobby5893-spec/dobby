@@ -160,8 +160,8 @@ void FrontierExplorerNode::dispatchResidualPath() {
  const auto & path=*residual_path_;
  const ResidualPose target{goal.pose.position.x,goal.pose.position.y,goal.pose.position.z,residual_option_->pose.yaw};
  OccupancyGrid2d grid(pair->floor);
- if(!knownFreeBodyFootprint(grid,target,surface_goal_config_,params_.exploration_boundary_polygon)) {
-  reject("target_footprint_changed");return;
+ if(!bodyFootprintInsideFloor(grid,target,surface_goal_config_,params_.exploration_boundary_polygon)) {
+  reject("target_outside_exploration_boundary");return;
  }
  const auto & endpoint=path.poses.back().pose;
  const ResidualPose terminal{endpoint.position.x,endpoint.position.y,endpoint.position.z,residualYaw(endpoint.orientation)};
@@ -169,19 +169,22 @@ void FrontierExplorerNode::dispatchResidualPath() {
     std::hypot(terminal.x-target.x,terminal.y-target.y)>surface_goal_config_.goal_tolerance) {
   finishResidualAttempt(SpatialOutcome::NavigationFailed,"planner_endpoint_mismatch");return;
  }
- if(!knownFreeBodyFootprint(grid,terminal,surface_goal_config_,params_.exploration_boundary_polygon)) {
-  reject("returned_endpoint_footprint_changed");return;
+ if(!bodyFootprintInsideFloor(grid,terminal,surface_goal_config_,params_.exploration_boundary_polygon)) {
+  reject("returned_endpoint_outside_exploration_boundary");return;
  }
  if(!core_->map || !core_->costmap){residual_wait_reason_="connected_costmap_pending";return;}
  ConnectedDispatch connected(*core_->costmap,*core_->map,core_->local_costmap,*actual,params_.global_frame,
   0.,params_.occ_threshold,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
- bool projection_transit=!connected.failure.empty() || !connected.choose({target.x,target.y},1e-6,1e-6);
+ const bool projection_stance=!knownFreeBodyFootprint(grid,target,surface_goal_config_,params_.exploration_boundary_polygon) ||
+   !knownFreeBodyFootprint(grid,terminal,surface_goal_config_,params_.exploration_boundary_polygon);
+ bool projection_transit=projection_stance || !connected.failure.empty() ||
+   !connected.choose({target.x,target.y},1e-6,1e-6);
  for(const auto & p:path.poses) {
   int x,y;
-  if(!grid.worldToMapNoThrow(p.pose.position.x,p.pose.position.y,x,y) || grid.getCost(x,y)<0) {
-   reject("route_floor_unknown");return;
+  if(!grid.worldToMapNoThrow(p.pose.position.x,p.pose.position.y,x,y)) {
+   reject("route_outside_floor_grid");return;
   }
-  projection_transit|=grid.getCost(x,y)>0;
+  projection_transit|=grid.getCost(x,y)!=0;
  }
  if(projection_transit) {
   // A merged lethal cell could come from a live layer on top of a static
@@ -254,7 +257,9 @@ void FrontierExplorerNode::dispatchResidualPath() {
    }
    // The observation stop retains the nominal standstill margin even if
    // the route travels through a narrow gap.
-   SurfaceGraph graph(*tree,current);
+   auto stop_config=current;
+   if(projection_stance)stop_config.infer_flat_support=false;
+   SurfaceGraph graph(*tree,stop_config);
    if(!graph.isWalkableSurface(terminal)) {
     log_failure({maps.size(),points.size()-2,terminal,terminal,graph.inspectMotion(terminal,terminal),
       config.clearance_margin},"observation_stance");

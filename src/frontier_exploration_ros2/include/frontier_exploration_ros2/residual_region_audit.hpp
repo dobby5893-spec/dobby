@@ -176,6 +176,12 @@ inline ResidualLayout extractResidualLayout(
  }
  out.reachable=std::move(queue);return out;
 }
+inline auto residualStanceOffsets(double offset)
+{
+ return std::array<std::pair<double,double>,5>{{{0.,0.},{-offset,-offset},
+   {-offset,offset},{offset,-offset},{offset,offset}}};
+}
+
 // Known-free islands disconnected in 2D can still contain unobserved body
 // space. Only probe cells near a projected obstacle or in an isolated
 // known-free component. The extra tasks never alter the raw floor grid.
@@ -191,13 +197,10 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
  if(ingress.complete && ingress.possible.size()!=data.size())return false;
  std::vector<bool> reached(data.size(),false),needs_view(data.size(),false);
  for(int cell:layout.reachable)reached[cell]=true;
- auto config=model;
- config.infer_flat_support=false;
- config.continuous_floor_region.clear();
- config.snap_radius=0.;
- config.search_deadline=deadline;
- SurfaceGraph graph(*pair.tree,config);
  const double floor=pair.floor->info.origin.position.z;
+ const double voxel=pair.tree->getResolution();
+ const double offset=std::min(double(grid.map().info.resolution),voxel)*.25;
+ const double height_range=std::max(model.max_step_height,model.snap_vertical_range);
  const auto near_free=[&](int x,int y) {
   for(const auto & [dx,dy]:std::array<std::pair<int,int>,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
    const int nx=x+dx,ny=y+dy;
@@ -205,27 +208,33 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
   }
   return false;
  };
- try {
-  for(size_t i=0;i<data.size();++i) {
+ for(size_t i=0;i<data.size();++i) {
    if(std::chrono::steady_clock::now()>=deadline)return false;
    const int x=i%width,y=i/width;
    if(data[i]<0 || (ingress.complete && !ingress.possible[i]) ||
       (data[i]==0?reached[i]:!near_free(x,y)))continue;
    const auto xy=grid.mapToWorld(x,y);
    if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
-   // At least one observed supported stance must be physically possible;
-   // solely unknown columns and ordinary solid walls are not new tasks.
-   for(double yaw:{0.,M_PI/2.,M_PI/4.,-M_PI/4.}) {
-    const auto stance=graph.snapToSurface({xy.first,xy.second,floor,yaw});
-    if(!stance || std::abs(stance->z-floor)>model.max_step_height)continue;
-    for(double z=stance->z+model.body_bottom+.5*pair.tree->getResolution();
-      z<stance->z+model.body_height;z+=pair.tree->getResolution()) {
-     if(!pair.tree->search(xy.first,xy.second,z)){needs_view[i]=true;break;}
+   // Inventory records incomplete observed columns independently of heading
+   // or route checks. A wall face with no observed landing is not a task.
+   for(const auto & [dx,dy]:residualStanceOffsets(offset)) {
+    for(double z=floor-height_range+.5*voxel;z<=floor+height_range;z+=voxel) {
+     if(std::chrono::steady_clock::now()>=deadline)return false;
+     const auto support=pair.tree->search(xy.first+dx,xy.second+dy,z);
+     if(!support || !pair.tree->isNodeOccupied(support))continue;
+     const auto above=pair.tree->search(xy.first+dx,xy.second+dy,z+voxel);
+     if((data[i]>0 && !above) || (above && pair.tree->isNodeOccupied(above)))continue;
+     bool solid=false,unknown=false;
+     for(double body=z+model.body_bottom+voxel;body<z+model.body_height;body+=voxel) {
+      const auto sample=pair.tree->search(xy.first+dx,xy.second+dy,body);
+      unknown|=!sample;
+      solid|=sample && pair.tree->isNodeOccupied(sample);
+     }
+     if(unknown && !solid){needs_view[i]=true;break;}
     }
-    break;
+    if(needs_view[i])break;
    }
-  }
- } catch(const SurfaceSearchTimeout &) {return false;}
+ }
  const double area=grid.map().info.resolution*grid.map().info.resolution;
  for(size_t i=0;i<needs_view.size();++i) {
   if(std::chrono::steady_clock::now()>=deadline)return false;
