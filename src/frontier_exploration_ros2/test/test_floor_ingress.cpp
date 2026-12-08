@@ -197,7 +197,7 @@ TEST(FloorIngress, LowObstacleCannotCloseAllFeetHeights)
  EXPECT_NE(layout.work.front().region.state,"verified_inaccessible");
 }
 
-TEST(FloorIngress, RaisedObservedGroundLeavesFixedHeightProofInapplicable)
+TEST(FloorIngress, RaisedObservedGroundReopensInsufficientHeightBarrier)
 {
  ObservedEntrance fixture;
  for(int y=13;y<21;++y)for(int x=8;x<18;++x) {
@@ -208,9 +208,29 @@ TEST(FloorIngress, RaisedObservedGroundLeavesFixedHeightProofInapplicable)
  }
  const auto map=fixture.pair();
  const auto terrain=inspectFloorIngress(map,fixture.start,fixture.model,Clock::now()+std::chrono::seconds(2));
- EXPECT_FALSE(terrain.complete);
+ EXPECT_TRUE(terrain.complete);
  EXPECT_TRUE(terrain.height_context_unverified);
  EXPECT_FALSE(terrain.excludes({18*fixture.width+28}));
+}
+
+TEST(FloorIngress, RaisedTerrainDoesNotInvalidateAClosedBarrierAcrossTheExpandedBand)
+{
+ ObservedEntrance fixture;
+ for(int y=13;y<21;++y)for(int x=8;x<18;++x) {
+   const float px=(x+.5)*.05f,py=(y+.5)*.05f;
+   fixture.tree->setNodeValue(octomap::point3d(px,py,.275f),3.f);
+   for(int layer=6;layer<17;++layer)
+     fixture.tree->setNodeValue(octomap::point3d(px,py,(layer+.5)*.05f),-2.f);
+ }
+ for(int y=9;y<=26;++y)for(int x=20;x<=40;++x) {
+   if(x!=20 && x!=40 && y!=9 && y!=26)continue;
+   fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,.475),3.f);
+ }
+ const auto terrain=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,
+   Clock::now()+std::chrono::seconds(2));
+ ASSERT_TRUE(terrain.complete);
+ EXPECT_TRUE(terrain.height_context_unverified);
+ EXPECT_TRUE(terrain.excludes({18*fixture.width+28}));
 }
 
 TEST(FloorIngress, OpeningBetweenCellCentresRemainsPossible)

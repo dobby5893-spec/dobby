@@ -281,7 +281,8 @@ inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::F
     if(region.classification!=Region::VERIFIED_UNOBSERVABLE &&
        (region.witness_digest || region.unknown_voxels || region.tested_tiles))return {};
     if(region.classification!=Region::VERIFIED_UNOBSERVABLE &&
-       region.classification!=Region::VERIFIED_INACCESSIBLE && !region.floor_cells.empty())return {};
+       region.classification!=Region::VERIFIED_INACCESSIBLE && region.classification!=Region::TRANSITION &&
+       !region.floor_cells.empty())return {};
     if (ids.size() > 1) records << ',';
     records << region.region_id << ':' << region.area << ':' << classification;
   }
