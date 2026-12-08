@@ -231,6 +231,19 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
            std::max({.8,config.body_height,sensor.z}));
      });
      if(equivalent){out.region.attempts.erase(cell);return false;}
+     // Nearby observations can see different voxels around an occluder.
+     // Suppress another attempt only after comparing the actual coverage.
+     const auto redundant=std::any_of(out.region.attempts.begin(),out.region.attempts.end(),
+       [&](const auto & entry) {
+        const auto & visit=entry.second;
+        return entry.first!=cell && std::hypot(visit.pose.x-option.pose.x,visit.pose.y-option.pose.y)<=.35 &&
+          std::includes(visit.expected_voxels.begin(),visit.expected_voxels.end(),
+            option.expected_voxels.begin(),option.expected_voxels.end()) &&
+          (visit.outcome==SpatialOutcome::Ready ||
+           observationCoversCandidate(pair,visit,option,config.support_probe_depth,
+             std::max({.8,config.body_height,sensor.z})));
+       });
+     if(redundant)return false;
      option.region_bounds=region_box;
      auto route_config=config;route_config.search_deadline=std::min(deadline,Clock::now()+
        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(4.,std::max(.5,budget/10.)))));
@@ -316,15 +329,16 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       auto t=grid.mapToWorld(target%width,target/width);double d=std::hypot(t.first-xy.first,t.second-xy.second);if(d>=.1 && d<=4.){near=true;break;}
      }
      if(!near || std::hypot(xy.first-body.x,xy.second-body.y)<=.35)continue;
-     bool duplicate=false;
-     for(const auto & v:recent)if(pair.source_stamp<v.verified_at+visit_cooldown &&
-       std::hypot(v.pose.x-xy.first,v.pose.y-xy.second)<=.35) {
-      duplicate=true;const double until=v.verified_at+visit_cooldown;
+     const auto exact=out.region.attempts.find(cell);
+     if(exact!=out.region.attempts.end() && exact->second.arrived)continue;
+     const auto cooling=std::find_if(recent.begin(),recent.end(),[&](const auto & visit) {
+       return visit.cell==cell && pair.source_stamp<visit.verified_at+visit_cooldown && !visit.fresh_cloud;
+     });
+     if(cooling!=recent.end()) {
+      const double until=cooling->verified_at+visit_cooldown;
       if(out.region.retry_visited_at==0 || until<out.region.retry_visited_at)out.region.retry_visited_at=until;
+      continue;
      }
-     for(const auto & a:out.region.attempts)if((a.second.arrived || a.second.outcome==SpatialOutcome::Ready) &&
-       std::hypot(a.second.pose.x-xy.first,a.second.pose.y-xy.second)<=.35){duplicate=true;break;}
-     if(duplicate)continue;
      try{if(evaluate(cell,1))++tested;}catch(const SurfaceSearchTimeout &){SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
     }
     out.region.enumerated=out.region.scan_remaining==0;

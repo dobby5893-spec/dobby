@@ -57,9 +57,10 @@ bool FrontierExplorerCore::request_residual_fallback(const char * branch,size_t 
     callbacks.frontier_validation_worker_running : callbacks.frontier_goal_validation_pending;
   const bool validating=validation && validation();
   const bool requested=!validating && callbacks.request_residual_observation && callbacks.request_residual_observation();
+  const bool waiting=callbacks.residual_verification_blocked && callbacks.residual_verification_blocked();
   if(params.floor_cleanup_enabled) {
     const auto now=callbacks.now_ns();
-    const auto state=std::string(branch)+(validating?":frontier_validation":requested?":residual_requested":":no_residual_work");
+    const auto state=std::string(branch)+(validating?":frontier_validation":requested?":residual_requested":waiting?":waiting_for_residual_evidence":":no_residual_work");
     if(state!=last_residual_dispatch_ || now<last_residual_dispatch_ns_ ||
        now-last_residual_dispatch_ns_>=30'000'000'000LL) {
       last_residual_dispatch_=state;last_residual_dispatch_ns_=now;
@@ -68,12 +69,14 @@ bool FrontierExplorerCore::request_residual_fallback(const char * branch,size_t 
         (suppressed?", suppression_reason=temporary_frontier_suppression":""));
     }
   }
-  return requested || (params.floor_cleanup_enabled && validating);
+  return requested || (params.floor_cleanup_enabled && (validating || waiting));
 }
 
 void FrontierExplorerCore::arm_no_goal_recovery(double now)
 {
-  if(!no_next_goal_.due(now) || (params.floor_cleanup_enabled && !floor_coverage_.hasActionableUnknown()))return;
+  if(!no_next_goal_.due(now) || (params.floor_cleanup_enabled &&
+    (!floor_coverage_.hasActionableUnknown() ||
+      (callbacks.residual_verification_blocked && callbacks.residual_verification_blocked()))))return;
   no_next_goal_.attempted(now);
   callbacks.log_warn("No executable next goal for "+std::to_string(no_next_goal_.seconds())+
     " simulated seconds; trigger recovery after exploration dispatch checks");

@@ -186,6 +186,7 @@ private:
   double residual_phase_started_{0},residual_arrived_at_{0};
   uint64_t residual_arrival_generation_{0},active_sync_octomap_{0},active_sync_floor_{0};
   double active_clock_{-1};
+  bool residual_localization_missing_{false},residual_waiting_evidence_{false};
   rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr transition_mask_sub_;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr transition_mask_;
   std::shared_ptr<const PairedFloorMap> floor_space_source_;

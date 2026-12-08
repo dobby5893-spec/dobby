@@ -297,9 +297,10 @@ private:
  // Recheck a changed source before consuming pending authority, including
  // geometry outside the local residual dependency that might open a route.
  bool ingressEvidenceCurrent(const Completion & message) const {
-  if(!maps::hasInaccessibleResiduals(message) && message.transition_area==0.)return true;
   const auto model=maps::floorIngressModel(cfg_);
-  if(!paired_floor_map_ || model.values()!=maps::completionIngressModel(message).values())return false;
+  const bool needs_ingress=maps::hasInaccessibleResiduals(message) || message.transition_area>0.;
+  if(!paired_floor_map_ || (needs_ingress && model.values()!=maps::completionIngressModel(message).values()))
+    return false;
   const auto & version=paired_floor_map_->version;
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
@@ -315,7 +316,7 @@ private:
    if(!footprint.complete)return false;
    stair_hint->data=std::move(footprint.cells);
   }
-  if(!maps::completionIngressCurrent(message,*paired_floor_map_,model,deadline,
+  if(!maps::floorAuthorizationCurrent(message,*paired_floor_map_,cfg_,deadline,
      stair_hint?&*stair_hint:nullptr))return false;
   ingress_check_=key;
   return true;
@@ -365,7 +366,7 @@ private:
     ((!refresh || !pending_handoff_) && !safeStandingPose(*measured)))return;
   if(!refresh || !pending_handoff_)ingress_check_.reset();
   if(!ingressEvidenceCurrent(message)) {
-   RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Inaccessible residual entrance evidence is no longer valid");
+   RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),5000,"Physical residual or projection inventory evidence is no longer valid");
    return;
   }
   if(message.unobservable_area>0) {

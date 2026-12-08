@@ -40,9 +40,14 @@ from frontier_exploration_ros2.msg import (
 def test_stair_handoff_requires_idle_gait_ack_and_measured_height(tmp_path, handoff_kind):
     assert os.environ.get('ROS_DOMAIN_ID') == '179', 'This test requires its isolated ROS domain'
     fixture = tmp_path / 'stairs.ot'
-    subprocess.run([os.environ['STAIR_TEST_FIXTURE'], str(fixture)], check=True)
+    has_physical_residual = handoff_kind in (
+        'residual', 'bounded_residual', 'region_audit', 'region_audit_v3', 'region_audit_v4')
+    fixture_mode = ['--physical-residual'] if has_physical_residual else []
+    subprocess.run([os.environ['STAIR_TEST_FIXTURE'], str(fixture), *fixture_mode], check=True)
     data = fixture.read_bytes().split(b'\ndata\n', 1)[1]
-    evidence = {z: subprocess.check_output([os.environ['STAIR_TEST_FIXTURE'], '--evidence', str(z)], text=True) for z in (0., .3)}
+    evidence = {z: subprocess.check_output(
+        [os.environ['STAIR_TEST_FIXTURE'], '--evidence', str(z), *fixture_mode], text=True)
+        for z in (0., .3)}
     rclpy.init()
     node = Node('stair_protocol_fixture')
     node.declare_parameter('gait.swing_height', .04)
@@ -117,10 +122,14 @@ def test_stair_handoff_requires_idle_gait_ack_and_measured_height(tmp_path, hand
                 region_id=int(key), min_x=float(x0), min_y=float(y0), max_x=float(x1), max_y=float(y1),
                 floor_digest=int(fhash), octomap_digest=int(ohash)))
         if residual:
-            report.remaining_area = report.residual_area = .1
+            report.remaining_area = report.residual_area = .01
             report.region_count = 1
-            report.regions = [FloorRegionEvidence(region_id=11, area=.1, dependency_id=11,
-                                                   classification=FloorRegionEvidence.VERIFIED_ENCLOSED)]
+            region_id = next(dep.region_id for dep in report.dependencies if dep.region_id)
+            report.regions = [FloorRegionEvidence(region_id=region_id, area=.01, dependency_id=region_id,
+                classification=FloorRegionEvidence.VERIFIED_INACCESSIBLE, floor_cells=[30*60+7])]
+            report.ingress_radius, report.ingress_offset = .21, .10
+            report.ingress_bottom, report.ingress_height = .15, .48
+            report.ingress_step, report.ingress_support_probe = .12, .16
         return report
 
     exhausted = node.create_publisher(String, '/explore/floor_exhausted', qos)
@@ -268,10 +277,13 @@ def test_stair_handoff_requires_idle_gait_ack_and_measured_height(tmp_path, hand
             floor = OccupancyGrid()
             floor.header = octree.header
             floor.info.resolution = .1
-            floor.info.width = floor.info.height = 1
+            floor.info.width, floor.info.height = 60, 40
             floor.info.origin.orientation.w = 1.
+            floor.info.origin.position.x = floor.info.origin.position.y = -2.
             floor.info.origin.position.z = state['slice_height']
-            floor.data = [0]
+            floor.data = [0] * (60*40)
+            if has_physical_residual and state['slice_height'] == 0.:
+                floor.data[30*60+7] = -1
             slice_pub.publish(floor)
             current = session
             for role, instance in ((FloorParticipant.EXPLORER, explorer), (FloorParticipant.SLICE, producer)):
@@ -422,7 +434,7 @@ def test_stair_handoff_requires_idle_gait_ack_and_measured_height(tmp_path, hand
             state['send_old_idle'] = True
         source_session = session
         starts_before_stairs = state['starts']
-        first_report = formal(0., handoff_kind != 'complete')
+        first_report = formal(0., has_physical_residual)
         verified.publish(first_report)
         verified.publish(first_report)
         pump_until(lambda: state['phases'][-1]['phase'] == 2)

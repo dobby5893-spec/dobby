@@ -197,6 +197,7 @@ struct FrontierExplorerCoreCallbacks
   std::function<void(const std::string &)> on_floor_exhausted;
   std::function<void()> request_floor_completion_audit;
   std::function<bool()> residual_task_pending;
+  std::function<bool()> residual_verification_blocked;
   std::function<bool()> request_residual_observation;
   std::function<std::function<bool(int,int)>(const OccupancyGrid2d &)> floor_space_proof;
   std::function<bool()> frontier_goal_validation_pending;

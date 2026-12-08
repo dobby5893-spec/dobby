@@ -157,6 +157,40 @@ TEST(ActiveResidual, NewMeasuredOriginReevaluatesFailureWithoutErasingRealObserv
  b.regions[1]=r;b.changedOrigin(1,0,180);EXPECT_FALSE(b.regions[1].enumerated);EXPECT_FALSE(b.regions[1].attempts.count(1));EXPECT_TRUE(b.regions[1].attempts.count(2));
 }
 
+TEST(ActiveResidual, ExhaustedRegionReopensOnlyAtNewMeasuredOrigin)
+{
+ ActiveResidualBook book;
+ SpatialRegion region;region.region.id=1;region.region.area=.01;region.region.cells={5};
+ region.enumerated=true;region.spent=180.;
+ region.route_origin=std::make_pair(0.,0.);region.evaluated_origins.emplace(0,0);
+ SpatialAttempt observation;observation.cell=5;observation.arrived=true;
+ observation.outcome=SpatialOutcome::ObservedNoGain;region.attempts[5]=observation;
+ book.regions.emplace(1,region);
+ EXPECT_TRUE(book.waitingForEvidence(180.));
+ EXPECT_FALSE(book.changedOrigin(.1,0.,180.));
+ EXPECT_TRUE(book.changedOrigin(.7,0.,180.));
+ EXPECT_FALSE(book.waitingForEvidence(180.));
+ EXPECT_EQ(book.regions.at(1).attempts.size(),1u);
+ book.regions.at(1).spent=180.;book.regions.at(1).enumerated=true;
+ EXPECT_FALSE(book.changedOrigin(0.,0.,180.));
+ EXPECT_TRUE(book.waitingForEvidence(180.));
+ EXPECT_FALSE(book.audit(180.,{.7,0.}).handoff());
+}
+
+TEST(ActiveResidual, LocalizationRecoveryReopensOnlyLocationDependentFailures)
+{
+ ActiveResidualBook book;
+ SpatialRegion transient;transient.region.id=1;transient.enumerated=true;transient.spent=180.;
+ transient.attempts[5].outcome=SpatialOutcome::LocalizationInvalid;
+ SpatialRegion unchanged=transient;unchanged.region.id=2;
+ unchanged.attempts[5].outcome=SpatialOutcome::ObservedNoGain;
+ book.regions.emplace(1,transient);book.regions.emplace(2,unchanged);
+ EXPECT_TRUE(book.localizationRecovered());
+ EXPECT_TRUE(book.regions.at(1).schedulable(180.));
+ EXPECT_FALSE(book.regions.at(2).schedulable(180.));
+ EXPECT_FALSE(book.localizationRecovered());
+}
+
 TEST(ActiveResidual, FinishedAsyncPlanDoesNotKeepSourceTreeAlive) {
  auto p=scene();std::weak_ptr<const octomap::OcTree> weak=p->tree;auto r=region(*p);SurfaceSearchConfig c;c.infer_flat_support=true;
  auto future=std::async(std::launch::async,[p,r,c]{return planSpatialRegion(*p,r,{.5,1.5,.21,0},c,sensor(),{},0,5,4,4,1);});

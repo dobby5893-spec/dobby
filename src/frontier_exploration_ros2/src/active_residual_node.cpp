@@ -285,6 +285,19 @@ void FrontierExplorerNode::dispatchResidualPath() {
     "spatial_revalidation_timeout":"route_swept_volume_changed");
   return;
  }
+ if(projection_transit || *verified.effective_margin<config.clearance_margin) {
+  auto return_maps=maps;
+  for(auto & entry:return_maps) {
+   entry.config.clearance_margin=*verified.effective_margin;
+   entry.config.narrow_clearance_margin=0.;
+  }
+  std::vector<SurfacePoint> reverse(points.rbegin(),points.rend());
+  const auto returned=verifySurfacePath(return_maps,reverse);
+  if(!returned.effective_margin) {
+   if(returned.nominal_failure)log_failure(*returned.nominal_failure,"return_transit");
+   finishResidualAttempt(SpatialOutcome::MapInsufficient,"return_sweep_unverified");return;
+  }
+ }
  if(projection_transit) {
   auto projection_config=config;projection_config.clearance_margin=*verified.effective_margin;
   if(!ConnectedDispatch::projectionTransitCurrent(grid,*core_->costmap,*core_->local_costmap,
@@ -331,7 +344,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"active_epoch_or_clock_changed");
   floor_space_source_.reset();floor_space_exclusions_.reset();
   entrance_search_requested_=false;
-  residual_input_scans_.clear();active_residual_.clear();active_layout_digest_=0;active_sync_octomap_=active_sync_floor_=0;residual_audit_stability_.reset();
+  residual_input_scans_.clear();
+  if(active_clock_>now)active_residual_.clear();
+  else active_residual_.refreshContext(); // sync() still fences a changed map scope.
+  residual_waiting_evidence_=residual_localization_missing_=false;
+  active_layout_digest_=0;active_sync_octomap_=active_sync_floor_=0;residual_audit_stability_.reset();
  }
  active_clock_=now;active_residual_epoch_=random_epoch_;
  auto log_schedule=[&](const char * reason) {
@@ -387,10 +404,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),5000,"Active residual waiting for fresh source-paired map; uncertainty retained");return;
  }
  const auto pose=getCurrentPose();if(!pose){
+  residual_localization_missing_=true;
   log_schedule("robot_pose_unavailable");
   active_observation_window_.pause(now);
   if(residual_phase_!=ResidualPhase::Idle && now-residual_phase_started_>=params_.floor_cleanup_budget_s)finishResidualAttempt(SpatialOutcome::LocalizationInvalid);
   return;
+ }
+ if(residual_localization_missing_) {
+  residual_localization_missing_=false;
+  if(active_residual_.localizationRecovered())entrance_search_requested_=true;
  }
  if(residual_phase_==ResidualPhase::CheckingPath) {
   dispatchResidualPath();return;
@@ -612,7 +634,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
  }
  active_residual_.releaseVisitedCooldown(now);
  active_residual_.recoverBudgets(now,params_.floor_cleanup_budget_s,active_observation_window_.cooldown_s);
- active_residual_.changedOrigin(pose->position.x,pose->position.y,params_.floor_cleanup_budget_s);
+ if(active_residual_.changedOrigin(pose->position.x,pose->position.y,params_.floor_cleanup_budget_s))
+  entrance_search_requested_=true;
+ residual_waiting_evidence_=active_residual_.waitingForEvidence(params_.floor_cleanup_budget_s);
+ if(residual_waiting_evidence_) {
+  log_schedule("waiting_for_material_geometry_or_new_observation_pose");
+ }
  const bool eligible=std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),
    [&](const auto & entry){return entry.second.schedulable(params_.floor_cleanup_budget_s);});
  if(eligible && (!entrance_search_requested_ || surface_goal_future_.valid())) {

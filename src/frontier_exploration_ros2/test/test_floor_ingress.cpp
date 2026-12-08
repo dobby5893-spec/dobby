@@ -85,6 +85,10 @@ TEST(FloorIngress, KnownFreeIslandWithUnobservedVolumeRemainsAnExplorationTask)
  EXPECT_TRUE(std::all_of(layout.work.begin(),layout.work.end(),[](const auto & w){return w.projection_only;}));
  EXPECT_DOUBLE_EQ(layout.remaining,0.);
  EXPECT_EQ(pair.floor->data,original);
+ msg::FloorCompletion claimed_complete;
+ claimed_complete.start_x=fixture.start.first;claimed_complete.start_y=fixture.start.second;
+ EXPECT_FALSE(physicalFloorInventoryCurrent(claimed_complete,pair,{},
+   Clock::now()+std::chrono::seconds(1)));
  ActiveResidualBook book;
  book.sync(layout,pair,{},0.,.3);
  EXPECT_EQ(book.audit(10.,fixture.start).status(),CompletionStatus::INCOMPLETE);
@@ -116,6 +120,21 @@ TEST(FloorIngress, StairHintRequiresIndependentLowerFloorExclusion)
 
  fixture.open(12);
  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask));
+}
+
+TEST(FloorIngress, UncorroboratedCompletionCannotPassIndependentInventory)
+{
+ ObservedEntrance fixture(12);
+ msg::FloorCompletion claimed_complete;
+ claimed_complete.start_x=fixture.start.first;claimed_complete.start_y=fixture.start.second;
+ const auto deadline=[] {return Clock::now()+std::chrono::seconds(1);};
+ EXPECT_FALSE(physicalFloorInventoryCurrent(claimed_complete,fixture.pair(),{},deadline()));
+ auto closed_without_proof=claimed_complete;
+ closed_without_proof.remaining_area=.01;
+ msg::FloorRegionEvidence claimed;
+ claimed.classification=msg::FloorRegionEvidence::VERIFIED_ENCLOSED;
+ claimed.area=.01;closed_without_proof.regions.push_back(claimed);
+ EXPECT_FALSE(physicalFloorInventoryCurrent(closed_without_proof,fixture.pair(),{},deadline()));
 }
 
 TEST(FloorIngress, ObservedSolidBaseNeedsNoInteriorOrRoofEvidence)

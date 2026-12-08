@@ -709,6 +709,9 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     return runtime_state_==RuntimeState::RUNNING &&
       (residual_phase_!=ResidualPhase::Idle || (floor_cleanup_mode_ && active_plan_future_.valid()));
   };
+  callbacks.residual_verification_blocked=[this]() {
+    return runtime_state_==RuntimeState::RUNNING && floor_cleanup_mode_ && residual_waiting_evidence_;
+  };
   callbacks.request_residual_observation=[this]() {
     if(!params_.floor_cleanup_enabled || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_ ||
        random_future_.valid() || symmetry_future_.valid())return false;
@@ -1374,7 +1377,7 @@ void FrontierExplorerNode::floorSessionHeartbeat()
     completion_checked_generation_ = paired_floor_map_->version.floor_map_generation;
     const auto live = surface_map_time_s_ >= paired_floor_map_->source_stamp ? surface_map_.get() : nullptr;
     if (!mapEvidenceCurrent(*current_completion_evidence_, *paired_floor_map_, live) ||
-      !completionIngressCurrent(*current_floor_completion_,*paired_floor_map_,floorIngressModel(surface_goal_config_),
+      !floorAuthorizationCurrent(*current_floor_completion_,*paired_floor_map_,surface_goal_config_,
         std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get()))
       revokeFloorCompletion("new snapshot invalidated completion evidence");
   }
@@ -2150,9 +2153,20 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
  const auto hint=pair.floor;
   if(!core_ || core_->goal_in_progress || !core_->pending_frontier_sequence.empty() ||
      residual_phase_!=ResidualPhase::Idle || residual_compute_handle_ ||
+     active_plan_future_.valid() || residual_audit_future_.valid() ||
+     random_future_.valid() || symmetry_future_.valid() || surface_goal_future_.valid() ||
      (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending())) {
     residual_audit_stability_.reset();
     revokeFloorCompletion("exploration task pending");
+    return;
+  }
+  if(std::any_of(result.regions.begin(),result.regions.end(),[](const auto & region) {
+    return region.state=="verified_enclosed" || region.state=="verified_unobservable";
+  })) {
+    residual_audit_stability_.reset();
+    revokeFloorCompletion("residual physical ingress evidence missing");
+    RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),30000,
+      "Floor completion blocked: a residual lacks physical ingress or stair-space evidence");
     return;
   }
   int64_t stamp=int64_t(hint->header.stamp.sec)*1000000000LL+hint->header.stamp.nanosec;
@@ -2275,7 +2289,7 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
       v5.stable_samples = residual_audit_stability_.samples();
       v5.stable_seconds = residual_audit_stability_.seconds(now);
       if (verifyFloorCompletion(v5) && completionMapEvidence(v5) &&
-        completionIngressCurrent(v5,pair,floorIngressModel(surface_goal_config_),
+        floorAuthorizationCurrent(v5,pair,surface_goal_config_,
           std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get())) {
         const bool fresh_report = !current_floor_completion_;
         if (fresh_report) {

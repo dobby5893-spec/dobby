@@ -100,8 +100,11 @@ struct SpatialRegion {
  std::optional<std::pair<double,double>> route_origin;std::set<std::pair<int64_t,int64_t>> evaluated_origins;
  std::map<int,SpatialAttempt> attempts;
  std::vector<std::pair<int,SpatialOutcome>> rejected;unsigned retry_limit{4};
+ bool resolved()const {
+  return transition || region.state=="verified_inaccessible";
+ }
  bool schedulable(double budget)const {
-  if(transition || region.state=="verified_inaccessible" || verified_enclosed || region.observation_proof ||
+  if(resolved() || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || (a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retry_limit))return true;
@@ -261,20 +264,42 @@ public:
    r.round_progress=progress;r.spent=0;r.cooldown_until=0;++r.rounds;
   }
  }
- void changedOrigin(double x,double y,double budget) {
+ bool changedOrigin(double x,double y,double budget) {
+  bool changed=false;
   for(auto & item:regions) {
-   auto & r=item.second;if(!r.route_origin || r.region.state=="verified_inaccessible" || r.verified_enclosed || r.region.observation_proof || r.transition || r.spent>=budget ||
-     std::hypot(x-r.route_origin->first,y-r.route_origin->second)<=.35)continue;
-   const auto state=r.classification(budget);
-   if(state=="actionable" || !r.enumerated)continue;
+   auto & r=item.second;
+   if(!r.route_origin || r.resolved() || r.verified_enclosed || r.region.observation_proof ||
+      (!r.enumerated && r.spent<budget) ||
+      std::hypot(x-r.route_origin->first,y-r.route_origin->second)<=.35)continue;
    const auto origin=std::make_pair(int64_t(std::floor(x/.35)),int64_t(std::floor(y/.35)));
-   if(!r.evaluated_origins.insert(origin).second){r.route_origin=std::make_pair(x,y);continue;}
-   r.round_progress=0;r.cursor=0;r.scan_remaining=-1;r.enumerated=false;r.rejected.clear();r.route_origin=std::make_pair(x,y);
-   for(auto it=r.attempts.begin();it!=r.attempts.end();) {
-    if(!it->second.arrived)it=r.attempts.erase(it);else ++it;
-   }
+   if(r.evaluated_origins.size()>=128 || !r.evaluated_origins.insert(origin).second)continue;
+   restartEvidence(r);
+   r.route_origin=std::make_pair(x,y);changed=true;
   }
+  return changed;
  }
+ bool localizationRecovered() {
+  bool changed=false;
+  for(auto & item:regions) {
+   auto & r=item.second;
+   if(r.resolved() || (!r.enumerated && r.spent==0.))continue;
+   const bool location_failed=std::any_of(r.attempts.begin(),r.attempts.end(),[](const auto & entry) {
+    return entry.second.outcome==SpatialOutcome::LocalizationInvalid;
+   });
+   if(location_failed){restartEvidence(r);changed=true;}
+  }
+  return changed;
+ }
+ bool waitingForEvidence(double budget)const {
+  return !regions.empty() && std::any_of(regions.begin(),regions.end(),
+    [](const auto & entry){return !entry.second.resolved();}) &&
+    std::none_of(regions.begin(),regions.end(),
+    [&](const auto & entry){return entry.second.schedulable(budget);});
+ }
+ void refreshContext() {
+  regions.clear();++revision;last_region=0;
+ }
+
  std::optional<uint64_t> next(double budget) {
   auto it=regions.upper_bound(last_region);
   for(size_t n=0;n<regions.size();++n) {
@@ -328,7 +353,15 @@ public:
    append(std::move(r),state.proof_model);
   }return a;
  }
-private:uint64_t schema_{0};MapScope scope_;
+private:
+ static void restartEvidence(SpatialRegion & region) {
+  region.round_progress=0;region.spent=0.;region.cooldown_until=0.;
+  region.scan_remaining=-1;region.enumerated=false;region.rejected.clear();
+  for(auto it=region.attempts.begin();it!=region.attempts.end();) {
+   if(!it->second.arrived)it=region.attempts.erase(it);else ++it;
+  }
+ }
+ uint64_t schema_{0};MapScope scope_;
 };
 struct VoxelGain {
  std::vector<uint64_t> changed_voxels;
