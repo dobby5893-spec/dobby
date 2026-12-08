@@ -36,6 +36,7 @@ struct FloorIngress
   std::vector<uint8_t> blocked, possible;
   bool complete{false},bounded_complete{false};
   bool height_context_unverified{false};
+  double low_feet{0.},high_feet{0.};
   std::vector<uint8_t> elevation_context, nominal_possible;
 
   bool excludes(const std::vector<int> & cells) const
@@ -74,14 +75,16 @@ struct IngressHeightBand {double low, high;};
 inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   IngressHeightBand feet, IngressHeightBand & expanded,
-  std::chrono::steady_clock::time_point deadline)
+  std::chrono::steady_clock::time_point deadline,bool allow_external_start=false)
 {
   FloorIngress result;
   if(!body.valid() || !pair.floor || !pair.tree)return result;
   const OccupancyGrid2d grid(pair.floor);
   const int width=grid.getSizeX(), height=grid.getSizeY();
-  int sx,sy;
-  if(!grid.valid() || !grid.worldToMapNoThrow(robot.first,robot.second,sx,sy))return result;
+  int sx=0,sy=0;
+  if(!grid.valid())return result;
+  const bool inside_start=grid.worldToMapNoThrow(robot.first,robot.second,sx,sy);
+  if(!inside_start && !allow_external_start)return result;
   const auto & info=pair.floor->info;
   const double res=info.resolution,ox=info.origin.position.x,oy=info.origin.position.y;
   const double floor=info.origin.position.z;
@@ -154,7 +157,7 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
     }
   }
 
-  if(result.blocked[sy*width+sx])return result;
+  if(inside_start && result.blocked[sy*width+sx])return result;
   std::vector<int> queue;
   auto seed=[&](int x,int y) {
     const int index=y*width+x;
@@ -163,7 +166,7 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
       result.possible[index]=1;
     }
   };
-  seed(sx,sy);
+  if(inside_start)seed(sx,sy);
   // Grid edges are not walls. A passage lost beyond the map remains possible.
   for(int x=0;x<width;++x){seed(x,0);seed(x,height-1);}
   for(int y=0;y<height;++y){seed(0,y);seed(width-1,y);}
@@ -199,6 +202,7 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
       elevation_context[cell]|=result.elevation_context[cell];
     if(expanded.low==band.low && expanded.high==band.high) {
       result.complete=true;
+      result.low_feet=band.low;result.high_feet=band.high;
       result.height_context_unverified=extended;
       result.nominal_possible=std::move(nominal_possible);
       result.elevation_context=std::move(elevation_context);
@@ -207,5 +211,51 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
     extended=true;
     band=expanded;
   }
+}
+// Refine only a residual that the floor pass left open. Every edge of the
+// crop is an optimistic entry, so routes around the crop cannot be excluded.
+// Each fine square must be blocked in its entirety at every height and yaw.
+inline bool refinedFloorIngressExcludes(const PairedFloorMap & pair,
+  std::pair<double,double> robot,const FloorIngressModel & body,const FloorIngress & floor_ingress,
+  const std::vector<int> & cells,std::chrono::steady_clock::time_point deadline)
+{
+  if(!floor_ingress.complete || cells.empty() || !pair.floor || !pair.tree)return false;
+  if(std::chrono::steady_clock::now()>=deadline)return false;
+  const auto & info=pair.floor->info;
+  const int width=info.width,height=info.height;
+  int min_x=width,min_y=height,max_x=-1,max_y=-1;
+  for(int cell:cells) {
+    if(cell<0 || size_t(cell)>=pair.floor->data.size())return false;
+    min_x=std::min(min_x,cell%width);max_x=std::max(max_x,cell%width);
+    min_y=std::min(min_y,cell/width);max_y=std::max(max_y,cell/width);
+  }
+  const int padding=std::ceil((2*(body.radius+std::abs(body.offset))+
+    pair.tree->getResolution())/info.resolution);
+  min_x=std::max(0,min_x-padding);min_y=std::max(0,min_y-padding);
+  max_x=std::min(width-1,max_x+padding);max_y=std::min(height-1,max_y+padding);
+  constexpr int factor=2;
+  const int fine_width=factor*(max_x-min_x+1),fine_height=factor*(max_y-min_y+1);
+  if(size_t(fine_width)*fine_height>32768u)return false;
+  auto crop=std::make_shared<nav_msgs::msg::OccupancyGrid>();
+  crop->info=info;
+  crop->info.width=fine_width;crop->info.height=fine_height;
+  crop->info.resolution=info.resolution/factor;
+  crop->info.origin.position.x+=min_x*double(info.resolution);
+  crop->info.origin.position.y+=min_y*double(info.resolution);
+  // inspectFloorIngressBand uses 2D coordinates only; obstacle evidence is
+  // entirely from the immutable paired OctoMap.
+  crop->data.assign(size_t(fine_width)*fine_height,-1);
+  PairedFloorMap local=pair;
+  local.floor=crop;
+  const detail::IngressHeightBand band{floor_ingress.low_feet,floor_ingress.high_feet};
+  auto expanded=band;
+  const auto refined=detail::inspectFloorIngressBand(local,robot,body,band,expanded,deadline,true);
+  if(!refined.bounded_complete || expanded.low!=band.low || expanded.high!=band.high)return false;
+  for(int cell:cells) {
+    const int x=factor*(cell%width-min_x),y=factor*(cell/width-min_y);
+    for(int dy=0;dy<factor;++dy)for(int dx=0;dx<factor;++dx)
+      if(refined.possible[(y+dy)*fine_width+x+dx])return false;
+  }
+  return true;
 }
 }  // namespace frontier_exploration_ros2

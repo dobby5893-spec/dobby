@@ -262,12 +262,13 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
 // Keep the raw 2D unknown inventory intact. Observations target possible
 // entrances along its boundary; interior targets are only a legacy fallback.
 inline void classifyResidualIngress(ResidualLayout & layout,const OccupancyGrid2d & grid,
- const FloorIngress & ingress)
+ const FloorIngress & ingress,
+ const std::function<bool(const std::vector<int> &)> & refine={})
 {
  const int width=grid.getSizeX(),height=grid.getSizeY();
  for(auto & work:layout.work) {
   if(work.stair)continue;
-  if(ingress.excludes(work.region.cells)) {
+  if(ingress.excludes(work.region.cells) || (refine && refine(work.region.cells))) {
    work.region.state="verified_inaccessible";
    work.frontier.clear();
    continue;

@@ -582,7 +582,9 @@ void FrontierExplorerNode::serviceActiveResidual() {
      "Residual ingress proof unavailable: %s; retaining potential entrances",
      ingress.height_context_unverified?"terrain extends beyond flat-floor evidence":"incomplete map or proof budget");
   }
-  classifyResidualIngress(active_layout_,grid,ingress);
+  classifyResidualIngress(active_layout_,grid,ingress,[&](const std::vector<int> & cells) {
+    return refinedFloorIngressExcludes(*pair,start,ingress_model,ingress,cells,deadline);
+  });
   active_layout_.projection_complete=appendProjectionObservationTasks(active_layout_,*pair,ingress,
     surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline);
   if(!active_layout_.projection_complete)log_schedule("projection_inventory_unavailable");

@@ -184,8 +184,11 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
        region.classification!=msg::FloorRegionEvidence::VERIFIED_UNOBSERVABLE && !transition)continue;
     auto id=mapHashSeed();
     const bool inaccessible=region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
-    if(inaccessible && !ingress.excludes(
-        std::vector<int>(region.floor_cells.begin(),region.floor_cells.end())))return false;
+    if(inaccessible) {
+      const std::vector<int> cells(region.floor_cells.begin(),region.floor_cells.end());
+      if(!ingress.excludes(cells) && !refinedFloorIngressExcludes(pair,{report.start_x,report.start_y},
+          model,ingress,cells,deadline))return false;
+    }
     for(auto cell:region.floor_cells) {
       if(cell>=pair.floor->data.size() || pair.floor->data[cell]>=0 || !used.insert(cell).second ||
          (transition && (!stair_hint || !verifiedTransitionCell(*pair.floor,*stair_hint,ingress,cell))) ||

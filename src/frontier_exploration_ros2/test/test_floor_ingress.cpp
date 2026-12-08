@@ -256,6 +256,29 @@ TEST(FloorIngress, RaisedTerrainDoesNotInvalidateAClosedBarrierAcrossTheExpanded
  EXPECT_TRUE(terrain.excludes({18*fixture.width+28}));
 }
 
+TEST(FloorIngress, RefinedCropCanCloseAThinGapWithoutRulingOutAnotherEntrance)
+{
+ ObservedEntrance fixture(7);
+ auto pair=fixture.pair();
+ const auto deadline=[] {return Clock::now()+std::chrono::seconds(2);};
+ const OccupancyGrid2d grid(pair.floor);
+ auto layout=extractResidualLayout(grid,fixture.start,{},0.,deadline());
+ ASSERT_EQ(layout.work.size(),1u);
+ const auto cells=layout.work.front().region.cells;
+ auto ingress=inspectFloorIngress(pair,fixture.start,fixture.model,deadline());
+ ASSERT_TRUE(ingress.complete);
+ EXPECT_FALSE(ingress.excludes(cells));
+ EXPECT_TRUE(refinedFloorIngressExcludes(pair,fixture.start,fixture.model,ingress,cells,deadline()));
+ EXPECT_FALSE(refinedFloorIngressExcludes(pair,fixture.start,fixture.model,ingress,cells,Clock::now()));
+ for(int y=13;y<23;++y) {
+   fixture.floor->data[y*fixture.width+40]=0;
+   fixture.wall(40,y,false);
+ }
+ pair=fixture.pair();
+ ingress=inspectFloorIngress(pair,fixture.start,fixture.model,deadline());
+ EXPECT_FALSE(refinedFloorIngressExcludes(pair,fixture.start,fixture.model,ingress,cells,deadline()));
+}
+
 TEST(FloorIngress, OpeningBetweenCellCentresRemainsPossible)
 {
  // A 40 cm opening exceeds the orientation-independent inner body width.
