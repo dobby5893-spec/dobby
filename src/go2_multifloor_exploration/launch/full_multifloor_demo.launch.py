@@ -87,6 +87,23 @@ def ground_parameter_file(source, prior):
         return stream.name
 
 
+def navigation_parameters(navigation_params, frontier_params, prior):
+    with open(frontier_params) as stream:
+        frontier_nodes = yaml.safe_load(stream)
+    polygon = next((node["ros__parameters"]["exploration_boundary_polygon"]
+                    for node in frontier_nodes.values()
+                    if "exploration_boundary_polygon" in node.get("ros__parameters", {})), [])
+    if not polygon:
+        return ground_parameter_file(navigation_params, prior)
+    with open(navigation_params) as stream:
+        navigation_nodes = yaml.safe_load(stream)
+    for node, plugin in (("planner_server", "Floor3D"), ("controller_server", "FollowPath")):
+        navigation_nodes[node]["ros__parameters"][plugin]["exploration_boundary_polygon"] = polygon
+    with tempfile.NamedTemporaryFile(mode="w", prefix="go2_nav_boundary_", suffix=".yaml",
+                                     delete=False) as stream:
+        json.dump(navigation_nodes, stream)
+        return ground_parameter_file(stream.name, prior)
+
 def physics_process_exited(event, context):
     if context.is_shutdown or not event.cmd or Path(event.cmd[0]).name != 'gzserver':
         return []
@@ -158,23 +175,6 @@ def launch_setup(context):
          "exploration_enabled": start_exploration},
     )
 
-    def navigation_parameters(prior):
-        with open(frontier_params) as stream:
-            frontier_nodes = yaml.safe_load(stream)
-        polygon = next((node["ros__parameters"]["exploration_boundary_polygon"]
-                        for node in frontier_nodes.values()
-                        if "exploration_boundary_polygon" in node.get("ros__parameters", {})), [])
-        if not polygon:
-            return ground_parameter_file(navigation_params, prior)
-        with open(navigation_params) as stream:
-            navigation_nodes = yaml.safe_load(stream)
-        for node, plugin in (("planner_server", "Floor3D"), ("controller_server", "FollowPath")):
-            navigation_nodes[node]["ros__parameters"][plugin]["exploration_boundary_polygon"] = polygon
-        with tempfile.NamedTemporaryFile(mode="w", prefix="go2_nav_boundary_", suffix=".yaml",
-                                         delete=False) as stream:
-            yaml.safe_dump(navigation_nodes, stream)
-            return ground_parameter_file(stream.name, prior)
-
     def navigation_action(params):
         return GroupAction(actions=[
             SetParameter(name="bond_timeout", value=30.0),
@@ -206,7 +206,7 @@ def launch_setup(context):
         frontier_nodes["frontier_explorer"]["ros__parameters"]["projection_costmaps_static_only"] = True
         with tempfile.NamedTemporaryFile(mode="w", prefix="go2_frontier_projection_", suffix=".yaml",
                                          delete=False) as stream:
-            yaml.safe_dump(frontier_nodes, stream)
+            json.dump(frontier_nodes, stream)
             return ground_parameter_file(stream.name, prior)
 
     def frontier_action(params):
@@ -248,7 +248,7 @@ def launch_setup(context):
     ground_enabled = LaunchConfiguration('continuous_ground_floor').perform(context).lower() == 'true'
 
     def dependent_actions(prior):
-        nav_params = navigation_parameters(prior)
+        nav_params = navigation_parameters(navigation_params, frontier_params, prior)
         frontier_config = frontier_parameters(prior, nav_params)
         parameters = []
         if prior:

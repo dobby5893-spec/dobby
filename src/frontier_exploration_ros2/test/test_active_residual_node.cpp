@@ -61,8 +61,8 @@ struct ActiveResidualNodeTestAccess {
   n.floor_cleanup_mode_=true;
   n.beginResidualNav2Check(attempt,n.active_residual_.regions.begin()->first,evidence);
  }
- static void beginProjectedTransit(FrontierExplorerNode & n,bool dynamic_obstacle) {
-  n.set_parameter(rclcpp::Parameter("projection_costmaps_static_only",true));
+ static void beginProjectedTransit(FrontierExplorerNode & n,bool dynamic_obstacle,bool static_only=true) {
+  n.set_parameter(rclcpp::Parameter("projection_costmaps_static_only",static_only));
   auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
   auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*pair->floor);
   for(int y=0;y<int(floor->info.height);++y)floor->data[y*50+15]=100;
@@ -505,6 +505,14 @@ TEST_F(ActiveResidualNode, ProjectedBarrierDoesNotDiscardVerifiedSpatialRoute)
  A::beginProjectedTransit(*n,false);
  wait([&]{return A::phase(*n)==3;});
  EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, ProjectedBarrierRequiresStaticCostmapProvenance)
+{
+ A::beginProjectedTransit(*n,false,false);
+ wait([&]{return A::phase(*n)==0;});
+ EXPECT_EQ(navigation_calls,0);
+ EXPECT_EQ(A::outcome(*n),SpatialOutcome::StaleMap);
+ EXPECT_EQ(A::lastVisit(*n).terminal_reason,"projection_costmap_provenance_unknown");
 }
 TEST_F(ActiveResidualNode, ProjectedBarrierCannotMaskUnattributedLocalObstacle)
 {

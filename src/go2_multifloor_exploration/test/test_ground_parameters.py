@@ -50,3 +50,25 @@ def test_physics_exit_stops_stack_but_pause_and_other_processes_do_not():
     assert module.physics_process_exited(event,SimpleNamespace(is_shutdown=False))==[]
     event.cmd=['gzserver']
     assert module.physics_process_exited(event,SimpleNamespace(is_shutdown=True))==[]
+
+
+def test_shared_navigation_boundary_parses_for_both_nav2_servers():
+    module = launch_module()
+    workspace = Path(__file__).resolve().parents[3]
+    nav = workspace / 'config/nav2_go2_fastlio.yaml'
+    explorer = workspace / 'src/frontier_exploration_ros2/config/params.yaml'
+    expected = [-9.65, -6.65, 9.65, -6.65, 9.65, 6.65, -9.65, 6.65]
+    params = Path(module.navigation_parameters(str(nav), str(explorer), []))
+    rclpy.init()
+    try:
+        for name, plugin in [('planner_server', 'Floor3D'), ('controller_server', 'FollowPath')]:
+            node = rclpy.create_node(name, automatically_declare_parameters_from_overrides=True,
+                                     cli_args=['--ros-args', '--params-file', str(params)])
+            try:
+                boundary = node.get_parameter(plugin + '.exploration_boundary_polygon').value
+                assert list(boundary) == expected
+            finally:
+                node.destroy_node()
+    finally:
+        rclpy.shutdown()
+        params.unlink()

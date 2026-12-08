@@ -434,6 +434,15 @@ def test_stair_handoff_requires_idle_gait_ack_and_measured_height(tmp_path, hand
             state['send_old_idle'] = True
         source_session = session
         starts_before_stairs = state['starts']
+        if has_physical_residual:
+            # Use the current session, current map hashes, and a stable report
+            # header. Only the unsupported zero-residual claim should fail.
+            unsubstantiated = formal(0.)
+            verified.publish(unsubstantiated)
+            until = time.monotonic() + .6
+            pump_until(lambda: time.monotonic() >= until)
+            assert session.phase == FloorSession.ACTIVE
+            assert not state['compute'], 'Unreported unknown inventory authorized stair planning'
         first_report = formal(0., has_physical_residual)
         verified.publish(first_report)
         verified.publish(first_report)
