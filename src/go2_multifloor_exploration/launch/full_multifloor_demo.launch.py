@@ -102,7 +102,7 @@ def navigation_parameters(navigation_params, frontier_params, prior):
     with tempfile.NamedTemporaryFile(mode="w", prefix="go2_nav_boundary_", suffix=".yaml",
                                      delete=False) as stream:
         json.dump(navigation_nodes, stream)
-        return ground_parameter_file(stream.name, prior)
+    return ground_parameter_file(stream.name, prior)
 
 def physics_process_exited(event, context):
     if context.is_shutdown or not event.cmd or Path(event.cmd[0]).name != 'gzserver':
@@ -189,6 +189,7 @@ def launch_setup(context):
     def frontier_parameters(prior, nav_params):
         with open(nav_params) as stream:
             nodes = yaml.safe_load(stream)
+        static_projection = True
         for name in ("local_costmap", "global_costmap"):
             costmap = nodes[name][name]["ros__parameters"]
             for layer in costmap["plugins"]:
@@ -200,14 +201,17 @@ def launch_setup(context):
                     continue
                 if (layer_type != "nav2_costmap_2d::StaticLayer" or
                         settings.get("map_topic") != "/map_floor"):
-                    return ground_parameter_file(frontier_params, prior)
+                    static_projection = False
         with open(frontier_params) as stream:
             frontier_nodes = yaml.safe_load(stream)
-        frontier_nodes["frontier_explorer"]["ros__parameters"]["projection_costmaps_static_only"] = True
+        explorer = frontier_nodes["frontier_explorer"]["ros__parameters"]
+        explorer["projection_costmaps_static_only"] = static_projection
+        explorer["floor_termination_dir"] = str(root.resolve())
+        explorer["floor_termination_resume_dir"] = str(Path(resume_state).parent) if resume_state else ""
         with tempfile.NamedTemporaryFile(mode="w", prefix="go2_frontier_projection_", suffix=".yaml",
                                          delete=False) as stream:
             json.dump(frontier_nodes, stream)
-            return ground_parameter_file(stream.name, prior)
+        return ground_parameter_file(stream.name, prior)
 
     def frontier_action(params):
         return include("frontier_exploration_ros2", "frontier_explorer.launch.py", {

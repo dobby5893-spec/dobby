@@ -312,6 +312,8 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   params_.frontier_marker_scale = this->get_parameter("frontier_marker_scale").as_double();
   managed_floor_sessions_ = declare_parameter<bool>("managed_floor_sessions", false);
   floor_session_lease_s_ = declare_parameter<double>("floor_session_lease_s", 10.0);
+  floor_termination_dir_=declare_parameter<std::string>("floor_termination_dir","");
+  floor_termination_resume_dir_=declare_parameter<std::string>("floor_termination_resume_dir","");
   autostart_ = !managed_floor_sessions_ && this->get_parameter("autostart").as_bool();
   control_service_enabled_ = this->get_parameter("control_service_enabled").as_bool();
   if (!autostart_ && !control_service_enabled_) {
@@ -702,7 +704,10 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
           msg->octomap_generation < paired_floor_map_->version.octomap_generation)) return;
         paired_floor_map_=pair;
       }
-      if (managed_floor_sessions_) occupancyGridCallback(pair->floor);
+      if (managed_floor_sessions_) {
+        restoreFloorTerminations(*pair);
+        occupancyGridCallback(pair->floor);
+      }
     });
   residual_compute_client_=rclcpp_action::create_client<ResidualCompute>(this,"/compute_path_to_pose");
   callbacks.residual_task_pending=[this]() {
@@ -731,12 +736,17 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   callbacks.floor_space_proof=[this](const OccupancyGrid2d & grid) -> std::function<bool(int,int)> {
     std::shared_ptr<const PairedFloorMap> pair;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;}
-    if(!pair || !floor_space_source_ || !floor_space_exclusions_ ||
-       !floorSpaceEvidenceCurrent(*floor_space_source_,*pair) || floorDigest(grid.map())!=pair->version.floor_digest ||
-       sessionStamp(grid.map().header.stamp)!=sessionStamp(pair->floor->header.stamp))
-      return [](int,int){return false;};
-    return [excluded=floor_space_exclusions_,width=grid.getSizeX()](int x,int y) {
-      return bool((*excluded)[y*width+x]);
+    if(!pair || floorDigest(grid.map())!=pair->version.floor_digest ||
+       sessionStamp(grid.map().header.stamp)!=sessionStamp(pair->floor->header.stamp))return {};
+    const auto schema=floorSchemaDigest(grid.map());
+    const bool terminal=floor_termination_.matches(pair->version.scope.task,schema,grid.map().data.size());
+    const auto transient=floor_space_source_ && floor_space_exclusions_ &&
+      floorSpaceEvidenceCurrent(*floor_space_source_,*pair) ? floor_space_exclusions_ : nullptr;
+    if(!terminal && !transient)return {};
+    return [this,terminal,transient,width=grid.getSizeX()](int x,int y) {
+      const int cell=y*width+x;
+      return (terminal && floor_termination_.contains(cell)) ||
+        (transient && cell>=0 && size_t(cell)<transient->size() && (*transient)[cell]);
     };
   };
   callbacks.on_floor_exhausted=[this](const std::string & report) {

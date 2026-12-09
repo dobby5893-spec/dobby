@@ -35,6 +35,7 @@ limitations under the License.
 #include <nav2_msgs/action/drive_on_heading.hpp>
 #include "frontier_exploration_ros2/recovery_start.hpp"
 #include "frontier_exploration_ros2/residual_region_audit.hpp"
+#include "frontier_exploration_ros2/floor_termination.hpp"
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include <nav2_msgs/action/compute_path_to_pose.hpp>
 #include "frontier_exploration_ros2/visited_open_return.hpp"
@@ -191,6 +192,9 @@ private:
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr transition_mask_;
   std::shared_ptr<const PairedFloorMap> floor_space_source_;
   std::shared_ptr<const std::vector<uint8_t>> floor_space_exclusions_;
+  std::filesystem::path floor_termination_dir_, floor_termination_resume_dir_;
+  FloorTerminationMask floor_termination_;
+  void restoreFloorTerminations(const PairedFloorMap & pair);
   void publishFloorSpaceExclusions(
     const ResidualLayout &,const std::map<uint64_t,SpatialRegion> &,size_t);
 

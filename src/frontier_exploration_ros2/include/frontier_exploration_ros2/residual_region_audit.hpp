@@ -191,7 +191,7 @@ inline auto residualStanceOffsets(double offset)
 inline bool appendProjectionObservationTasks(ResidualLayout & layout,const PairedFloorMap & pair,
  const FloorIngress & ingress,const go2_surface_3d_planner::SurfaceSearchConfig & model,
  const ExplorationBoundaryPolygon & boundary,double margin,
- std::chrono::steady_clock::time_point deadline)
+ std::chrono::steady_clock::time_point deadline,const std::function<bool(int)> & terminated={})
 {
  using namespace go2_surface_3d_planner;
  const OccupancyGrid2d grid(pair.floor);
@@ -214,7 +214,7 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
  for(size_t i=0;i<data.size();++i) {
    if(std::chrono::steady_clock::now()>=deadline)return false;
    const int x=i%width,y=i/width;
-   if(data[i]<0 || (ingress.complete && !ingress.possible[i]) ||
+   if(data[i]<0 || (terminated && terminated(i)) || (ingress.complete && !ingress.possible[i]) ||
       (data[i]==0?reached[i]:!near_free(x,y)))continue;
    const auto xy=grid.mapToWorld(x,y);
    if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
@@ -270,7 +270,7 @@ inline void classifyResidualIngress(ResidualLayout & layout,const OccupancyGrid2
 {
  const int width=grid.getSizeX(),height=grid.getSizeY();
  for(auto & work:layout.work) {
-  if(work.stair)continue;
+  if(work.stair || work.region.state=="verified_inaccessible")continue;
   if(ingress.excludes(work.region.cells) || (refine && refine(work.region.cells))) {
    work.region.state="verified_inaccessible";
    work.frontier.clear();

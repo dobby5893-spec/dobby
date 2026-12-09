@@ -114,6 +114,8 @@ public:
   exploration_enabled_=declare_parameter<bool>("exploration_enabled",true);
   require_startup_ready_=declare_parameter<bool>("require_startup_ready",false);
   resume_=declare_parameter<bool>("resume_enabled",false);
+  const auto resume_task=declare_parameter<std::string>("resume_task_id","");
+  if(resume_ && !resume_task.empty())session_.task_id=resume_task;
   resume_z_=declare_parameter<double>("resume_floor_z",0.0);
   resume_phase_=declare_parameter<int>("resume_phase",1);
   has_residuals_=declare_parameter<bool>("resume_has_residuals",false);
@@ -242,10 +244,10 @@ private:
  void openFloorSession() {
   if(session_.task_id.empty()) {
    session_.task_id=maps::newSessionIdentity();
-   session_.explorer_instance=explorer_.value.instance_id;
-   session_.map_producer=slice_.value.instance_id;
    RCLCPP_INFO(get_logger(),"Created exploration task %s",session_.task_id.c_str());
   }
+  session_.explorer_instance=explorer_.value.instance_id;
+  session_.map_producer=slice_.value.instance_id;
   session_.floor_session_id=maps::newSessionIdentity();
   ++session_.generation;
   session_.floor_z=active_floor_;

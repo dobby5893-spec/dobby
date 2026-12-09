@@ -102,8 +102,9 @@ def test_launch_gates_all_ground_consumers_until_fresh_alignment(tmp_path, mode)
     })
     actions = module.launch_setup(context)
     handlers = [a for a in actions if isinstance(a, RegisterEventHandler)]
-    assert len(handlers) == (1 if mode == 'fresh' else 0)
-    assert len(actions) == (4 if mode == 'fresh' else 3)
+    # The Gazebo process-exit handler is present in every launch mode.
+    assert len(handlers) == (2 if mode == 'fresh' else 1)
+    assert len(actions) == (5 if mode == 'fresh' else 4)
 
 
 def test_failed_resolver_cannot_launch_navigation(tmp_path):

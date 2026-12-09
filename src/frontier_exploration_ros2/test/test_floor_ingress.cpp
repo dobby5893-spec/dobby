@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "frontier_exploration_ros2/active_residual.hpp"
+#include "frontier_exploration_ros2/floor_termination.hpp"
 #include "frontier_exploration_ros2/floor_completion_v5.hpp"
 
 namespace frontier_exploration_ros2
@@ -63,6 +64,74 @@ struct ObservedEntrance
     return layout;
   }
 };
+
+TEST(FloorTermination, SplitsAConnectedUnknownComponentWithoutWideningTheRecord)
+{
+  ObservedEntrance fixture;
+  std::fill(fixture.floor->data.begin(),fixture.floor->data.end(),0);
+  const int cell=18*fixture.width+22;
+  fixture.floor->data[cell]=fixture.floor->data[cell+1]=-1;
+  const auto raw=fixture.floor->data;
+  FloorTerminationMask terminal;
+  terminal.reset("task-1",floorSchemaDigest(*fixture.floor),raw.size());
+  terminal.accept({cell});
+  const auto layout=extractResidualLayout(OccupancyGrid2d(fixture.floor),fixture.start,{},0,
+    Clock::now()+std::chrono::seconds(1),{},[&](int x,int y) {
+      return terminal.contains(y*fixture.width+x)?-1:0;
+    });
+  ASSERT_EQ(layout.work.size(),2u);
+  EXPECT_EQ(layout.work[0].region.cells,std::vector<int>{cell});
+  EXPECT_EQ(layout.work[0].proof,-1);
+  EXPECT_EQ(layout.work[1].region.cells,std::vector<int>{cell+1});
+  EXPECT_EQ(layout.work[1].proof,0);
+  EXPECT_EQ(raw,fixture.floor->data);
+  terminal.reset("task-2",floorSchemaDigest(*fixture.floor),raw.size());
+  EXPECT_FALSE(terminal.contains(cell));
+}
+
+TEST(FloorTermination, RestoresOriginalGeometryAfterCurrentEntranceChanges)
+{
+  ObservedEntrance fixture;
+  auto pair=std::make_shared<PairedFloorMap>(fixture.pair());
+  pair->version.scope={"task-1","floor-session","slice",1};
+  fixture.floor->header.frame_id="map";
+  pair->version.floor_digest=floorDigest(*pair->floor);
+  octomap_msgs::msg::Octomap message;
+  ASSERT_TRUE(octomap_msgs::fullMapToMsg(*pair->tree,message));
+  message.header.frame_id="map";
+  pair->version.source_digest=octomapDigest(message);
+  const auto cells=fixture.classified().work.front().region.cells;
+  const auto schema=floorSchemaDigest(*pair->floor);
+  const auto root=std::filesystem::temp_directory_path()/
+    ("go2-termination-test-"+std::to_string(Clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(writeFloorTermination(root,{pair,fixture.model,fixture.start,cells}));
+  const auto paths=floorTerminationFiles({root},"task-1",schema);
+  ASSERT_EQ(paths.size(),1u);
+  const auto persisted=readFloorTermination(paths.front(),"task-1",schema,fixture.model);
+  ASSERT_TRUE(persisted);
+  fixture.open(12);
+  EXPECT_TRUE(replayFloorTermination(*persisted,Clock::now()+std::chrono::seconds(1)));
+  EXPECT_FALSE(readFloorTermination(paths.front(),"task-2",schema,fixture.model));
+  const auto current=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,
+    Clock::now()+std::chrono::seconds(1));
+  EXPECT_FALSE(current.excludes(cells));
+  std::filesystem::remove(paths.front());
+  std::filesystem::remove(root);
+}
+
+TEST(FloorTermination, ATransientObservationDoesNotSealARegion)
+{
+  FloorTerminationMask terminal;
+  terminal.reset("task-1",7,100);
+  EXPECT_FALSE(terminal.observe(5,1,1.));
+  EXPECT_FALSE(terminal.observe(5,1,2.));
+  EXPECT_FALSE(terminal.observe(5,2,5.));
+  terminal.retainObservations({});
+  EXPECT_FALSE(terminal.observe(5,3,9.));
+  EXPECT_FALSE(terminal.observe(5,4,13.));
+  EXPECT_FALSE(terminal.observe(5,5,17.));
+  EXPECT_TRUE(terminal.observe(5,6,21.));
+}
 
 TEST(FloorIngress, KnownFreeIslandWithUnobservedVolumeRemainsAnExplorationTask)
 {

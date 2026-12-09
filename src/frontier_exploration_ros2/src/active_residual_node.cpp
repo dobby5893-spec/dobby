@@ -5,6 +5,23 @@ namespace frontier_exploration_ros2 {
 namespace {
 double residualYaw(const geometry_msgs::msg::Quaternion & q){return std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));}
 }
+void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
+{
+ const auto & task=pair.version.scope.task;
+ const auto schema=floorSchemaDigest(*pair.floor);
+ if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
+ floor_termination_.reset(task,schema,pair.floor->data.size());
+ if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
+ try {
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  for(const auto & path:floorTerminationFiles({floor_termination_dir_,floor_termination_resume_dir_},task,schema)) {
+   auto record=readFloorTermination(path,task,schema,floorIngressModel(surface_goal_config_));
+   if(record && replayFloorTermination(*record,deadline))floor_termination_.accept(record->cells);
+   else RCLCPP_WARN(get_logger(),"Unable to validate persisted ingress record %s",path.filename().c_str());
+  }
+ }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Cannot restore floor ingress records: %s",e.what());}
+}
+
 void FrontierExplorerNode::publishFloorSpaceExclusions(
  const ResidualLayout & layout,const std::map<uint64_t,SpatialRegion> & regions,size_t size)
 {
@@ -582,19 +599,50 @@ void FrontierExplorerNode::serviceActiveResidual() {
     ingress.complete && measuredClearanceRestored(false);
   active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
     params_.exploration_boundary_margin_m,deadline,[&](int x,int y) {
-      return transition_band && verifiedTransitionCell(*pair->floor,*transition,ingress,y*grid.getSizeX()+x);
-    },{},verified_spatial_start);
+      const int cell=y*grid.getSizeX()+x;
+      return !floor_termination_.contains(cell) && transition_band &&
+        verifiedTransitionCell(*pair->floor,*transition,ingress,cell);
+    },[&](int x,int y){return floor_termination_.contains(y*grid.getSizeX()+x)?-1:0;},
+    verified_spatial_start);
   if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   if(!ingress.complete) {
    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
      "Residual ingress proof unavailable: %s; retaining potential entrances",
      ingress.height_context_unverified?"terrain extends beyond flat-floor evidence":"incomplete map or proof budget");
   }
+  for(auto & work:active_layout_.work)if(work.proof==-1) {
+   work.region.state="verified_inaccessible";
+   work.frontier.clear();
+  }
   classifyResidualIngress(active_layout_,grid,ingress,[&](const std::vector<int> & cells) {
     return refinedFloorIngressExcludes(*pair,start,ingress_model,ingress,cells,deadline);
   });
+  if(!floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
+   std::set<uint64_t> observed;
+   for(auto & work:active_layout_.work) {
+    if(work.proof==-1 || work.region.state!="verified_inaccessible")continue;
+    observed.insert(work.region.id);
+    // A geometry observation is provisional until independently generated
+    // map snapshots have sustained it. Freeze only a durable witness.
+    bool committed=false;
+    if(floor_termination_.observe(work.region.id,pair->version.octomap_generation,pair->source_stamp) &&
+       live && pairedSourceCaughtUp(*pair,live.get())) {
+     try {
+      committed=writeFloorTermination(floor_termination_dir_,{pair,ingress_model,start,work.region.cells});
+      if(committed) {
+       floor_termination_.accept(work.region.cells);
+       RCLCPP_INFO(get_logger(),"Terminated residual region=%lu cells=%zu source=%lu",
+         work.region.id,work.region.cells.size(),pair->version.source_digest);
+      }
+     }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Cannot persist floor ingress record: %s",e.what());}
+    }
+    if(!committed)work.region.state="unverified";
+   }
+   floor_termination_.retainObservations(observed);
+  }
   active_layout_.projection_complete=appendProjectionObservationTasks(active_layout_,*pair,ingress,
-    surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline);
+    surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline,
+    [&](int cell){return floor_termination_.contains(cell);});
   if(!active_layout_.projection_complete)log_schedule("projection_inventory_unavailable");
   active_layout_digest_=layout_key;
  }

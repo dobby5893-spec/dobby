@@ -186,6 +186,15 @@ class ExplorationCheckpoint(Node):
                 cloud.row_step = cloud.width*cloud.point_step
                 cloud.data = points.tobytes()
             files['cloud_map.cdr'] = serialize_message(cloud)
+        task = state['floor'].get('task_id', '')
+        if task and len(task) <= 80 and all(c.isascii() and (c.isalnum() or c == '-') for c in task):
+            directories = [self.root]
+            if self.resume_path:
+                directories.append(Path(self.resume_path).parent)
+            for directory in directories:
+                for witness in Path(directory).glob(f'go2-ingress-{task}_*.cdr'):
+                    if witness.name not in files and witness.is_file() and not witness.is_symlink():
+                        files[witness.name] = witness.read_bytes()
         return save_checkpoint(self.root, state, files)
 
     def manual_save(self, request, response):
