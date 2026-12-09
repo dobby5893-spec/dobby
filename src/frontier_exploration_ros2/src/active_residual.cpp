@@ -145,7 +145,7 @@ bool observationCoversCandidate(const PairedFloorMap & pair,const SpatialAttempt
 SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,const ResidualPose & body,
  SurfaceSearchConfig config,VisibilitySensor sensor,const ExplorationBoundaryPolygon & boundary,double margin,
  double budget,unsigned batch,unsigned retries,uint64_t epoch,const std::vector<SpatialAttempt> & recent,double visit_cooldown,
- const std::vector<ResidualPose> & safe_history) {
+ const std::vector<ResidualPose> & safe_history,const std::vector<uint8_t> & terminated) {
  config.continuous_floor_region.clear();
  SpatialPlan out;out.region=std::move(region);out.region.retry_limit=retries;out.epoch=epoch;out.region.route_origin=std::make_pair(body.x,body.y);
  out.region.evaluated_origins.insert({int64_t(std::floor(body.x/.35)),int64_t(std::floor(body.y/.35))});
@@ -181,7 +181,12 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    const ResidualPose origin{body.x,body.y,body.z-config.support_reference_height,body.yaw};
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
-    budgetCheck(deadline);auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;option.projection_only=out.region.projection_only;
+    budgetCheck(deadline);
+    if(cell>=0 && size_t(cell)<terminated.size() && terminated[cell]) {
+     out.region.attempts.erase(cell);
+     return false;
+    }
+    auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;option.projection_only=out.region.projection_only;
     const auto target_cell=*std::min_element(frontier.begin(),frontier.end(),[&](int a,int b) {
      const auto p=grid.mapToWorld(a%width,a/width),q=grid.mapToWorld(b%width,b/width);
      return std::hypot(p.first-xy.first,p.second-xy.second)<std::hypot(q.first-xy.first,q.second-xy.second);

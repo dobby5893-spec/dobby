@@ -408,5 +408,5 @@ SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,
  const std::vector<SpatialAttempt> & recent={},double visit_cooldown=0.,
- const std::vector<ResidualPose> & safe_history={});
+ const std::vector<ResidualPose> & safe_history={},const std::vector<uint8_t> & terminated={});
 } // namespace frontier_exploration_ros2

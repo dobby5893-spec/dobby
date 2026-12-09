@@ -172,6 +172,7 @@ public:
   {return task_==task && schema_==schema && cells_.size()==count;}
   bool contains(int cell) const
   {return cell>=0 && size_t(cell)<cells_.size() && cells_[cell];}
+  const std::vector<uint8_t> & cells() const {return cells_;}
   void accept(const std::vector<int> & cells)
   {
     for(int cell:cells)if(cell>=0 && size_t(cell)<cells_.size())cells_[cell]=1;

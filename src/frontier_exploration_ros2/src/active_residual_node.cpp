@@ -291,7 +291,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
    bool visible=false;
    for(int cell:residual_option_->visible_cells) {
     if(std::chrono::steady_clock::now()>=config.search_deadline)throw SurfaceSearchTimeout();
-    if(cell<0 || size_t(cell)>=pair->floor->data.size() ||
+    if(cell<0 || size_t(cell)>=pair->floor->data.size() || floor_termination_.contains(cell) ||
        (!residual_option_->projection_only && pair->floor->data[cell]>=0))continue;
     const auto position=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
     if(hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
@@ -329,7 +329,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
  if(projection_transit) {
   auto projection_config=config;projection_config.clearance_margin=*verified.effective_margin;
   if(!ConnectedDispatch::projectionTransitCurrent(grid,*core_->costmap,*core_->local_costmap,
-     params_.global_frame,points,projection_config)) {
+     params_.global_frame,points,projection_config,true)) {
    reject("projection_or_dynamic_costmap_conflict");return;
   }
   RCLCPP_INFO(get_logger(),"Residual transit verified with attributed static projection token=%lu",residual_token_);
@@ -738,9 +738,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
   const double cooldown=active_observation_window_.cooldown_s;
   auto recent=active_residual_.completedVisits(now,cooldown);
   auto safe_history=visited_open_.candidates(body);
+  auto terminated=floor_termination_.cells();
   RCLCPP_INFO(get_logger(),"Residual worker launched region=%lu epoch=%lu map=%lu",*id,epoch,pair->version.octomap_generation);
-  active_plan_future_=std::async(std::launch::async,[pair,region,body,config,sensor,boundary,margin,budget,batch,epoch,recent=std::move(recent),cooldown,safe_history=std::move(safe_history)] {
-   return planSpatialRegion(*pair,region,body,config,sensor,boundary,margin,budget,batch,batch,epoch,recent,cooldown,safe_history);
+  active_plan_future_=std::async(std::launch::async,[pair,region,body,config,sensor,boundary,margin,budget,batch,epoch,recent=std::move(recent),cooldown,safe_history=std::move(safe_history),terminated=std::move(terminated)] {
+   return planSpatialRegion(*pair,region,body,config,sensor,boundary,margin,budget,batch,batch,epoch,recent,cooldown,
+     safe_history,terminated);
   });return;
  }
  log_schedule("no_eligible_observation_audit");

@@ -280,6 +280,26 @@ TEST(ResidualRegions, EachOccludedRegionIsListedAndRawUnknownsArePreserved) {
  EXPECT_NEAR(result.remaining,.02,1e-6);EXPECT_NEAR(result.deferred,.02,1e-6);
  EXPECT_NE(result.regions[0].id,result.regions[1].id);EXPECT_EQ(m.data,original);
 }
+TEST(ConnectedDispatch, VerifiedSpatialUnknownStillRejectsAnUnattributedObstacle)
+{
+ auto floor=room();
+ floor.header.frame_id="map";
+ std::fill(floor.data.begin(),floor.data.end(),0);
+ const int cell=20*floor.info.width+10;
+ floor.data[cell]=-1;
+ auto local=floor;
+ const std::vector<go2_surface_3d_planner::SurfacePoint> route{{1.05,2.05,0.,0.}};
+ go2_surface_3d_planner::SurfaceSearchConfig body;
+ EXPECT_FALSE(ConnectedDispatch::projectionTransitCurrent(
+   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body));
+ EXPECT_TRUE(ConnectedDispatch::projectionTransitCurrent(
+   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,true));
+ local.data[cell]=100;
+ EXPECT_FALSE(ConnectedDispatch::projectionTransitCurrent(
+   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,true));
+ EXPECT_EQ(floor.data[cell],-1);
+}
+
 TEST(ResidualRegions, TimeoutAndUncertainGeometryNeverCertifyCompletion) {
  auto m=room();m.data[10*60+30]=-1;
  auto result=auditFixture(m,[](auto,auto){return -1;});

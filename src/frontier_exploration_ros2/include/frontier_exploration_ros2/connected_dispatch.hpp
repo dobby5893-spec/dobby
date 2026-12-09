@@ -142,7 +142,7 @@ public:
   static bool projectionTransitCurrent(
     const OccupancyGrid2d & floor, const OccupancyGrid2d & global, const OccupancyGrid2d & local,
     const std::string & frame, const std::vector<go2_surface_3d_planner::SurfacePoint> & path,
-    const go2_surface_3d_planner::SurfaceSearchConfig & body)
+    const go2_surface_3d_planner::SurfaceSearchConfig & body,bool verified_unknown=false)
   {
     if (!valid(floor,frame) || !valid(global,frame) || !valid(local,frame) || path.empty()) {
       return false;
@@ -178,7 +178,10 @@ public:
           int fx,fy;
           if (!floor.worldToMapNoThrow(position.first,position.second,fx,fy)) {return false;}
           const int observed=floor.getCost(fx,fy);
-          if ((cost!=0 || observed!=0) && !(cost==100 && observed==100)) {return false;}
+          const bool attributed_unknown=verified_unknown && observed<0 && (cost<0 || cost==0);
+          if ((cost!=0 || observed!=0) && !(cost==100 && observed==100) && !attributed_unknown) {
+            return false;
+          }
         }
       }
       return true;
