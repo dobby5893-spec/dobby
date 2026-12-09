@@ -21,7 +21,9 @@ from tf2_ros import Buffer, TransformListener
 from frontier_exploration_ros2.msg import FloorSession
 from frontier_exploration_ros2.srv import ControlExploration
 
-from .checkpoint_store import save_checkpoint, load_checkpoint, full_octomap_file, world_fingerprint
+from .checkpoint_store import (
+    collect_ingress_witnesses, full_octomap_file, load_checkpoint, save_checkpoint, world_fingerprint,
+)
 from .fastlio_tf_bridge import pose_transform, compose_transform, inverse_transform, rotate_vector
 
 
@@ -186,15 +188,8 @@ class ExplorationCheckpoint(Node):
                 cloud.row_step = cloud.width*cloud.point_step
                 cloud.data = points.tobytes()
             files['cloud_map.cdr'] = serialize_message(cloud)
-        task = state['floor'].get('task_id', '')
-        if task and len(task) <= 80 and all(c.isascii() and (c.isalnum() or c == '-') for c in task):
-            directories = [self.root]
-            if self.resume_path:
-                directories.append(Path(self.resume_path).parent)
-            for directory in directories:
-                for witness in Path(directory).glob(f'go2-ingress-{task}_*.cdr'):
-                    if witness.name not in files and witness.is_file() and not witness.is_symlink():
-                        files[witness.name] = witness.read_bytes()
+        files.update(collect_ingress_witnesses(
+            self.root, self.resume_path, state['floor'].get('task_id', '')))
         return save_checkpoint(self.root, state, files)
 
     def manual_save(self, request, response):

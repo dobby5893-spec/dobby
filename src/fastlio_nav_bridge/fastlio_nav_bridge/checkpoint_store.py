@@ -86,6 +86,24 @@ def save_checkpoint(root, state, files):
     return root / name
 
 
+def collect_ingress_witnesses(root, resume_path, task):
+    """Return immutable ingress evidence belonging to this checkpoint's task."""
+    if not task or len(task) > 80:
+        return {}
+    if not all(c.isascii() and (c.isalnum() or c == '-') for c in task):
+        return {}
+    directories = [Path(root)]
+    if resume_path:
+        directories.append(Path(resume_path).parent)
+    records = {}
+    for directory in directories:
+        for witness in directory.glob(f'go2-ingress-{task}_*.cdr'):
+            if witness.name in records or witness.is_symlink() or not witness.is_file():
+                continue
+            records[witness.name] = witness.read_bytes()
+    return records
+
+
 def load_checkpoint(root, expected_world=None):
     root = Path(root).expanduser().resolve()
     preferred = (root / 'LATEST').read_text().strip() if (root / 'LATEST').exists() else ''

@@ -15,7 +15,7 @@ import time
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from gazebo_msgs.srv import DeleteEntity, SpawnEntity
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry, Path as NavPath
+from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 from nav2_msgs.action import NavigateToPose
 from octomap_msgs.msg import Octomap
 import rclpy
@@ -62,6 +62,7 @@ class Trial:
         self.active = set()
         self.results = {}
         self.session = None
+        self.last_inventory = None
         self.floor_z = None
         self.command = None
         self.phase = 'wait_for_motion'
@@ -81,6 +82,7 @@ class Trial:
             node.create_subscription(Odometry, '/Odometry', self.localization, qos_profile_sensor_data),
             node.create_subscription(PointCloud2, '/livox/lidar', self.cloud, qos_profile_sensor_data),
             node.create_subscription(Octomap, '/octomap_full', self.octomap, durable),
+            node.create_subscription(OccupancyGrid, '/map_floor', self.floor_map, durable),
             node.create_subscription(Twist, '/cmd_vel', self.cmd, qos_profile_sensor_data),
             node.create_subscription(NavPath, '/plan', self.plan, qos_profile_sensor_data),
             node.create_subscription(Header, '/planning/go2_replan_request', self.replan, durable),
@@ -173,9 +175,21 @@ class Trial:
             self.session = key
             self.event('floor_session', session=key, floor=message.floor_z)
 
+    def floor_map(self, message):
+        now = self.sim
+        if now is None or (self.last_inventory is not None and now-self.last_inventory < 5.):
+            return
+        self.last_inventory = now
+        unknown = message.data.count(-1)
+        self.event('raw_floor_inventory', unknown_cells=unknown,
+                   unknown_area_m2=unknown*message.info.resolution**2,
+                   floor_height=message.info.origin.position.z)
+
     def completion(self, message):
         self.event('floor_completion', report=message.report_id, status=message.completion_status,
-                   revoked=message.revoked, region_count=message.region_count)
+                   revoked=message.revoked, region_count=message.region_count,
+                   remaining_area=message.remaining_area, residual_area=message.residual_area,
+                   transition_area=message.transition_area)
 
     def spawn_box(self, name, x, y, z, dimensions):
         request = SpawnEntity.Request()
@@ -248,7 +262,7 @@ class Trial:
             self.injected_at = self.sim
 
     def update_probe(self, launch, log):
-        if self.mode != 'dynamic' or self.sim is None:
+        if self.mode != 'dynamic' or self.probe == 'observe' or self.sim is None:
             return
         speed = math.hypot(*self.velocity) if self.velocity else 0.
         moving = bool(self.active) and .07 < speed < .35
@@ -321,7 +335,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--source-checkpoint', type=Path)
     parser.add_argument('--budget', type=float, default=270.)
-    parser.add_argument('--probe', choices=('moving','before_motion','narrow','lidar_relay'), default='moving')
+    parser.add_argument('--probe', choices=('moving','before_motion','narrow','lidar_relay','observe'), default='moving')
     parser.add_argument('--domain', type=int, required=True)
     parser.add_argument('--gazebo-port', type=int, required=True)
     args = parser.parse_args()

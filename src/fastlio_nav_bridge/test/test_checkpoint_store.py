@@ -2,7 +2,9 @@ import json
 import struct
 
 import pytest
-from fastlio_nav_bridge.checkpoint_store import full_octomap_file, save_checkpoint, load_checkpoint
+from fastlio_nav_bridge.checkpoint_store import (
+    collect_ingress_witnesses, full_octomap_file, load_checkpoint, save_checkpoint,
+)
 
 
 def state(world='world-a'):
@@ -53,3 +55,21 @@ def test_invalid_pose_and_traversal_are_rejected(tmp_path):
         load_checkpoint(tmp_path)
     with pytest.raises(ValueError):
         save_checkpoint(tmp_path, state(), {'../outside': b'bad'})
+
+
+def test_restored_checkpoint_carries_only_atomic_ingress_records_for_its_task(tmp_path):
+    """Records survive repeated snapshots and remain isolated by task identifier."""
+    current = tmp_path / 'new-run'
+    current.mkdir()
+    archived = tmp_path / 'old-run'
+    archived.mkdir()
+    old = 'go2-ingress-original-task_1_10.cdr'
+    new = 'go2-ingress-original-task_1_11.cdr'
+    (archived / old).write_bytes(b'original evidence')
+    (current / new).write_bytes(b'additional evidence')
+    (current / 'go2-ingress-other-task_1_12.cdr').write_bytes(b'other task')
+    (current / 'go2-ingress-original-task_1_13.cdr.tmp').write_bytes(b'incomplete')
+    assert collect_ingress_witnesses(current, archived / 'state.json', 'original-task') == {
+        old: b'original evidence', new: b'additional evidence',
+    }
+    assert collect_ingress_witnesses(current, archived / 'state.json', 'new-task') == {}
