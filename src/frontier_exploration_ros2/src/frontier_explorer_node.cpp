@@ -1392,9 +1392,10 @@ void FrontierExplorerNode::floorSessionHeartbeat()
     completion_checked_generation_ = paired_floor_map_->version.floor_map_generation;
     const auto live = surface_map_time_s_ >= paired_floor_map_->source_stamp ? surface_map_.get() : nullptr;
     if (!mapEvidenceCurrent(*current_completion_evidence_, *paired_floor_map_, live) ||
+      !measuredClearanceRestored(true) ||
       !floorAuthorizationCurrent(*current_floor_completion_,*paired_floor_map_,surface_goal_config_,
         std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get(), floor_termination_dir_.empty()?std::function<bool(int)>{}:
-          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}}))
+          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}},true))
       revokeFloorCompletion("new snapshot invalidated completion evidence");
   }
   if (current_floor_completion_ && floor_session_.phase == msg::FloorSession::ACTIVE &&
@@ -2323,7 +2324,7 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
       if (verifyFloorCompletion(v5) && completionMapEvidence(v5) &&
         floorAuthorizationCurrent(v5,pair,surface_goal_config_,
           std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get(), floor_termination_dir_.empty()?std::function<bool(int)>{}:
-          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}})) {
+          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}},true)) {
         const bool fresh_report = !current_floor_completion_;
         if (fresh_report) {
           v5.report_id = newSessionIdentity();
@@ -2931,16 +2932,19 @@ bool FrontierExplorerNode::measuredClearanceRestored(bool hard_only)
      now-rclcpp::Time(map->header.stamp).seconds()<-.1 ||
      now-rclcpp::Time(map->header.stamp).seconds()>1.5)return false;
   auto config=surface_goal_config_;
-  if(hard_only)config.clearance_margin=.01;
   try {
     const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
-    if(now-rclcpp::Time(feet.header.stamp).seconds()>.5)return false;
-    config.support_reference_height=current->position.z-feet.transform.translation.z;
+    const auto age=now-rclcpp::Time(feet.header.stamp).seconds();
+    const double height=feet.transform.translation.z;
+    if(age<-.1 || age>.5 || !std::isfinite(height) || current->position.z<height)return false;
+    config.support_reference_height=current->position.z-height;
     config.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
     const auto & q=current->orientation;
     const double yaw=std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));
-    const auto check=assessRecoveryStart(*tree,config,
-      {current->position.x,current->position.y,current->position.z,yaw});
+    const go2_surface_3d_planner::SurfacePoint body{current->position.x,current->position.y,current->position.z,yaw};
+    if(hard_only)return measuredFloorHandoffStance(*tree,config,body,height,
+      params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+    const auto check=assessRecoveryStart(*tree,config,body);
     RCLCPP_INFO(get_logger(),"Measured body clearance %.4fm; nominal margin %.3fm",
       check.gap,config.clearance_margin);
     return check.state==RecoveryStartState::ready;

@@ -260,3 +260,16 @@ TEST_F(HandoffConsistency, UnknownResultDoesNotConfirmMotionTerminated){
 }
 TEST_F(HandoffConsistency, NoNotificationsAcceptedWhileStopping){A::stopping(*manager);A::accept(*manager,A::report(*manager));EXPECT_FALSE(A::pending(*manager));}
 }
+
+namespace go2_multifloor_exploration {
+TEST_F(HandoffConsistency, OccupiedProjectionAllowsMeasuredSupportedHandoffStance)
+{
+  auto & m=*manager;
+  MapConsistencyTestAccess::changedFloor(m,true);
+  EXPECT_TRUE(MapConsistencyTestAccess::safe(m));
+  MapConsistencyTestAccess::accept(m,MapConsistencyTestAccess::report(m));
+  EXPECT_TRUE(MapConsistencyTestAccess::pending(m));
+  MapConsistencyTestAccess::contact(m);
+  EXPECT_FALSE(MapConsistencyTestAccess::safe(m));
+}
+}

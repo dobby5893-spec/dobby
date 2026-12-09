@@ -207,12 +207,31 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
   return true;
 }
 
+inline bool measuredFloorHandoffStance(const octomap::OcTree & tree,
+  go2_surface_3d_planner::SurfaceSearchConfig config,
+  const go2_surface_3d_planner::SurfacePoint & body,double feet_height,
+  const ExplorationBoundaryPolygon & boundary,double margin)
+{
+  if(!std::isfinite(body.x) || !std::isfinite(body.y) || !std::isfinite(body.z) ||
+     !std::isfinite(body.yaw) || !std::isfinite(feet_height) || body.z<feet_height ||
+     !is_inside_exploration_boundary({body.x,body.y},boundary,margin))return false;
+  config.clearance_margin=.01;
+  config.support_reference_height=body.z-feet_height;
+  config.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+  try {
+    using namespace go2_surface_3d_planner;
+    if(config.infer_flat_support)configureSupportPlane(config,tree,body);
+    const auto stance=SurfaceGraph(tree,config).diagnosePose({body.x,body.y,feet_height,body.yaw});
+    return stance.surface && stance.support && stance.clearance;
+  }catch(const go2_surface_3d_planner::SurfaceSearchTimeout &){return false;}
+}
+
 // Final authority includes an independent inventory replay, even for
 // a report that claims there are zero residuals.
 inline bool physicalFloorInventoryCurrent(const msg::FloorCompletion & report,
   const PairedFloorMap & pair,const go2_surface_3d_planner::SurfaceSearchConfig & body,
   std::chrono::steady_clock::time_point deadline,const FloorIngress * measured_ingress=nullptr,
-  const std::function<bool(int)> & terminated={})
+  const std::function<bool(int)> & terminated={},bool verified_spatial_start=false)
 {
   if(!pair.floor || !pair.tree || report.boundary_x.size()!=report.boundary_y.size())return false;
   using Region=msg::FloorRegionEvidence;
@@ -223,7 +242,8 @@ inline bool physicalFloorInventoryCurrent(const msg::FloorCompletion & report,
   for(size_t i=0;i<report.boundary_x.size();++i)
     boundary.emplace_back(report.boundary_x[i],report.boundary_y[i]);
   const auto start=std::make_pair(report.start_x,report.start_y);
-  auto layout=extractResidualLayout(OccupancyGrid2d(*pair.floor),start,boundary,report.boundary_margin,deadline);
+  auto layout=extractResidualLayout(OccupancyGrid2d(*pair.floor),start,boundary,report.boundary_margin,
+    deadline,{},{},verified_spatial_start);
   if(!layout.complete || std::abs(layout.remaining-report.remaining_area)>1e-4)return false;
   const auto inspected=measured_ingress?FloorIngress{}:
     inspectFloorIngress(pair,start,floorIngressModel(body),deadline);
@@ -236,12 +256,12 @@ inline bool physicalFloorInventoryCurrent(const msg::FloorCompletion & report,
 inline bool floorAuthorizationCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
   const go2_surface_3d_planner::SurfaceSearchConfig & body,std::chrono::steady_clock::time_point deadline,
   const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,
-  const std::function<bool(int)> & terminated={})
+  const std::function<bool(int)> & terminated={},bool verified_spatial_start=false)
 {
   const auto model=floorIngressModel(body);
   const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
   return completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress,terminated) &&
-    physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress,terminated);
+    physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress,terminated,verified_spatial_start);
 }
 
 inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::FloorCompletion & m)

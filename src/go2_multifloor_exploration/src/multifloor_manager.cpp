@@ -317,6 +317,8 @@ private:
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
   if(ingress_check_ && *ingress_check_==key)return true;
+  const auto measured=robot();
+  if(!measured || !safeStandingPose(*measured,&message))return false;
   const auto started=std::chrono::steady_clock::now();
   const auto deadline=started+std::chrono::milliseconds(600);
   std::optional<nav_msgs::msg::OccupancyGrid> stair_hint;
@@ -332,7 +334,7 @@ private:
   const bool authorized=maps::floorAuthorizationCurrent(message,*paired_floor_map_,cfg_,deadline,
      stair_hint?&*stair_hint:nullptr,use_termination?
      std::function<bool(int)>{[this](int cell){return termination_verifier_.contains(cell);}}:
-     std::function<bool(int)>{});
+     std::function<bool(int)>{},true);
   RCLCPP_INFO(get_logger(),"Floor completion replay elapsed_ms=%.2f accepted=%d",
     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),int(authorized));
   if(!authorized)return false;
@@ -451,15 +453,20 @@ private:
   const auto measured=robot();
   return measured && stationMatchesAudit(*measured,pending_handoff_->evidence);
  }
- bool safeStandingPose(const Robot & measured) const {
+ bool safeStandingPose(const Robot & measured,const Completion * report=nullptr) const {
   if(!freshMap())return false;
-  try {
-   auto c=config(measured,false);
-   c.clearance_margin=std::max(.01,c.clearance_margin);  // Existing Explorer hard-clearance floor.
-   c.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
-   const auto stance=SurfaceGraph(*map_,c).diagnosePose(measured.feet);
-   return stance.surface && stance.support && stance.clearance;
-  }catch(const SurfaceSearchTimeout &){return false;}
+  maps::ExplorationBoundaryPolygon boundary;
+  if(report) {
+   if(report->boundary_x.size()!=report->boundary_y.size())return false;
+   for(size_t i=0;i<report->boundary_x.size();++i)
+    boundary.emplace_back(report->boundary_x[i],report->boundary_y[i]);
+  }
+  auto c=cfg_;
+  c.flat_support_requires_prior=false;
+  c.excluded_regions.clear();
+  for(const auto & entry:entries_)c.excluded_regions.push_back(entry.region);
+  return maps::measuredFloorHandoffStance(*map_,c,measured.body,measured.feet.z,
+    boundary,report?report->boundary_margin:0.);
  }
  bool stoppedHandoffReady(bool check_stance) const {
   if(!handoffReady() || session_.phase!=Session::CLOSING ||
@@ -467,7 +474,8 @@ private:
     idle_handoff_request_!=pending_handoff_->request_id)return false;
   if(!check_stance)return true;
   const auto measured=robot();
-  return measured && stationMatchesAudit(*measured,pending_handoff_->evidence) && safeStandingPose(*measured);
+  return measured && stationMatchesAudit(*measured,pending_handoff_->evidence) &&
+   safeStandingPose(*measured,&pending_handoff_->message);
  }
  void invalidateHandoff() {
   pending_handoff_.reset();suspended_handoff_.reset();
