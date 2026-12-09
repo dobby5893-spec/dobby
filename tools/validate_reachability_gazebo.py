@@ -329,6 +329,51 @@ class Trial:
             self.faulted_pid = None
 
 
+def summarize_trial(output):
+    """Write observed counts and report IDs for the bounded trial."""
+    with (output / 'events.jsonl').open() as stream:
+        events = [json.loads(line) for line in stream]
+    launch = (output / 'launch.log').read_text(errors='replace')
+    launch = re.sub(r'\x1b\[[0-9;]*m', '', launch)
+
+    def regions(pattern):
+        matches = re.findall(pattern, launch)
+        return {'records': len(matches), 'area_m2': round(sum(float(area) for area in matches), 6)}
+
+    def report_ids(pattern):
+        return sorted(set(re.findall(pattern, launch)))
+
+    goals = {}
+    for event in events:
+        if event['event'] == 'nav_status':
+            goals.setdefault(event['goal'], set()).add(event['status'])
+    blocked = [line for line in launch.splitlines() if
+               'handoff withheld' in line or 'Floor handoff blocked:' in line or
+               'exhausted approaches' in line]
+    raw_inventory = [event for event in events if event['event'] == 'raw_floor_inventory']
+    final_inventory = raw_inventory[-1] if raw_inventory else None
+    summary = {
+        'stop_reason': (output / 'stop-reason').read_text().strip(),
+        'nav_goals_seen': len(goals),
+        'nav_goals_executed': sum(GoalStatus.STATUS_EXECUTING in states for states in goals.values()),
+        'nav_goals_succeeded': sum(GoalStatus.STATUS_SUCCEEDED in states for states in goals.values()),
+        'provisional': regions(r'Provisional ingress .*? area=(\d+\.\d+)'),
+        'review_attempts': len(re.findall(r'Starting ingress review \d+ attempt=', launch)),
+        'reviews_reopened_for_route_search': len(re.findall(
+            r'Ingress review \d+ reopened for normal path verification', launch)),
+        'finalized': regions(r'Terminated residual review=.*? area=(\d+\.\d+)'),
+        'blocked_review_messages': blocked,
+        'published_report_ids': report_ids(r'Verified floor report (\S+)'),
+        'accepted_report_ids': report_ids(r'Accepted floor report (\S+)'),
+        'handoff_ids': report_ids(r'Closed floor .*? as handoff (\S+)'),
+        'verified_floor_heights': [float(height) for height in
+                                   re.findall(r'Verified new floor at z=([-\d.]+)', launch)],
+        'explorer_floor_sessions': report_ids(r'Explorer running for floor (\S+)'),
+        'final_raw_inventory': final_inventory,
+    }
+    (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('resume', 'dynamic'))
@@ -416,6 +461,7 @@ def main():
                         launch.wait()
     node.destroy_node()
     rclpy.shutdown()
+    summarize_trial(output)
 
 
 if __name__ == '__main__':

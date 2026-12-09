@@ -215,6 +215,103 @@ struct ActiveResidualNodeTestAccess {
  static void finishedWorker(FrontierExplorerNode & n){n.active_plan_future_=std::async(std::launch::async,[]{return SpatialPlan{};});}
  static bool workerValid(FrontierExplorerNode & n){return n.active_plan_future_.valid();}
  static void stop(FrontierExplorerNode & n){n.requestStopExplorationRuntime(false,"test stop");}
+ static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered) {
+  struct ReviewDirectory {
+   std::filesystem::path path=std::filesystem::temp_directory_path()/("go2-review-"+newSessionIdentity());
+   ~ReviewDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
+  } directory;
+  n.floor_termination_dir_=directory.path;
+  auto original=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*original->floor);
+  auto tree=std::make_shared<octomap::OcTree>(*original->tree);
+  std::fill(floor->data.begin(),floor->data.end(),0);
+  std::vector<int> cells;
+  for(int y=8;y<=20;++y)for(int x=20;x<=32;++x) {
+   const int cell=y*50+x;
+   if(x>20 && x<32 && y>8 && y<20) {
+    floor->data[cell]=-1;
+    cells.push_back(cell);
+   }else {
+    floor->data[cell]=100;
+    for(int layer=0;layer<6;++layer)
+     tree->setNodeValue(octomap::point3d((x+.5)*.1,(y+.5)*.1,(layer+.5)*.1),3.f);
+   }
+  }
+  auto digest=[](const octomap::OcTree & octree) {
+   octomap_msgs::msg::Octomap serialized;
+   octomap_msgs::fullMapToMsg(octree,serialized);
+   serialized.header.frame_id="map";
+   return octomapDigest(serialized);
+  };
+  const auto model=floorIngressModel(n.surface_goal_config_);
+  original->floor=floor;
+  original->tree=tree;
+  original->version.scope={"review-task","session","slice",1};
+  original->version.floor_digest=floorDigest(*floor);
+  original->version.source_digest=digest(*tree);
+  original->source_stamp_ns=n.now().nanoseconds()-100000000;
+  const auto schema=floorSchemaDigest(*floor);
+  const auto entrances=ingressReviewEntrances(OccupancyGrid2d(floor),cells);
+  ASSERT_TRUE(inspectFloorIngress(*original,{.5,1.5},model,
+    std::chrono::steady_clock::now()+std::chrono::seconds(1)).excludes(cells));
+  const FloorTerminationRecord witness{original,model,{.5,1.5},cells,entrances,
+    original->version.source_digest,0};
+  ASSERT_TRUE(writeFloorTermination(directory.path,witness));
+  n.floor_termination_.reset("review-task",schema,floor->data.size());
+  ProvisionalIngress review;
+  review.cells=cells;
+  review.entrances=entrances;
+  review.source_digest=original->version.source_digest;
+  review.source_generation=original->version.octomap_generation;
+  review.witness=terminationRecordName(witness);
+  review.attempts=covered?1:3;
+  auto current=std::make_shared<PairedFloorMap>(*original);
+  ++current->version.octomap_generation;
+  ++current->version.floor_map_generation;
+  current->source_stamp_ns=n.now().nanoseconds();
+  if(covered) {
+   review.recordScan(entrances);
+   review.last_scan=current->source_stamp_ns;
+  }
+  if(open) {
+   auto changed_floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*floor);
+   auto changed_tree=std::make_shared<octomap::OcTree>(*tree);
+   for(int y=11;y<=17;++y) {
+    changed_floor->data[y*50+20]=0;
+    for(int layer=0;layer<6;++layer)
+     changed_tree->setNodeValue(octomap::point3d(2.05,(y+.5)*.1,(layer+.5)*.1),-2.f);
+   }
+   current->floor=changed_floor;
+   current->tree=changed_tree;
+   current->version.floor_digest=floorDigest(*changed_floor);
+   current->version.source_digest=digest(*changed_tree);
+  }
+  const int review_id=n.floor_termination_.provision(std::move(review));
+  ASSERT_GT(review_id,0);
+  n.active_residual_.regions.clear();
+  geometry_msgs::msg::Pose measured;
+  measured.position.x=.5;measured.position.y=1.5;measured.orientation.w=1.;
+  EXPECT_FALSE(n.serviceIngressReview(current,current->tree,measured));
+  EXPECT_FALSE(n.floor_termination_.contains(cells.front()));
+  n.ingress_review_requested_=true;
+  ASSERT_TRUE(n.serviceIngressReview(current,current->tree,measured));
+  if(!covered) {
+   ASSERT_EQ(n.floor_termination_.reviews().size(),1u);
+   EXPECT_TRUE(n.floor_termination_.reviews().at(review_id).blocked);
+  }else {
+   EXPECT_TRUE(n.floor_termination_.reviews().empty());
+  }
+  EXPECT_EQ(n.floor_termination_.contains(cells.front()),covered && !open);
+  EXPECT_EQ(current->floor->data[cells.front()],-1);
+  const auto records=floorTerminationFiles({directory.path},"review-task",schema);
+  ASSERT_EQ(records.size(),covered && !open?1u:0u);
+  if(!records.empty()) {
+   auto saved=readFloorTermination(records.front(),"review-task",schema,model);
+   ASSERT_TRUE(saved);
+   EXPECT_EQ(saved->cells,cells);
+   EXPECT_TRUE(finalIngressSourceValid(*saved,{directory.path},"review-task",schema,model));
+  }
+ }
  static void disableTimersForFinalCheck(FrontierExplorerNode & n){n.floor_cleanup_mode_=false;}
 };
 class ActiveResidualNode:public ::testing::Test {
@@ -259,6 +356,15 @@ protected:
  std::shared_ptr<rclcpp_action::ServerGoalHandle<Nav>> held;
  bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false,snap_returned_height=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
 };
+TEST_F(ActiveResidualNode, EndReviewFinalizesOnlyWithCurrentCoverageAndPhysicalClosure) {
+ A::reviewEntrance(*n,false,true);
+}
+TEST_F(ActiveResidualNode, EndReviewReopensRemovedBarrierForRouteSearch) {
+ A::reviewEntrance(*n,true,true);
+}
+TEST_F(ActiveResidualNode, ExhaustedUnobservedReviewRemainsBlockedWithoutCertificate) {
+ A::reviewEntrance(*n,false,false);
+}
 TEST_F(ActiveResidualNode, RealNav2PlanThenNavigationArrivalAndVoxelGain) {
  arrive();baseline();A::pose(*n,x,y);const auto stamp=A::lidar(*n);ASSERT_GT(stamp,0);A::map(*n,true,stamp);A::service(*n);
  ASSERT_EQ(A::phase(*n),0);auto observed=A::observed(*n);EXPECT_TRUE(observed.nav_checked);EXPECT_TRUE(observed.fresh_cloud);
