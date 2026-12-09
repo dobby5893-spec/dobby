@@ -194,6 +194,12 @@ private:
   std::shared_ptr<const std::vector<uint8_t>> floor_space_exclusions_;
   std::filesystem::path floor_termination_dir_, floor_termination_resume_dir_;
   FloorTerminationMask floor_termination_;
+  bool ingress_review_requested_{false};
+  int ingress_review_worker_{0};
+  std::map<int64_t,std::vector<int>> ingress_review_scans_;
+  bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,
+    const std::shared_ptr<const octomap::OcTree> & live,const geometry_msgs::msg::Pose & pose);
+  void captureIngressReviewScan(const sensor_msgs::msg::PointCloud2 & cloud,int64_t stamp);
   void restoreFloorTerminations(const PairedFloorMap & pair);
   void publishFloorSpaceExclusions(
     const ResidualLayout &,const std::map<uint64_t,SpatialRegion> &,size_t);

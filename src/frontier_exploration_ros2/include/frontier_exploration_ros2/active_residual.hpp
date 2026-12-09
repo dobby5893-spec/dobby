@@ -82,6 +82,7 @@ struct SpatialAttempt {
  uint64_t changed_digest{0};
  std::string terminal_reason;
  size_t free_voxels{0},occupied_voxels{0};double free_area{0},occupied_area{0},union_area{0},volume{0};
+ int ingress_review{0};
  bool projection_only{false},nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
 };
 struct SpatialRegion {
@@ -92,6 +93,7 @@ struct SpatialRegion {
   size_t count=0;for(const auto & part:verified_partitions)count+=part.cells.size();
   return count;
  }
+ int ingress_review{0};
  bool projection_only{false},transition{false},enumerated{false},verified_enclosed{false};
  int cursor{0},scan_remaining{-1};
  double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},input_hash{0},executions{0},round_progress{0};unsigned rounds{0};
@@ -106,7 +108,7 @@ struct SpatialRegion {
   return transition || region.state=="verified_inaccessible";
  }
  bool schedulable(double budget)const {
-  if(resolved() || verified_enclosed || region.observation_proof ||
+  if(resolved() || region.state=="provisional_inaccessible" || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || (a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retry_limit))return true;
@@ -114,7 +116,7 @@ struct SpatialRegion {
  }
  std::string classification(double budget)const {
   if(transition)return "transition";
-  if(region.state=="verified_inaccessible")return region.state;
+  if(region.state=="verified_inaccessible" || region.state=="provisional_inaccessible")return region.state;
   if(region.observation_proof)return "verified_unobservable";
   if(verified_enclosed)return "verified_enclosed";
   if(spent>=budget)return "verification_deferred";
@@ -305,7 +307,8 @@ public:
  }
  bool waitingForEvidence(double budget)const {
   return !regions.empty() && std::any_of(regions.begin(),regions.end(),
-    [](const auto & entry){return !entry.second.resolved();}) &&
+    [](const auto & entry){return !entry.second.resolved() &&
+      entry.second.region.state!="provisional_inaccessible";}) &&
     std::none_of(regions.begin(),regions.end(),
     [&](const auto & entry){return entry.second.schedulable(budget);});
  }
@@ -387,7 +390,13 @@ struct UnknownVoxelWindow {
 };
 octomap::point3d residualSensorOrigin(const ResidualPose &,const VisibilitySensor &);
 enum class RayOpportunity { Direct, UnknownPrefix, Blocked, OutsideFov, Unresolved };
-struct ObservationRay {RayOpportunity opportunity{RayOpportunity::Unresolved};std::optional<octomap::OcTreeKey> first_unknown;};
+struct ObservationRay {
+ RayOpportunity opportunity{RayOpportunity::Unresolved};
+ std::optional<octomap::OcTreeKey> first_unknown;
+ std::optional<octomap::OcTreeKey> first_occupied{};
+};
+bool ingressReviewRay(const octomap::OcTree &,const ResidualPose &,const OccupancyGrid2d &,
+ int,const VisibilitySensor &,const go2_surface_3d_planner::SurfaceSearchConfig &);
 ObservationRay traceObservationRay(
  const octomap::OcTree &,const ResidualPose &,const octomap::point3d &,const VisibilitySensor &);
 bool hasObservationRay(const octomap::OcTree &,const ResidualPose &,std::pair<double,double>,

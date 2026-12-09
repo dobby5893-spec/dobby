@@ -152,6 +152,44 @@ TEST(FloorTermination, IndependentVerifierUsesHistoricalGeometryAndExactCells)
   std::filesystem::remove(directory);
 }
 
+TEST(FloorTermination, ProvisionalCellsPauseWorkWithoutAuthorizingHandoff)
+{
+  ObservedEntrance fixture;
+  auto pair=fixture.pair();
+  const auto schema=floorSchemaDigest(*pair.floor);
+  FloorTerminationMask mask;
+  mask.reset("task-1",schema,pair.floor->data.size());
+  auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  auto & work=layout.work.front();
+  const auto cells=work.region.cells;
+  ProvisionalIngress review;
+  review.cells=cells;
+  review.entrances=ingressReviewEntrances(OccupancyGrid2d(pair.floor),cells);
+  ASSERT_GT(review.entrances.size(),1u);
+  const int id=mask.provision(review);
+  ASSERT_GT(id,0);
+  const auto original=pair.floor->data;
+  mask.reset("task-1",schema,pair.floor->data.size());
+  EXPECT_TRUE(mask.excluded(cells.front()));
+  EXPECT_FALSE(mask.contains(cells.front()));
+  EXPECT_EQ(mask.reviewOf(cells.front()),id);
+  work.region.state="provisional_inaccessible";
+  ActiveResidualBook book;
+  book.sync(layout,pair,{},0.,.5);
+  EXPECT_FALSE(book.next(30));
+  EXPECT_FALSE(book.audit(30,fixture.start,fixture.model).handoff());
+  EXPECT_FALSE(book.waitingForEvidence(30));
+  auto & active=mask.reviews().at(id);
+  active.recordScan({active.entrances.front()});
+  EXPECT_FALSE(active.covered());
+  active.recordScan(active.entrances);
+  EXPECT_TRUE(active.covered());
+  mask.release(id);
+  EXPECT_FALSE(mask.excluded(cells.front()));
+  EXPECT_EQ(original,pair.floor->data);
+}
+
 TEST(FloorTermination, ATransientObservationDoesNotSealARegion)
 {
   FloorTerminationMask terminal;

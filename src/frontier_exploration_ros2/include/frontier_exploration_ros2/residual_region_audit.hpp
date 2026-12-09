@@ -270,7 +270,7 @@ inline void classifyResidualIngress(ResidualLayout & layout,const OccupancyGrid2
 {
  const int width=grid.getSizeX(),height=grid.getSizeY();
  for(auto & work:layout.work) {
-  if(work.stair || work.region.state=="verified_inaccessible")continue;
+  if(work.stair || work.region.state=="verified_inaccessible" || work.region.state=="provisional_inaccessible")continue;
   if(ingress.excludes(work.region.cells) || (refine && refine(work.region.cells))) {
    work.region.state="verified_inaccessible";
    work.frontier.clear();

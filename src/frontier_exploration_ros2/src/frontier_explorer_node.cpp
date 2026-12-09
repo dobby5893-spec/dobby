@@ -732,7 +732,10 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     if(work) {floor_cleanup_mode_=true;entrance_search_requested_=true;}
     return work;
   };
-  callbacks.request_floor_completion_audit=[this]() {floor_cleanup_mode_=true;};
+  callbacks.request_floor_completion_audit=[this]() {
+    floor_cleanup_mode_=true;
+    ingress_review_requested_=true;
+  };
   callbacks.floor_space_proof=[this](const OccupancyGrid2d & grid) -> std::function<bool(int,int)> {
     std::shared_ptr<const PairedFloorMap> pair;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;}
@@ -746,7 +749,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     if(!terminal && !transient)return [](int,int){return false;};
     return [this,terminal,transient,width=grid.getSizeX()](int x,int y) {
       const int cell=y*width+x;
-      return (terminal && floor_termination_.contains(cell)) ||
+      return (terminal && floor_termination_.excluded(cell)) ||
         (transient && cell>=0 && size_t(cell)<transient->size() && (*transient)[cell]);
     };
   };
@@ -1846,7 +1849,11 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
   }
   std::vector<uint8_t> terminated_cells;
   if(floor_termination_.matches(floor_session_.task_id,floorSchemaDigest(*map),map->data.size()))
-    terminated_cells=floor_termination_.cells();
+    {
+      terminated_cells=floor_termination_.cells();
+      for(size_t cell=0;cell<terminated_cells.size();++cell)
+        terminated_cells[cell]=floor_termination_.excluded(cell);
+    }
   const auto is_terminated=[map,cells=std::move(terminated_cells)](double x,double y) {
     if(cells.empty())return false;
     const OccupancyGrid2d grid(map);
@@ -2627,6 +2634,7 @@ void FrontierExplorerNode::residualCloudCallback(sensor_msgs::msg::PointCloud2::
       }catch(const std::runtime_error &){}
       if(finite && stamp<=now && now-stamp<=1.5) {
         residual_input_scans_.try_emplace(time.nanoseconds(),msg->header.frame_id);
+        if(residual_option_->ingress_review)captureIngressReviewScan(*msg,time.nanoseconds());
         while(residual_input_scans_.size()>64)residual_input_scans_.erase(residual_input_scans_.begin());
       }
     }catch(const tf2::TransformException &){}

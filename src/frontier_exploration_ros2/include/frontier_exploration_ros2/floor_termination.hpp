@@ -158,6 +158,43 @@ inline std::vector<std::filesystem::path> floorTerminationFiles(
   return result;
 }
 
+struct ProvisionalIngress
+{
+  std::vector<int> cells, entrances;
+  std::set<int> observed, tried;
+  uint64_t source_digest{0}, source_generation{0};
+  unsigned attempts{0};
+  bool blocked{false};
+
+  bool covered() const
+  {
+    return !entrances.empty() && std::includes(observed.begin(),observed.end(),
+      entrances.begin(),entrances.end());
+  }
+  void recordScan(const std::vector<int> & cells_seen)
+  {
+    for(int cell:cells_seen)if(std::binary_search(entrances.begin(),entrances.end(),cell))
+      observed.insert(cell);
+  }
+};
+
+inline std::vector<int> ingressReviewEntrances(const OccupancyGrid2d & grid,
+  const std::vector<int> & cells)
+{
+  std::set<int> entrances;
+  const int w=grid.getSizeX(),h=grid.getSizeY();
+  for(int cell:cells) {
+    const int x=cell%w,y=cell/w;
+    for(const auto & [dx,dy]:std::array<std::pair<int,int>,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+      const int nx=x+dx,ny=y+dy;
+      if(nx<0 || nx>=w || ny<0 || ny>=h)continue;
+      const int next=ny*w+nx;
+      if(!std::binary_search(cells.begin(),cells.end(),next))entrances.insert(next);
+    }
+  }
+  return {entrances.begin(),entrances.end()};
+}
+
 class FloorTerminationMask
 {
 public:
@@ -168,12 +205,38 @@ public:
     schema_=schema;
     cells_.assign(size,0);
     pending_.clear();
+    reviews_.clear();
+    review_cells_.assign(size,0);
+    next_review_=1;
   }
   bool matches(const std::string & task,uint64_t schema,size_t count) const
   {return task_==task && schema_==schema && cells_.size()==count;}
   bool contains(int cell) const
   {return cell>=0 && size_t(cell)<cells_.size() && cells_[cell];}
   const std::vector<uint8_t> & cells() const {return cells_;}
+  int reviewOf(int cell) const
+  {return cell>=0 && size_t(cell)<review_cells_.size()?review_cells_[cell]:0;}
+  bool excluded(int cell) const {return contains(cell) || reviewOf(cell)>0;}
+  std::map<int,ProvisionalIngress> & reviews() {return reviews_;}
+  const std::map<int,ProvisionalIngress> & reviews() const {return reviews_;}
+  int provision(ProvisionalIngress review)
+  {
+    if(review.cells.empty() || review.entrances.empty() ||
+       std::any_of(review.cells.begin(),review.cells.end(),[&](int c){
+         return c<0 || size_t(c)>=cells_.size() || excluded(c);
+       }))return 0;
+    const int id=next_review_++;
+    for(int cell:review.cells)review_cells_[cell]=id;
+    reviews_.emplace(id,std::move(review));
+    return id;
+  }
+  void release(int id)
+  {
+    auto found=reviews_.find(id);
+    if(found==reviews_.end())return;
+    for(int cell:found->second.cells)review_cells_[cell]=0;
+    reviews_.erase(found);
+  }
   void accept(const std::vector<int> & cells)
   {
     for(int cell:cells)if(cell>=0 && size_t(cell)<cells_.size())cells_[cell]=1;
@@ -202,6 +265,9 @@ private:
   uint64_t schema_{0};
   std::vector<uint8_t> cells_;
   std::map<uint64_t,Samples> pending_;
+  std::map<int,ProvisionalIngress> reviews_;
+  std::vector<int> review_cells_;
+  int next_review_{1};
 };
 // Manager validates original geometry independently, off its handoff deadline.
 // Only exact cells from successfully replayed, task-scoped records are cached.

@@ -1,6 +1,9 @@
 #include "frontier_exploration_ros2/frontier_explorer_node.hpp"
 #include "frontier_exploration_ros2/connected_dispatch.hpp"
 #include <action_msgs/msg/goal_status.hpp>
+#include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <tf2/LinearMath/Transform.h>
 namespace frontier_exploration_ros2 {
 namespace {
 double residualYaw(const geometry_msgs::msg::Quaternion & q){return std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));}
@@ -38,6 +41,10 @@ void FrontierExplorerNode::publishFloorSpaceExclusions(
 void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const char * reason) {
  const double now=get_clock()->now().seconds();auto region=active_residual_.regions.find(residual_region_);
  if(residual_option_) {
+  if(residual_option_->ingress_review) {
+   auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
+   if(review!=floor_termination_.reviews().end())review->second.tried.insert(residual_option_->cell);
+  }
   residual_option_->outcome=outcome;residual_option_->verified_at=now;
   residual_option_->terminal_reason=*reason?reason:spatialOutcomeName(outcome);
   // Keep compact coverage identity/results for history; full per-cell coverage
@@ -177,7 +184,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
     planned.floor_map_generation!=pair->version.floor_map_generation) {
   const auto ingress=inspectFloorIngress(*pair,{actual->position.x,actual->position.y},floorIngressModel(surface_goal_config_),
     std::chrono::steady_clock::now()+std::chrono::milliseconds(600));
-  if(ingress.excludes(region->second.region.cells)){reject("entrance_ruled_out_on_latest_pair");return;}
+  if(!residual_option_->ingress_review && ingress.excludes(region->second.region.cells)){reject("entrance_ruled_out_on_latest_pair");return;}
  }
  const auto & goal=residual_requested_goal_;
  const auto & path=*residual_path_;
@@ -190,7 +197,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
  const ResidualPose terminal{endpoint.position.x,endpoint.position.y,endpoint.position.z,residualYaw(endpoint.orientation)};
  const auto terminated_endpoint=[&](const ResidualPose & value) {
   int x,y;
-  return grid.worldToMapNoThrow(value.x,value.y,x,y) && floor_termination_.contains(y*grid.getSizeX()+x);
+  return grid.worldToMapNoThrow(value.x,value.y,x,y) && floor_termination_.excluded(y*grid.getSizeX()+x);
  };
  if(terminated_endpoint(target) || terminated_endpoint(terminal)) {
   reject("observation_endpoint_already_terminated");return;
@@ -299,9 +306,10 @@ void FrontierExplorerNode::dispatchResidualPath() {
    for(int cell:residual_option_->visible_cells) {
     if(std::chrono::steady_clock::now()>=config.search_deadline)throw SurfaceSearchTimeout();
     if(cell<0 || size_t(cell)>=pair->floor->data.size() || floor_termination_.contains(cell) ||
-       (!residual_option_->projection_only && pair->floor->data[cell]>=0))continue;
+       (!residual_option_->ingress_review && !residual_option_->projection_only && pair->floor->data[cell]>=0))continue;
     const auto position=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
-    if(hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
+    if(residual_option_->ingress_review?ingressReviewRay(*tree,terminal,grid,cell,sensor,config):
+       hasObservationRay(*tree,terminal,position,pair->floor->info.origin.position.z,sensor)){visible=true;break;}
    }
    if(!visible){reject("observation_visibility_changed");return;}
    maps.push_back({tree,std::move(current)});
@@ -379,7 +387,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"active_epoch_or_clock_changed");
   floor_space_source_.reset();floor_space_exclusions_.reset();
   entrance_search_requested_=false;
-  residual_input_scans_.clear();
+  residual_input_scans_.clear();ingress_review_scans_.clear();
   if(active_clock_>now)active_residual_.clear();
   else active_residual_.refreshContext(); // sync() still fences a changed map scope.
   residual_waiting_evidence_=residual_localization_missing_=false;
@@ -474,6 +482,16 @@ void FrontierExplorerNode::serviceActiveResidual() {
       residual_token_,residual_region_,pair->source_stamp_ns,settled_after,
       int(residual_input_scans_.count(pair->source_stamp_ns)),pair->version.octomap_generation,
       residual_arrival_generation_,residual_scan_gate_);
+    return;
+   }
+   if(residual_option_->ingress_review) {
+    auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
+    auto scan=ingress_review_scans_.find(pair->source_stamp_ns);
+    if(review==floor_termination_.reviews().end() || scan==ingress_review_scans_.end())return;
+    if(scan->second.empty())return;
+    review->second.recordScan(scan->second);
+    residual_option_->fresh_cloud=true;
+    finishResidualAttempt(SpatialOutcome::ObservedNoGain,"paired_ingress_review_scan");
     return;
    }
    // The fused arrival snapshot may already resolve the requested entry.
@@ -611,9 +629,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
   active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
     params_.exploration_boundary_margin_m,deadline,[&](int x,int y) {
       const int cell=y*grid.getSizeX()+x;
-      return !floor_termination_.contains(cell) && transition_band &&
+      return !floor_termination_.excluded(cell) && transition_band &&
         verifiedTransitionCell(*pair->floor,*transition,ingress,cell);
-    },[&](int x,int y){return floor_termination_.contains(y*grid.getSizeX()+x)?-1:0;},
+    },[&](int x,int y) {
+      const int cell=y*grid.getSizeX()+x;
+      return floor_termination_.contains(cell)?-1:floor_termination_.reviewOf(cell);
+    },
     verified_spatial_start);
   if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
   if(!ingress.complete) {
@@ -621,8 +642,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
      "Residual ingress proof unavailable: %s; retaining potential entrances",
      ingress.height_context_unverified?"terrain extends beyond flat-floor evidence":"incomplete map or proof budget");
   }
-  for(auto & work:active_layout_.work)if(work.proof==-1) {
-   work.region.state="verified_inaccessible";
+  for(auto & work:active_layout_.work)if(work.proof!=0) {
+   work.region.state=work.proof<0?"verified_inaccessible":"provisional_inaccessible";
    work.frontier.clear();
   }
   classifyResidualIngress(active_layout_,grid,ingress,[&](const std::vector<int> & cells) {
@@ -631,7 +652,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(!floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
    std::set<uint64_t> observed;
    for(auto & work:active_layout_.work) {
-    if(work.proof==-1 || work.region.state!="verified_inaccessible")continue;
+    if(work.proof!=0 || work.region.state!="verified_inaccessible")continue;
     const bool previously_observed=std::any_of(active_residual_.history.begin(),
       active_residual_.history.end(),[&](const auto & visit) {
         return visit.attempt.arrived && visit.attempt.fresh_cloud && visit.attempt.observed_geometry &&
@@ -639,35 +660,28 @@ void FrontierExplorerNode::serviceActiveResidual() {
             return std::binary_search(work.region.cells.begin(),work.region.cells.end(),cell);
           });
       });
-    if(previously_observed) {
-      // A new barrier across a previously verified observation access may
-      // be temporary. Keep the work pending until usable evidence changes.
-      work.region.state="unverified";
-      continue;
-    }
     observed.insert(work.region.id);
-    // A geometry observation is provisional until independently generated
-    // map snapshots have sustained it. Freeze only a durable witness.
-    bool committed=false;
-    if(floor_termination_.observe(work.region.id,pair->version.octomap_generation,pair->source_stamp) &&
-       live && pairedSourceCaughtUp(*pair,live.get())) {
-     try {
-      committed=writeFloorTermination(floor_termination_dir_,{pair,ingress_model,start,work.region.cells});
-      if(committed) {
-       floor_termination_.accept(work.region.cells);
-       RCLCPP_INFO(get_logger(),"Terminated residual region=%lu cells=%zu source=%lu",
-         work.region.id,work.region.cells.size(),pair->version.source_digest);
-      }
-     }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Cannot persist floor ingress record: %s",e.what());}
+    work.region.state="unverified";
+    if(previously_observed || !floor_termination_.observe(work.region.id,pair->version.octomap_generation,pair->source_stamp) ||
+       !live || !pairedSourceCaughtUp(*pair,live.get()))continue;
+    ProvisionalIngress review;
+    review.cells=work.region.cells;
+    review.entrances=ingressReviewEntrances(grid,review.cells);
+    review.source_digest=pair->version.source_digest;
+    review.source_generation=pair->version.octomap_generation;
+    work.proof=floor_termination_.provision(std::move(review));
+    if(work.proof) {
+     work.region.state="provisional_inaccessible";
+     RCLCPP_INFO(get_logger(),"Provisional ingress region=%lu review=%d cells=%zu area=%.3f source=%lu",
+       work.region.id,work.proof,work.region.cells.size(),work.region.area,pair->version.source_digest);
     }
-    if(!committed)work.region.state="unverified";
    }
    floor_termination_.retainObservations(observed);
   }
   const auto projection_started=std::chrono::steady_clock::now();
   active_layout_.projection_complete=appendProjectionObservationTasks(active_layout_,*pair,ingress,
     surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline,
-    [&](int cell){return floor_termination_.contains(cell);});
+    [&](int cell){return floor_termination_.excluded(cell);});
   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,
     "Floor ingress timing basic_ms=%.2f refined_ms=%.2f refined=%u orientation_ms=%.2f orientation=%u projection_ms=%.2f",
     basic_ms,refinement.grid_ms,refinement.grids,refinement.orientation_ms,refinement.orientations,
@@ -694,7 +708,19 @@ void FrontierExplorerNode::serviceActiveResidual() {
  if(active_plan_future_.valid()) {
   if(active_plan_future_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){log_schedule("residual_worker_running");return;}
   SpatialPlan result;
+  const int review_worker=std::exchange(ingress_review_worker_,0);
   try{result=active_plan_future_.get();}catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
+  if(review_worker) {
+   auto review=floor_termination_.reviews().find(review_worker);
+   if(review==floor_termination_.reviews().end())return;
+   if(result.selected && result.epoch==random_epoch_ && !spatialVersionFailure(result.evidence,*pair)) {
+    beginResidualNav2Check(*result.selected,result.region.region.id,result.evidence);
+   }else if(review->second.attempts>=3) {
+    review->second.blocked=true;
+    RCLCPP_WARN(get_logger(),"Ingress review %d lacks a reachable observation stance at current evidence",review_worker);
+   }
+   return;
+  }
   const auto * cause=result.epoch!=random_epoch_?"worker_epoch_changed":spatialVersionFailure(result.evidence,*pair);
   if(!cause && result.region.route_dependency && result.region.route_height_band) {
    const auto & route=*result.region.route_dependency;
@@ -768,12 +794,14 @@ void FrontierExplorerNode::serviceActiveResidual() {
   auto recent=active_residual_.completedVisits(now,cooldown);
   auto safe_history=visited_open_.candidates(body);
   auto terminated=floor_termination_.cells();
+  for(size_t cell=0;cell<terminated.size();++cell)terminated[cell]=floor_termination_.excluded(cell);
   RCLCPP_INFO(get_logger(),"Residual worker launched region=%lu epoch=%lu map=%lu",*id,epoch,pair->version.octomap_generation);
   active_plan_future_=std::async(std::launch::async,[pair,region,body,config,sensor,boundary,margin,budget,batch,epoch,recent=std::move(recent),cooldown,safe_history=std::move(safe_history),terminated=std::move(terminated)] {
    return planSpatialRegion(*pair,region,body,config,sensor,boundary,margin,budget,batch,batch,epoch,recent,cooldown,
      safe_history,terminated);
   });return;
  }
+ if(serviceIngressReview(pair,live,*pose))return;
  log_schedule("no_eligible_observation_audit");
  auto result=active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model);
  result.complete&=active_layout_.projection_complete;
@@ -783,5 +811,172 @@ void FrontierExplorerNode::serviceActiveResidual() {
  considerResidualCompletion(result,*pair,live.get(),now);
  RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000, "Active residual assessment %s: projection_pending=%zu %s",completionStatusName(result.status()),
    result.projection_pending,result.records().c_str());
+}
+
+void FrontierExplorerNode::captureIngressReviewScan(const sensor_msgs::msg::PointCloud2 & cloud,int64_t stamp)
+{
+ std::shared_ptr<const PairedFloorMap> pair;
+ {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;}
+ if(!pair || !residual_option_)return;
+ const auto found=floor_termination_.reviews().find(residual_option_->ingress_review);
+ if(found==floor_termination_.reviews().end())return;
+ const OccupancyGrid2d grid(pair->floor);
+ const int width=grid.getSizeX();
+ const double floor=pair->floor->info.origin.position.z;
+ const double low=floor+surface_goal_config_.body_bottom,high=floor+surface_goal_config_.body_height;
+ const auto & targets=residual_option_->visible_cells;
+ try {
+  const auto transform=tf_buffer_->lookupTransform(params_.global_frame,cloud.header.frame_id,
+    rclcpp::Time(stamp,get_clock()->get_clock_type()));
+  tf2::Transform sensor;tf2::fromMsg(transform.transform,sensor);
+  const auto & t=sensor.getOrigin();
+  const octomap::point3d origin(t.x(),t.y(),t.z());
+  std::set<int> covered;
+  auto mark=[&](const octomap::point3d & point) {
+   if(point.z()<low || point.z()>high)return;
+   int x,y;
+   if(!grid.worldToMapNoThrow(point.x(),point.y(),x,y))return;
+   const int cell=y*width+x;
+   if(std::binary_search(targets.begin(),targets.end(),cell))covered.insert(cell);
+  };
+  sensor_msgs::PointCloud2ConstIterator<float> x(cloud,"x"),y(cloud,"y"),z(cloud,"z");
+  octomap::KeyRay ray;
+  for(size_t i=0;x!=x.end() && i<params_.geometry_max_points;++x,++y,++z,++i) {
+   if(!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z))continue;
+   const auto p=sensor*tf2::Vector3(*x,*y,*z);
+   const octomap::point3d end(p.x(),p.y(),p.z());
+   const auto delta=end-origin;
+   if(delta.norm()<.1)continue;
+   const auto truncated=delta.norm()>4.?origin+delta*(4./delta.norm()):end;
+   mark(truncated);
+   if(pair->tree->computeRayKeys(origin,truncated,ray))
+    for(const auto & key:ray)mark(pair->tree->keyToCoord(key));
+   if(covered.size()==targets.size())break;
+  }
+  ingress_review_scans_[stamp]={covered.begin(),covered.end()};
+  while(ingress_review_scans_.size()>16)ingress_review_scans_.erase(ingress_review_scans_.begin());
+ }catch(const std::exception &) {}
+}
+
+bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,
+ const std::shared_ptr<const octomap::OcTree> & live,const geometry_msgs::msg::Pose & pose)
+{
+ if(!ingress_review_requested_ || !active_layout_.projection_complete ||
+    !core_->pending_frontier_sequence.empty() || surface_goal_future_.valid() ||
+    (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending()) ||
+    std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),[](const auto & entry) {
+      const auto & region=entry.second;
+      return !region.resolved() && region.region.state!="provisional_inaccessible";
+    }))return false;
+ auto & reviews=floor_termination_.reviews();
+ if(reviews.empty())return false;
+ const OccupancyGrid2d grid(pair->floor);
+ const auto start=std::make_pair(pose.position.x,pose.position.y);
+ auto selected=reviews.end();
+ double distance=std::numeric_limits<double>::infinity();
+ for(auto it=reviews.begin();it!=reviews.end();++it) {
+  if(std::none_of(it->second.cells.begin(),it->second.cells.end(),[&](int cell) {
+     return pair->floor->data[cell]<0;
+   })) {
+   floor_termination_.release(it->first);
+   active_layout_digest_=0;
+   return true;
+  }
+  if(it->second.blocked)continue;
+  for(int cell:it->second.entrances) {
+   const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+   const double next=std::hypot(x-start.first,y-start.second);
+   if(next<distance){distance=next;selected=it;}
+  }
+ }
+ if(selected==reviews.end()) {
+  residual_waiting_evidence_=true;
+  RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),30000,"Floor handoff blocked: unresolved ingress reviews");
+  return true;
+ }
+ const int id=selected->first;
+ auto & review=selected->second;
+ std::vector<int> unknown;
+ for(int cell:review.cells)if(pair->floor->data[cell]<0)unknown.push_back(cell);
+ if(review.covered()) {
+  if(!live || !pairedSourceCaughtUp(*pair,live.get()))return true;
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+  const auto model=floorIngressModel(surface_goal_config_);
+  const auto ingress=inspectFloorIngress(*pair,start,model,deadline);
+  if(ingress.excludes(unknown) || refinedFloorIngressExcludes(*pair,start,model,ingress,unknown,deadline)) {
+   try {
+    if(!writeFloorTermination(floor_termination_dir_,{pair,model,start,unknown})) {
+     review.blocked=true;
+     RCLCPP_ERROR(get_logger(),"Cannot save final ingress review %d",id);
+     return true;
+    }
+   }catch(const std::exception & e) {
+    review.blocked=true;
+    RCLCPP_ERROR(get_logger(),"Cannot save final ingress review %d: %s",id,e.what());
+    return true;
+   }
+   floor_termination_.accept(unknown);
+   RCLCPP_INFO(get_logger(),"Terminated residual review=%d cells=%zu area=%.3f source=%lu",
+     id,unknown.size(),unknown.size()*std::pow(pair->floor->info.resolution,2),pair->version.source_digest);
+  }else if(!ingress.complete || std::chrono::steady_clock::now()>=deadline) {
+   review.blocked=true;
+   RCLCPP_WARN(get_logger(),"Ingress review %d incomplete physical proof; handoff withheld",id);
+   return true;
+  }else {
+   // Removing a physical exclusion permits normal route discovery. It
+   // does not certify a path or turn an unverified region into completion.
+   ingress_review_requested_=false;
+   RCLCPP_INFO(get_logger(),"Ingress review %d reopened for normal path verification",id);
+  }
+  floor_termination_.release(id);
+  active_layout_digest_=0;
+  residual_audit_stability_.reset();
+  return true;
+ }
+ if(review.attempts>=3) {
+  RCLCPP_WARN(get_logger(),"Ingress review %d exhausted approaches (%zu/%zu entrance cells freshly observed)",
+    id,review.observed.size(),review.entrances.size());
+  review.blocked=true;
+  return true;
+ }
+ auto region=std::find_if(active_residual_.regions.begin(),active_residual_.regions.end(),[&](const auto & entry) {
+   return !entry.second.region.cells.empty() && floor_termination_.reviewOf(entry.second.region.cells.front())==id;
+ });
+ if(region==active_residual_.regions.end())return true;
+ auto config=surface_goal_config_;
+ VisibilitySensor sensor;
+ try {
+  const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+  const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);
+  const double age=get_clock()->now().seconds()-rclcpp::Time(feet.header.stamp).seconds();
+  if(age<-.1 || age>.5)return true;
+  config.support_reference_height=pose.position.z-feet.transform.translation.z;
+  const auto & t=mount.transform.translation;
+  const auto & q=mount.transform.rotation;
+  sensor.x=t.x;sensor.y=t.y;sensor.z=t.z;
+  sensor.qx=q.x;sensor.qy=q.y;sensor.qz=q.z;sensor.qw=q.w;
+  sensor.min_pitch=visibility_min_pitch_*M_PI/180.;sensor.max_pitch=visibility_max_pitch_*M_PI/180.;
+ }catch(const tf2::TransformException &){return true;}
+ SpatialRegion task;
+ task.region=region->second.region;
+ task.region.state="unverified";
+ task.ingress_review=id;
+ std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),
+   review.observed.end(),std::back_inserter(task.frontier));
+ auto excluded=floor_termination_.cells();
+ for(size_t cell=0;cell<excluded.size();++cell)excluded[cell]=floor_termination_.excluded(cell);
+ for(int cell:review.tried)if(cell>=0 && size_t(cell)<excluded.size())excluded[cell]=1;
+ const ResidualPose body{pose.position.x,pose.position.y,pose.position.z,residualYaw(pose.orientation)};
+ const auto boundary=params_.exploration_boundary_polygon;
+ const double margin=params_.exploration_boundary_margin_m;
+ const auto epoch=random_epoch_;
+ ++review.attempts;
+ ingress_review_worker_=id;
+ active_plan_future_=std::async(std::launch::async,[pair,task,body,config,sensor,boundary,margin,epoch,excluded] {
+   return planSpatialRegion(*pair,task,body,config,sensor,boundary,margin,5.,4,1,epoch,{},0.,{},excluded);
+ });
+ RCLCPP_INFO(get_logger(),"Starting ingress review %d attempt=%u remaining_entrances=%zu",
+   id,review.attempts,task.frontier.size());
+ return true;
 }
 } // namespace frontier_exploration_ros2

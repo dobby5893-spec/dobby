@@ -32,11 +32,30 @@ ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPo
  for(const auto & key:ray) {
   const auto * node=tree.search(key);
   if(!node)return {RayOpportunity::UnknownPrefix,key};
-  if(tree.isNodeOccupied(node))return {RayOpportunity::Blocked,{}};
+  if(tree.isNodeOccupied(node))return {RayOpportunity::Blocked,{},key};
  }
  const auto * node=tree.search(end);
  if(!node)return {RayOpportunity::Direct,end};
- return {tree.isNodeOccupied(node)?RayOpportunity::Blocked:RayOpportunity::Unresolved,{}};
+ if(tree.isNodeOccupied(node))return {RayOpportunity::Blocked,{},end};
+ return {RayOpportunity::Unresolved,{}};
+}
+bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,const OccupancyGrid2d & grid,
+ int cell,const VisibilitySensor & sensor,const SurfaceSearchConfig & body)
+{
+ const int width=grid.getSizeX();
+ const auto [x,y]=grid.mapToWorld(cell%width,cell/width);
+ const double floor=grid.map().info.origin.position.z;
+ for(double fraction:{0.,.5,1.}) {
+  const double z=floor+body.body_bottom+fraction*(body.body_height-body.body_bottom);
+  const auto ray=traceObservationRay(tree,view,{float(x),float(y),float(z)},sensor);
+  if(ray.opportunity==RayOpportunity::Unresolved || ray.opportunity==RayOpportunity::Direct)return true;
+  const auto key=ray.first_occupied?ray.first_occupied:ray.first_unknown;
+  if(!key)continue;
+  const auto point=tree.keyToCoord(*key);
+  int mx,my;
+  if(grid.worldToMapNoThrow(point.x(),point.y(),mx,my) && my*width+mx==cell)return true;
+ }
+ return false;
 }
 bool hasObservationRay(const octomap::OcTree & tree,const ResidualPose & pose,std::pair<double,double> position,
  double floor,const VisibilitySensor & sensor)
@@ -186,7 +205,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      out.region.attempts.erase(cell);
      return false;
     }
-    auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.retries=attempt;option.projection_only=out.region.projection_only;
+    auto xy=grid.mapToWorld(cell%width,cell/width);SpatialAttempt option;option.cell=cell;option.ingress_review=out.region.ingress_review;option.retries=attempt;option.projection_only=out.region.projection_only;
     const auto target_cell=*std::min_element(frontier.begin(),frontier.end(),[&](int a,int b) {
      const auto p=grid.mapToWorld(a%width,a/width),q=grid.mapToWorld(b%width,b/width);
      return std::hypot(p.first-xy.first,p.second-xy.second)<std::hypot(q.first-xy.first,q.second-xy.second);
@@ -237,6 +256,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      for(int i:frontier) {
       budgetCheck(deadline);
       const auto [x,y]=grid.mapToWorld(i%width,i/width);
+      if(option.ingress_review) {
+       if(ingressReviewRay(*pair.tree,*stance,grid,i,sensor,config))option.visible_cells.push_back(i);
+       continue;
+      }
       bool target_visible=false;
       for(double h:{-.10,-.025,.02,.10,.20,.40,.60,.80}) {
        const auto ray=traceObservationRay(*pair.tree,*stance,{float(x),float(y),float(floor+h)},sensor);
@@ -256,14 +279,14 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      if(option.visible_cells.empty())continue;
      option.expected_voxels.assign(potential.begin(),potential.end());
      std::sort(option.visible_cells.begin(),option.visible_cells.end());
-     const auto equivalent=std::any_of(recent.begin(),recent.end(),[&](const auto & visit) {
+     const auto equivalent=!option.ingress_review && std::any_of(recent.begin(),recent.end(),[&](const auto & visit) {
        return observationCoversCandidate(pair,visit,option,config.support_probe_depth,
            std::max({.8,config.body_height,sensor.z}));
      });
      if(equivalent){out.region.attempts.erase(cell);return false;}
      // Nearby observations can see different voxels around an occluder.
      // Suppress another attempt only after comparing the actual coverage.
-     const auto redundant=std::any_of(out.region.attempts.begin(),out.region.attempts.end(),
+     const auto redundant=!option.ingress_review && std::any_of(out.region.attempts.begin(),out.region.attempts.end(),
        [&](const auto & entry) {
         const auto & visit=entry.second;
         return entry.first!=cell && std::hypot(visit.pose.x-option.pose.x,visit.pose.y-option.pose.y)<=.35 &&
