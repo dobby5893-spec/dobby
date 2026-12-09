@@ -7,6 +7,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def launch_setup(context):
@@ -39,7 +40,10 @@ def launch_setup(context):
             executable='multifloor_manager',
             name='multifloor_manager',
             parameters=[params, {'use_sim_time': use_sim_time, 'require_startup_ready': require_ready,
-                                 'exploration_enabled': exploring}, manager_resume],
+                                 'exploration_enabled': exploring,
+                                 'floor_termination_dir': ParameterValue(LaunchConfiguration('floor_termination_dir'),value_type=str),
+                                 'floor_termination_resume_dir': str(Path(resume_path).parent) if resume_path else ''},
+                        manager_resume],
             output='screen',
         ),
     ]
@@ -51,5 +55,6 @@ def generate_launch_description():
         DeclareLaunchArgument('exploration_enabled', default_value='true'),
         DeclareLaunchArgument('require_startup_ready', default_value='false'),
         DeclareLaunchArgument('resume_state', default_value=''),
+        DeclareLaunchArgument('floor_termination_dir', default_value=''),
         OpaqueFunction(function=launch_setup),
     ])

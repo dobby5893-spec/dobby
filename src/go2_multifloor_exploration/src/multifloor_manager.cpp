@@ -1,6 +1,7 @@
 #include "go2_multifloor_exploration/floor_handoff.hpp"
 #include <frontier_exploration_ros2/map_consistency.hpp>
 #include <frontier_exploration_ros2/floor_completion_v5.hpp>
+#include "frontier_exploration_ros2/floor_termination.hpp"
 #include "go2_multifloor_exploration/transition_footprint.hpp"
 #include "go2_multifloor_exploration/simulation_progress.hpp"
 #include "go2_multifloor_exploration/stair_transition.hpp"
@@ -115,6 +116,8 @@ public:
   require_startup_ready_=declare_parameter<bool>("require_startup_ready",false);
   resume_=declare_parameter<bool>("resume_enabled",false);
   const auto resume_task=declare_parameter<std::string>("resume_task_id","");
+  termination_dir_=declare_parameter<std::string>("floor_termination_dir","");
+  termination_resume_dir_=declare_parameter<std::string>("floor_termination_resume_dir","");
   if(resume_ && !resume_task.empty())session_.task_id=resume_task;
   resume_z_=declare_parameter<double>("resume_floor_z",0.0);
   resume_phase_=declare_parameter<int>("resume_phase",1);
@@ -303,6 +306,9 @@ private:
   const bool needs_ingress=maps::hasInaccessibleResiduals(message) || message.transition_area>0.;
   if(!paired_floor_map_ || (needs_ingress && model.values()!=maps::completionIngressModel(message).values()))
     return false;
+  const bool use_termination=!termination_dir_.empty();
+  if(use_termination)termination_verifier_.poll(*paired_floor_map_,model,
+    {termination_dir_,termination_resume_dir_});
   const auto & version=paired_floor_map_->version;
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
@@ -319,11 +325,15 @@ private:
    stair_hint->data=std::move(footprint.cells);
   }
   if(!maps::floorAuthorizationCurrent(message,*paired_floor_map_,cfg_,deadline,
-     stair_hint?&*stair_hint:nullptr))return false;
+     stair_hint?&*stair_hint:nullptr,use_termination?
+     std::function<bool(int)>{[this](int cell){return termination_verifier_.contains(cell);}}:
+     std::function<bool(int)>{}))return false;
   ingress_check_=key;
   return true;
  }
  mutable std::optional<std::tuple<std::string,uint64_t,uint64_t,uint64_t,uint64_t>> ingress_check_;
+ std::filesystem::path termination_dir_,termination_resume_dir_;
+ mutable maps::FloorTerminationVerifier termination_verifier_;
  bool completionModelMatches(const Completion & message) const {
   if(!message.unobservable_area)return true;
   const auto model=currentObservabilityModel();

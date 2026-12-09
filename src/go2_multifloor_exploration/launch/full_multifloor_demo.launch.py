@@ -172,7 +172,7 @@ def launch_setup(context):
         "go2_multifloor_exploration",
         "multifloor_exploration.launch.py",
         {"use_sim_time": use_sim_time, "resume_state": resume_state, "require_startup_ready": "true",
-         "exploration_enabled": start_exploration},
+         "exploration_enabled": start_exploration, "floor_termination_dir": str(root.resolve())},
     )
 
     def navigation_action(params):

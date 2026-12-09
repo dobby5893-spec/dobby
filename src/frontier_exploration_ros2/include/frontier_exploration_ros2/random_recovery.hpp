@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include "frontier_exploration_ros2/mapped_observation.hpp"
 #include <deque>
 #include <set>
@@ -156,7 +157,8 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectRandomRecovery(
   const go2_surface_3d_planner::SurfacePoint & start,const ObservationGrid & grid,
   const RandomRecoveryConfig & sampling,
   const std::vector<go2_surface_3d_planner::SurfacePoint> & avoid,uint32_t seed,
-  const ExplorationBoundaryPolygon & boundary = {},double boundary_margin = 0.)
+  const ExplorationBoundaryPolygon & boundary = {},double boundary_margin = 0.,
+  const std::function<bool(double,double)> & terminated={})
 {
   using namespace go2_surface_3d_planner;
   sampling.validate();
@@ -197,12 +199,14 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectRandomRecovery(
         unit(rng)*(ring.second*ring.second-ring.first*ring.first));
       const double angle=unit(rng)*2*M_PI;
       SurfacePoint p{start.x+r*std::cos(angle),start.y+r*std::sin(angle),origin->z,angle};
-      if(!is_inside_exploration_boundary({p.x,p.y},boundary,boundary_margin) ||
+      if((terminated && terminated(p.x,p.y)) ||
+         !is_inside_exploration_boundary({p.x,p.y},boundary,boundary_margin) ||
          value(p.x,p.y)<0 || value(p.x,p.y)>=90)continue;
       const auto snapped=endpoints.snapToSurface(p);
       if(!snapped)continue;
       p=*snapped;
-      if(!is_inside_exploration_boundary({p.x,p.y},boundary,boundary_margin) ||
+      if((terminated && terminated(p.x,p.y)) ||
+         !is_inside_exploration_boundary({p.x,p.y},boundary,boundary_margin) ||
          value(p.x,p.y)<0 || value(p.x,p.y)>=90)continue;
       const double distance=std::hypot(p.x-start.x,p.y-start.y);
       if(distance<ring.first || distance>ring.second ||
@@ -214,7 +218,8 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectRandomRecovery(
       // not proof that a ray can see through walls or reveal new map cells.
       double gain=0;
       for(double a=0;a<2*M_PI;a+=M_PI/12)
-        if(value(p.x+std::cos(a),p.y+std::sin(a))==-1)gain+=1;
+        if((!terminated || !terminated(p.x+std::cos(a),p.y+std::sin(a))) &&
+           value(p.x+std::cos(a),p.y+std::sin(a))==-1)gain+=1;
       candidates.push_back({p,gain+std::min(.5,endpoints.bodyClearanceAt(p))+unit(rng)*.1});
     }
     std::sort(candidates.begin(),candidates.end(),
@@ -237,7 +242,7 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectRandomRecovery(
           const auto path=SurfaceGraph(tree,attempt).plan(stance,goal);
           if(path.empty() || !boundary_return_path(stance,path,boundary,boundary_margin))continue;
           const auto & end=path.back();const double distance=std::hypot(end.x-start.x,end.y-start.y);
-          if(distance<ring.first || distance>ring.second)continue;
+          if(distance<ring.first || distance>ring.second || (terminated && terminated(end.x,end.y)))continue;
           if(std::any_of(path.begin(),path.end(),[&](const auto & p) {
               return std::abs(p.z-origin->z)>.12;}))continue;
           if(std::any_of(avoid.begin(),avoid.end(),[&](const auto & p) {

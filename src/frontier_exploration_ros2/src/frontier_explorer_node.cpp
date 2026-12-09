@@ -737,12 +737,13 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     std::shared_ptr<const PairedFloorMap> pair;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);pair=paired_floor_map_;}
     if(!pair || floorDigest(grid.map())!=pair->version.floor_digest ||
-       sessionStamp(grid.map().header.stamp)!=sessionStamp(pair->floor->header.stamp))return {};
+       sessionStamp(grid.map().header.stamp)!=sessionStamp(pair->floor->header.stamp))
+      return [](int,int){return false;};
     const auto schema=floorSchemaDigest(grid.map());
     const bool terminal=floor_termination_.matches(pair->version.scope.task,schema,grid.map().data.size());
     const auto transient=floor_space_source_ && floor_space_exclusions_ &&
       floorSpaceEvidenceCurrent(*floor_space_source_,*pair) ? floor_space_exclusions_ : nullptr;
-    if(!terminal && !transient)return {};
+    if(!terminal && !transient)return [](int,int){return false;};
     return [this,terminal,transient,width=grid.getSizeX()](int x,int y) {
       const int cell=y*width+x;
       return (terminal && floor_termination_.contains(cell)) ||
@@ -1388,7 +1389,8 @@ void FrontierExplorerNode::floorSessionHeartbeat()
     const auto live = surface_map_time_s_ >= paired_floor_map_->source_stamp ? surface_map_.get() : nullptr;
     if (!mapEvidenceCurrent(*current_completion_evidence_, *paired_floor_map_, live) ||
       !floorAuthorizationCurrent(*current_floor_completion_,*paired_floor_map_,surface_goal_config_,
-        std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get()))
+        std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get(), floor_termination_dir_.empty()?std::function<bool(int)>{}:
+          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}}))
       revokeFloorCompletion("new snapshot invalidated completion evidence");
   }
   if (current_floor_completion_ && floor_session_.phase == msg::FloorSession::ACTIVE &&
@@ -1842,6 +1844,15 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
      random_policy_.recovered(now,current.position.x,current.position.y,measuredClearanceRestored())) {
     RCLCPP_INFO(get_logger(),"Recovery episode cleared: measured displacement >=0.50m and safe support/clearance; no map gain required");
   }
+  std::vector<uint8_t> terminated_cells;
+  if(floor_termination_.matches(floor_session_.task_id,floorSchemaDigest(*map),map->data.size()))
+    terminated_cells=floor_termination_.cells();
+  const auto is_terminated=[map,cells=std::move(terminated_cells)](double x,double y) {
+    if(cells.empty())return false;
+    const OccupancyGrid2d grid(map);
+    int mx,my;
+    return grid.worldToMapNoThrow(x,y,mx,my) && cells[my*grid.getSizeX()+mx]!=0;
+  };
   // Waiting for planning is not an executing robot being physically stuck.
   // Only the independent 300s no-next-goal deadline arms this blocked trigger.
   if(blocked && force_no_goal_recovery_)random_policy_.blocked(now);
@@ -1882,6 +1893,7 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       RCLCPP_WARN(get_logger(),"No safe random recovery point in either ring; holding position and cooling down");
       return std::nullopt;
     }
+    if(is_terminated(result.goal->pose.position.x,result.goal->pose.position.y))return std::nullopt;
     const double actual_distance=std::hypot(result.goal->pose.position.x-current.position.x,
       result.goal->pose.position.y-current.position.y);
     if(actual_distance<(reentry?.15:random_sampling_.minimum_distance) ||
@@ -1972,6 +1984,8 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
       boundary_outside_distance({current.position.x,current.position.y},params_.exploration_boundary_polygon),
       historical.size());
   }
+  historical.erase(std::remove_if(historical.begin(),historical.end(),
+    [&](const auto & p){return is_terminated(p.x,p.y);}),historical.end());
   const auto budget=random_recovery_budget_;
   const auto epoch=random_epoch_;
   const uint32_t seed=random_rng_();
@@ -1981,7 +1995,7 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
     random_policy_.attempts,seed,sampling.minimum_distance,sampling.initial_radius,
     sampling.initial_radius,sampling.expanded_radius);
   random_future_=std::async(std::launch::async,
-    [tree,map,config,current,avoid,historical,sampling,budget,epoch,seed,stamp,frame,boundary,boundary_margin,reentry,idle_relocation]() mutable {
+    [tree,map,config,current,avoid,historical,sampling,budget,epoch,seed,stamp,frame,boundary,boundary_margin,reentry,idle_relocation,is_terminated]() mutable {
       RecoveryResult result;result.start=current;result.epoch=epoch;result.idle_relocation=idle_relocation;
       result.stamp_ns=stamp.nanoseconds();result.floor_z=map->info.origin.position.z;
       ObservationGrid grid;grid.width=map->info.width;grid.height=map->info.height;
@@ -2020,7 +2034,7 @@ std::optional<geometry_msgs::msg::PoseStamped> FrontierExplorerNode::requestRand
         }
         if(assessment.state!=RecoveryStartState::ready)return result;
         const auto target=selectRandomRecovery(*tree,config,
-          {current.position.x,current.position.y,current.position.z,yaw},grid,sampling,avoid,seed,boundary,boundary_margin);
+          {current.position.x,current.position.y,current.position.z,yaw},grid,sampling,avoid,seed,boundary,boundary_margin,is_terminated);
         if(target) {
           geometry_msgs::msg::PoseStamped goal;goal.header.frame_id=frame;goal.header.stamp=stamp;
           goal.pose.position.x=target->x;goal.pose.position.y=target->y;goal.pose.position.z=target->z;
@@ -2300,7 +2314,8 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
       v5.stable_seconds = residual_audit_stability_.seconds(now);
       if (verifyFloorCompletion(v5) && completionMapEvidence(v5) &&
         floorAuthorizationCurrent(v5,pair,surface_goal_config_,
-          std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get())) {
+          std::chrono::steady_clock::now()+std::chrono::milliseconds(600),transition_mask_.get(), floor_termination_dir_.empty()?std::function<bool(int)>{}:
+          std::function<bool(int)>{[this](int cell){return floor_termination_.contains(cell);}})) {
         const bool fresh_report = !current_floor_completion_;
         if (fresh_report) {
           v5.report_id = newSessionIdentity();

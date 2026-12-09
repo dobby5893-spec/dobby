@@ -154,7 +154,8 @@ inline FloorIngressModel completionIngressModel(const msg::FloorCompletion & rep
 inline bool completionIngressCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
   const FloorIngressModel & model,std::chrono::steady_clock::time_point deadline,
   const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,
-  const FloorIngress * measured_ingress=nullptr)
+  const FloorIngress * measured_ingress=nullptr,
+  const std::function<bool(int)> & terminated={})
 {
   if(!hasInaccessibleResiduals(report) && report.transition_area==0.)return true;
   if(!pair.floor || !pair.tree)return false;
@@ -163,10 +164,12 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
     floorDigest(*stair_hint)!=report.transition_digest))return false;
   if(!model.valid() || model.values()!=completionIngressModel(report).values() ||
      report.boundary_x.size()!=report.boundary_y.size())return false;
-  const auto inspected=measured_ingress?FloorIngress{}:
+  const bool needs_current_ingress=report.transition_area>0. || !terminated;
+  const auto inspected=measured_ingress || !needs_current_ingress?FloorIngress{}:
     inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
   const auto & ingress=measured_ingress?*measured_ingress:inspected;
-  if(!ingress.bounded_complete || (hasInaccessibleResiduals(report) && !ingress.complete))return false;
+  if(needs_current_ingress && (!ingress.bounded_complete ||
+     (!terminated && hasInaccessibleResiduals(report) && !ingress.complete)))return false;
   if(report.transition_area>0. && !verifiedTransitionBand(*stair_hint,ingress))return false;
   const OccupancyGrid2d grid(pair.floor);
   ExplorationBoundaryPolygon boundary;
@@ -186,7 +189,9 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
     const bool inaccessible=region.classification==msg::FloorRegionEvidence::VERIFIED_INACCESSIBLE;
     if(inaccessible) {
       const std::vector<int> cells(region.floor_cells.begin(),region.floor_cells.end());
-      if(!ingress.excludes(cells) && !refinedFloorIngressExcludes(pair,{report.start_x,report.start_y},
+      if(terminated) {
+        if(!std::all_of(cells.begin(),cells.end(),terminated))return false;
+      }else if(!ingress.excludes(cells) && !refinedFloorIngressExcludes(pair,{report.start_x,report.start_y},
           model,ingress,cells,deadline))return false;
     }
     for(auto cell:region.floor_cells) {
@@ -206,7 +211,8 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
 // a report that claims there are zero residuals.
 inline bool physicalFloorInventoryCurrent(const msg::FloorCompletion & report,
   const PairedFloorMap & pair,const go2_surface_3d_planner::SurfaceSearchConfig & body,
-  std::chrono::steady_clock::time_point deadline,const FloorIngress * measured_ingress=nullptr)
+  std::chrono::steady_clock::time_point deadline,const FloorIngress * measured_ingress=nullptr,
+  const std::function<bool(int)> & terminated={})
 {
   if(!pair.floor || !pair.tree || report.boundary_x.size()!=report.boundary_y.size())return false;
   using Region=msg::FloorRegionEvidence;
@@ -222,19 +228,20 @@ inline bool physicalFloorInventoryCurrent(const msg::FloorCompletion & report,
   const auto inspected=measured_ingress?FloorIngress{}:
     inspectFloorIngress(pair,start,floorIngressModel(body),deadline);
   const auto & ingress=measured_ingress?*measured_ingress:inspected;
-  if(!appendProjectionObservationTasks(layout,pair,ingress,body,boundary,report.boundary_margin,deadline))
+  if(!appendProjectionObservationTasks(layout,pair,ingress,body,boundary,report.boundary_margin,deadline,terminated))
     return false;
   return std::none_of(layout.work.begin(),layout.work.end(),[](const auto & work){return work.projection_only;});
 }
 
 inline bool floorAuthorizationCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
   const go2_surface_3d_planner::SurfaceSearchConfig & body,std::chrono::steady_clock::time_point deadline,
-  const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr)
+  const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,
+  const std::function<bool(int)> & terminated={})
 {
   const auto model=floorIngressModel(body);
   const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
-  return completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress) &&
-    physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress);
+  return completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress,terminated) &&
+    physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress,terminated);
 }
 
 inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::FloorCompletion & m)

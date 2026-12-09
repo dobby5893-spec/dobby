@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <thread>
 
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/floor_termination.hpp"
@@ -117,6 +118,38 @@ TEST(FloorTermination, RestoresOriginalGeometryAfterCurrentEntranceChanges)
   EXPECT_FALSE(current.excludes(cells));
   std::filesystem::remove(paths.front());
   std::filesystem::remove(root);
+}
+
+TEST(FloorTermination, IndependentVerifierUsesHistoricalGeometryAndExactCells)
+{
+  ObservedEntrance fixture;
+  fixture.floor->header.frame_id="map";
+  auto pair=std::make_shared<PairedFloorMap>(fixture.pair());
+  pair->version.scope={"verified-task","original-session","slice",1};
+  octomap_msgs::msg::Octomap message;
+  ASSERT_TRUE(octomap_msgs::fullMapToMsg(*pair->tree,message));
+  message.header.frame_id="map";
+  pair->version.source_digest=octomapDigest(message);
+  const auto cells=fixture.classified().work.front().region.cells;
+  const auto directory=std::filesystem::temp_directory_path()/
+    ("go2-verifier-test-"+std::to_string(Clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(writeFloorTermination(directory,{pair,fixture.model,fixture.start,cells}));
+  fixture.open(12);
+  FloorTerminationVerifier verifier;
+  verifier.poll(*pair,fixture.model,{directory});
+  EXPECT_FALSE(verifier.contains(cells.front()));
+  for(int attempt=0;attempt<150 && !verifier.contains(cells.front());++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    verifier.poll(*pair,fixture.model,{directory});
+  }
+  EXPECT_TRUE(verifier.contains(cells.front()));
+  EXPECT_FALSE(verifier.contains(1));
+  pair->version.scope.task="new-task";
+  verifier.poll(*pair,fixture.model,{directory});
+  EXPECT_FALSE(verifier.contains(cells.front()));
+  for(const auto & entry:std::filesystem::directory_iterator(directory))
+    std::filesystem::remove(entry.path());
+  std::filesystem::remove(directory);
 }
 
 TEST(FloorTermination, ATransientObservationDoesNotSealARegion)
@@ -459,6 +492,17 @@ TEST(FloorIngress, WidenedEntranceRestoresSchedulingAndInvalidatesReportWitness)
   EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),wrong_model,Clock::now()+std::chrono::seconds(1)));
   fixture.open(12);
   EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,Clock::now()+std::chrono::seconds(1)));
+  const auto historically_terminated=[&](int cell) {
+    return std::binary_search(region.cells.begin(),region.cells.end(),cell);
+  };
+  EXPECT_TRUE(completionIngressCurrent(report,fixture.pair(),fixture.model,
+    Clock::now()+std::chrono::seconds(1),nullptr,nullptr,historically_terminated));
+  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,
+    Clock::now()+std::chrono::seconds(1),nullptr,nullptr,[](int){return false;}));
+  fixture.floor->data[1]=-1;
+  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,
+    Clock::now()+std::chrono::seconds(1),nullptr,nullptr,historically_terminated));
+  fixture.floor->data[1]=0;
   book.sync(fixture.classified(),fixture.pair(),{},0,.5);
   EXPECT_TRUE(book.next(180));
   EXPECT_FALSE(book.audit(180,fixture.start,fixture.model).handoff());

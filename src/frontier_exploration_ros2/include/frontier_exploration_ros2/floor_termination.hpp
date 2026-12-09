@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -202,4 +203,53 @@ private:
   std::vector<uint8_t> cells_;
   std::map<uint64_t,Samples> pending_;
 };
+// Manager validates original geometry independently, off its handoff deadline.
+// Only exact cells from successfully replayed, task-scoped records are cached.
+class FloorTerminationVerifier
+{
+public:
+  void poll(const PairedFloorMap & pair,const FloorIngressModel & model,
+    const std::vector<std::filesystem::path> & roots)
+  {
+    const auto task=pair.version.scope.task;
+    const uint64_t schema=floorSchemaDigest(*pair.floor);
+    if(!verified_.matches(task,schema,pair.floor->data.size()) || model.values()!=model_.values()) {
+      verified_=FloorTerminationMask{};
+      verified_.reset(task,schema,pair.floor->data.size());
+      model_=model;
+      checked_.clear();
+      ++epoch_;
+      next_scan_={};
+    }
+    using Clock=std::chrono::steady_clock;
+    if(job_.valid()) {
+      if(job_.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+      if(auto cells=job_.get();job_epoch_==epoch_ && cells)verified_.accept(*cells);
+    }
+    if(Clock::now()<next_scan_ || !terminationTaskId(task))return;
+    next_scan_=Clock::now()+std::chrono::milliseconds(250);
+    try {
+      for(const auto & path:floorTerminationFiles(roots,task,schema)) {
+        if(!checked_.insert(path).second)continue;
+        job_epoch_=epoch_;
+        job_=std::async(std::launch::async,[path,task,schema,model]() -> std::optional<std::vector<int>> {
+          auto record=readFloorTermination(path,task,schema,model);
+          if(record && replayFloorTermination(*record,Clock::now()+std::chrono::seconds(5)))
+            return std::move(record->cells);
+          return {};
+        });
+        break;
+      }
+    }catch(const std::exception &){}
+  }
+  bool contains(int cell) const {return verified_.contains(cell);}
+private:
+  FloorTerminationMask verified_;
+  FloorIngressModel model_;
+  std::set<std::filesystem::path> checked_;
+  std::future<std::optional<std::vector<int>>> job_;
+  std::chrono::steady_clock::time_point next_scan_{};
+  uint64_t epoch_{0},job_epoch_{0};
+};
+
 }  // namespace frontier_exploration_ros2
