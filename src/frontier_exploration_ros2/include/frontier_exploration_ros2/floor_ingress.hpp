@@ -252,12 +252,19 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
     band=expanded;
   }
 }
+struct FloorIngressRefinementTiming
+{
+  double grid_ms{0.},orientation_ms{0.};
+  unsigned grids{0},orientations{0};
+};
+
 // Refine only a residual that the floor pass left open. Every edge of the
 // crop is an optimistic entry, so routes around the crop cannot be excluded.
 // Each fine square must be blocked in its entirety at every height and yaw.
 inline bool refinedFloorIngressExcludes(const PairedFloorMap & pair,
   std::pair<double,double> robot,const FloorIngressModel & body,const FloorIngress & floor_ingress,
-  const std::vector<int> & cells,std::chrono::steady_clock::time_point deadline)
+  const std::vector<int> & cells,std::chrono::steady_clock::time_point deadline,
+  FloorIngressRefinementTiming * timing=nullptr)
 {
   if(!floor_ingress.complete || cells.empty() || !pair.floor || !pair.tree)return false;
   if(std::chrono::steady_clock::now()>=deadline)return false;
@@ -300,12 +307,26 @@ inline bool refinedFloorIngressExcludes(const PairedFloorMap & pair,
     }
     return true;
   };
-  if(excludes(1,deadline))return true;
+  const auto grid_started=std::chrono::steady_clock::now();
+  const bool grid_proof=excludes(1,deadline);
+  if(timing) {
+    ++timing->grids;
+    timing->grid_ms+=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-grid_started).count();
+  }
+  if(grid_proof)return true;
   if(size_t(fine_width)*fine_height>8192u)return false;
   const auto orientation_budget=std::min(deadline,
     std::chrono::steady_clock::now()+std::chrono::milliseconds(160));
   // Finite bins partition continuous headings. Collision proof covers the
   // entire extent of each blocked bin; sampling a stance cannot close it.
-  return excludes(16,orientation_budget);
+  const auto orientation_started=std::chrono::steady_clock::now();
+  const bool orientation_proof=excludes(16,orientation_budget);
+  if(timing) {
+    ++timing->orientations;
+    timing->orientation_ms+=std::chrono::duration<double,std::milli>(
+      std::chrono::steady_clock::now()-orientation_started).count();
+  }
+  return orientation_proof;
 }
 }  // namespace frontier_exploration_ros2

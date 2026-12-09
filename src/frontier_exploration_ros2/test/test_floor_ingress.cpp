@@ -242,9 +242,12 @@ TEST(FloorIngress, StairHintRequiresIndependentLowerFloorExclusion)
  const auto deadline=[] {return Clock::now()+std::chrono::seconds(1);};
  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline()));
  EXPECT_TRUE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask));
+ const auto historical=[](int){return true;};
+ EXPECT_TRUE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask,nullptr,historical));
 
  fixture.open(12);
  EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask));
+ EXPECT_FALSE(completionIngressCurrent(report,fixture.pair(),fixture.model,deadline(),&mask,nullptr,historical));
 }
 
 TEST(FloorIngress, UncorroboratedCompletionCannotPassIndependentInventory)

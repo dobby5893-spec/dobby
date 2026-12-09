@@ -160,7 +160,7 @@ struct SpatialPlan {
   size_t footprint{0}, support{0}, collision{0}, clearance{0}, height{0}, stance{0}, origin_support{0};
  } rejection;
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
- double elapsed{0};bool complete_input{true};
+ double elapsed{0}, stance_ms{0.}, route_ms{0.};bool complete_input{true};
  std::optional<SpatialAttempt> selected;
 };
 // Incremental work keeps only compact regional evidence, never historical trees.

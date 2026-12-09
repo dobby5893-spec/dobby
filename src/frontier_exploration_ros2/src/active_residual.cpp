@@ -212,8 +212,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       stance_config.infer_flat_support=false;
       stance_config.require_known_clearance=true;
      }
+     const auto stance_started=Clock::now();
      SurfaceGraph graph(*pair.tree,stance_config);
      auto stance=graph.snapToSurface(option.pose);
+     out.stance_ms+=std::chrono::duration<double,std::milli>(Clock::now()-stance_started).count();
      if(!stance) {
       // Explain one failed admissible heading per XY. These diagnostic
       // probes cannot accept endpoints rejected by the ordinary check.
@@ -292,6 +294,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      }
      out.region.route_dependency=box;
      out.region.route_height_band=heights;
+     const auto route_started=Clock::now();
      try {
       auto path=SurfaceGraph(*pair.tree,route_config).plan(origin,*stance);
       // Preserve v4's existing coarse-to-fine route verification, including
@@ -300,6 +303,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        route_config.xy_resolution=pair.tree->getResolution()*.5;
        path=SurfaceGraph(*pair.tree,route_config).plan(origin,*stance);
       }
+      out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
       if(path.empty()){route_rejected=true;continue;}
       for(size_t i=1;i<path.size();++i)
        option.route_length+=std::hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
@@ -312,7 +316,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       option.information_score=(double(novel_entrances.size())+.25*option.visible_cells.size())/
         (1.+.25*option.route_length);
       option.outcome=SpatialOutcome::Ready;
-     }catch(const SurfaceSearchTimeout &){option.outcome=SpatialOutcome::Timeout;}
+     }catch(const SurfaceSearchTimeout &){
+      out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
+      option.outcome=SpatialOutcome::Timeout;
+     }
      option.visible_count=option.visible_cells.size();option.coverage_hash=mapHashSeed();
      for(int visible:option.visible_cells)mapHashMix(option.coverage_hash,visible);
      if(option.outcome==SpatialOutcome::Ready && (!out.selected || option.information_score>out.selected->information_score))out.selected=option;

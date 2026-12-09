@@ -313,7 +313,8 @@ private:
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
   if(ingress_check_ && *ingress_check_==key)return true;
-  const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(600);
+  const auto started=std::chrono::steady_clock::now();
+  const auto deadline=started+std::chrono::milliseconds(600);
   std::optional<nav_msgs::msg::OccupancyGrid> stair_hint;
   if(message.transition_area>0.) {
    stair_hint=*paired_floor_map_->floor;
@@ -324,10 +325,13 @@ private:
    if(!footprint.complete)return false;
    stair_hint->data=std::move(footprint.cells);
   }
-  if(!maps::floorAuthorizationCurrent(message,*paired_floor_map_,cfg_,deadline,
+  const bool authorized=maps::floorAuthorizationCurrent(message,*paired_floor_map_,cfg_,deadline,
      stair_hint?&*stair_hint:nullptr,use_termination?
      std::function<bool(int)>{[this](int cell){return termination_verifier_.contains(cell);}}:
-     std::function<bool(int)>{}))return false;
+     std::function<bool(int)>{});
+  RCLCPP_INFO(get_logger(),"Floor completion replay elapsed_ms=%.2f accepted=%d",
+    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),int(authorized));
+  if(!authorized)return false;
   ingress_check_=key;
   return true;
  }
