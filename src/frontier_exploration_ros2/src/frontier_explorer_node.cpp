@@ -758,6 +758,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     RCLCPP_WARN(get_logger(),"Floor cleanup deferred residuals; requesting stair evaluation: %s",report.c_str());
   };
   callbacks.floor_cleanup_data_ready=[this]() {
+    if(ingress_record_fault_)return false;
     nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);
       const double age=get_clock()->now().seconds()-surface_map_time_s_;
@@ -2182,7 +2183,7 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
  const PairedFloorMap & pair,const octomap::OcTree * live,double now)
 {
  const auto hint=pair.floor;
-  if(!core_ || core_->goal_in_progress || !core_->pending_frontier_sequence.empty() ||
+  if(ingress_record_fault_ || !core_ || core_->goal_in_progress || !core_->pending_frontier_sequence.empty() ||
      residual_phase_!=ResidualPhase::Idle || residual_compute_handle_ ||
      active_plan_future_.valid() || residual_audit_future_.valid() ||
      random_future_.valid() || symmetry_future_.valid() || surface_goal_future_.valid() ||

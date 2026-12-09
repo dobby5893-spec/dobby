@@ -194,7 +194,8 @@ private:
   std::shared_ptr<const std::vector<uint8_t>> floor_space_exclusions_;
   std::filesystem::path floor_termination_dir_, floor_termination_resume_dir_;
   FloorTerminationMask floor_termination_;
-  bool ingress_review_requested_{false};
+  bool ingress_review_requested_{false}, ingress_record_fault_{false};
+  bool saveIngressReviewProgress();
   int ingress_review_worker_{0};
   std::map<int64_t,std::vector<int>> ingress_review_scans_;
   bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,

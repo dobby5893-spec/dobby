@@ -309,6 +309,10 @@ private:
   const bool use_termination=!termination_dir_.empty();
   if(use_termination)termination_verifier_.poll(*paired_floor_map_,model,
     {termination_dir_,termination_resume_dir_});
+  if(use_termination && termination_verifier_.invalid()) {
+    RCLCPP_ERROR_THROTTLE(get_logger(),termination_error_clock_,5000,"Invalid final floor ingress certificate; handoff withheld");
+    return false;
+  }
   const auto & version=paired_floor_map_->version;
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
@@ -338,6 +342,7 @@ private:
  mutable std::optional<std::tuple<std::string,uint64_t,uint64_t,uint64_t,uint64_t>> ingress_check_;
  std::filesystem::path termination_dir_,termination_resume_dir_;
  mutable maps::FloorTerminationVerifier termination_verifier_;
+ mutable rclcpp::Clock termination_error_clock_{RCL_STEADY_TIME};
  bool completionModelMatches(const Completion & message) const {
   if(!message.unobservable_area)return true;
   const auto model=currentObservabilityModel();

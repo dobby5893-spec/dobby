@@ -15,14 +15,64 @@ void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
  if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
  floor_termination_.reset(task,schema,pair.floor->data.size());
  if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
+ ingress_record_fault_=false;
  try {
-  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
-  for(const auto & path:floorTerminationFiles({floor_termination_dir_,floor_termination_resume_dir_},task,schema)) {
-   auto record=readFloorTermination(path,task,schema,floorIngressModel(surface_goal_config_));
-   if(record && replayFloorTermination(*record,deadline))floor_termination_.accept(record->cells);
-   else RCLCPP_WARN(get_logger(),"Unable to validate persisted ingress record %s",path.filename().c_str());
+  const auto model=floorIngressModel(surface_goal_config_);
+  const auto prefix=terminationFilePrefix(task,schema);
+  const auto current=floor_termination_dir_/(prefix+"reviews.cdr");
+  const auto archived=floor_termination_resume_dir_/(prefix+"reviews.cdr");
+  const bool has_current=std::filesystem::exists(current);
+  const bool has_archived=!floor_termination_resume_dir_.empty() && std::filesystem::exists(archived);
+  if((has_current || has_archived) && !floor_termination_.loadReviews(has_current?current:archived,model))
+   throw std::runtime_error("invalid review progress record");
+  for(const auto & entry:floor_termination_.reviews()) {
+   const auto & review=entry.second;
+   const auto proof_path=floor_termination_dir_/review.witness;
+   auto proof=readFloorTermination(std::filesystem::exists(proof_path)?proof_path:
+     floor_termination_resume_dir_/review.witness,task,schema,model,true);
+   if(!proof || proof->source->version.source_digest!=review.source_digest ||
+      proof->source->version.octomap_generation!=review.source_generation ||
+      proof->cells!=review.cells || proof->entrances!=review.entrances)
+    throw std::runtime_error("missing or invalid provisional witness "+review.witness);
   }
- }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Cannot restore floor ingress records: %s",e.what());}
+  std::set<std::string> accepted;
+  for(const auto & path:floorTerminationFiles({floor_termination_dir_,floor_termination_resume_dir_},task,schema)) {
+   auto record=readFloorTermination(path,task,schema,model);
+   if(!record || !finalIngressSourceValid(*record,{floor_termination_dir_,floor_termination_resume_dir_},task,schema,model))
+    throw std::runtime_error("missing final review certificate or invalid record "+path.filename().string());
+   floor_termination_.accept(record->cells);
+   accepted.insert(path.filename().string());
+  }
+  const auto & expected=floor_termination_.finalized();
+  if(!std::includes(accepted.begin(),accepted.end(),expected.begin(),expected.end()))
+   throw std::runtime_error("a finalized witness referenced by review progress is missing");
+  for(const auto & name:accepted)floor_termination_.rememberFinal(name);
+  // A crash after writing the immutable final record but before updating
+  // progress must not cause another physical review of that record.
+  std::vector<int> completed;
+  for(const auto & entry:floor_termination_.reviews()) {
+   if(std::all_of(entry.second.cells.begin(),entry.second.cells.end(),[&](int cell){
+      return floor_termination_.contains(cell) || pair.floor->data[cell]>=0;
+     }))completed.push_back(entry.first);
+  }
+  for(int id:completed)floor_termination_.release(id);
+ }catch(const std::exception & e) {
+  ingress_record_fault_=true;
+  RCLCPP_ERROR(get_logger(),"Floor ingress records invalid; exploration and handoff held: %s",e.what());
+ }
+}
+
+bool FrontierExplorerNode::saveIngressReviewProgress()
+{
+ try {
+  if(floor_termination_.saveReviews(floor_termination_dir_,floorIngressModel(surface_goal_config_)))
+   return true;
+ }catch(const std::exception & e) {
+  RCLCPP_ERROR(get_logger(),"Cannot save ingress review progress: %s",e.what());
+ }
+ ingress_record_fault_=true;
+ RCLCPP_ERROR(get_logger(),"Ingress review progress not durable; exploration and handoff held");
+ return false;
 }
 
 void FrontierExplorerNode::publishFloorSpaceExclusions(
@@ -43,7 +93,10 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
  if(residual_option_) {
   if(residual_option_->ingress_review) {
    auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
-   if(review!=floor_termination_.reviews().end())review->second.tried.insert(residual_option_->cell);
+   if(review!=floor_termination_.reviews().end()) {
+    review->second.tried.insert(residual_option_->cell);
+    saveIngressReviewProgress();
+   }
   }
   residual_option_->outcome=outcome;residual_option_->verified_at=now;
   residual_option_->terminal_reason=*reason?reason:spatialOutcomeName(outcome);
@@ -417,7 +470,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
    cancelResidualNavigation(SpatialOutcome::Timeout,"navigation_timeout");
   return;
  }
- if(!core_ || (residual_phase_==ResidualPhase::Idle && !floor_cleanup_mode_) || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_)return;
+ if(ingress_record_fault_ || !core_ || (residual_phase_==ResidualPhase::Idle && !floor_cleanup_mode_) || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_)return;
  // Timeout accounting must not depend on fresh map/TF availability; otherwise
  // a stopped sensor could leave ownership permanently busy before its guard.
  if(residual_phase_==ResidualPhase::CheckingPath && now-residual_phase_started_>=residual_audit_budget_) {
@@ -490,6 +543,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
     if(review==floor_termination_.reviews().end() || scan==ingress_review_scans_.end())return;
     if(scan->second.empty())return;
     review->second.recordScan(scan->second);
+    review->second.last_scan=pair->source_stamp_ns;
     residual_option_->fresh_cloud=true;
     finishResidualAttempt(SpatialOutcome::ObservedNoGain,"paired_ingress_review_scan");
     return;
@@ -669,8 +723,23 @@ void FrontierExplorerNode::serviceActiveResidual() {
     review.entrances=ingressReviewEntrances(grid,review.cells);
     review.source_digest=pair->version.source_digest;
     review.source_generation=pair->version.octomap_generation;
+    if(review.entrances.empty())continue;
+    const FloorTerminationRecord witness{pair,ingress_model,start,review.cells,review.entrances,
+      review.source_digest,0};
+    review.witness=terminationRecordName(witness);
+    try {
+     const auto path=floor_termination_dir_/review.witness;
+     if(!writeFloorTermination(floor_termination_dir_,witness) &&
+        !readFloorTermination(path,pair->version.scope.task,floorSchemaDigest(*pair->floor),ingress_model,true))
+      throw std::runtime_error("cannot persist provisional physical witness");
+    }catch(const std::exception & e) {
+     ingress_record_fault_=true;
+     RCLCPP_ERROR(get_logger(),"Cannot persist provisional ingress %lu: %s",work.region.id,e.what());
+     return;
+    }
     work.proof=floor_termination_.provision(std::move(review));
     if(work.proof) {
+     if(!saveIngressReviewProgress())return;
      work.region.state="provisional_inaccessible";
      RCLCPP_INFO(get_logger(),"Provisional ingress region=%lu review=%d cells=%zu area=%.3f source=%lu",
        work.region.id,work.proof,work.region.cells.size(),work.region.area,pair->version.source_digest);
@@ -717,6 +786,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
     beginResidualNav2Check(*result.selected,result.region.region.id,result.evidence);
    }else if(review->second.attempts>=3) {
     review->second.blocked=true;
+    saveIngressReviewProgress();
     RCLCPP_WARN(get_logger(),"Ingress review %d lacks a reachable observation stance at current evidence",review_worker);
    }
    return;
@@ -879,6 +949,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
      return pair->floor->data[cell]<0;
    })) {
    floor_termination_.release(it->first);
+   saveIngressReviewProgress();
    active_layout_digest_=0;
    return true;
   }
@@ -905,13 +976,18 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
   const auto ingress=inspectFloorIngress(*pair,start,model,deadline);
   if(ingress.excludes(unknown) || refinedFloorIngressExcludes(*pair,start,model,ingress,unknown,deadline)) {
    try {
-    if(!writeFloorTermination(floor_termination_dir_,{pair,model,start,unknown})) {
+    const FloorTerminationRecord record{pair,model,start,unknown,review.entrances,
+      review.source_digest,review.last_scan,review.witness};
+    if(!writeFloorTermination(floor_termination_dir_,record)) {
      review.blocked=true;
+     saveIngressReviewProgress();
      RCLCPP_ERROR(get_logger(),"Cannot save final ingress review %d",id);
      return true;
     }
+    floor_termination_.rememberFinal(terminationRecordName(record));
    }catch(const std::exception & e) {
     review.blocked=true;
+    saveIngressReviewProgress();
     RCLCPP_ERROR(get_logger(),"Cannot save final ingress review %d: %s",id,e.what());
     return true;
    }
@@ -920,6 +996,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
      id,unknown.size(),unknown.size()*std::pow(pair->floor->info.resolution,2),pair->version.source_digest);
   }else if(!ingress.complete || std::chrono::steady_clock::now()>=deadline) {
    review.blocked=true;
+   saveIngressReviewProgress();
    RCLCPP_WARN(get_logger(),"Ingress review %d incomplete physical proof; handoff withheld",id);
    return true;
   }else {
@@ -929,6 +1006,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
    RCLCPP_INFO(get_logger(),"Ingress review %d reopened for normal path verification",id);
   }
   floor_termination_.release(id);
+  saveIngressReviewProgress();
   active_layout_digest_=0;
   residual_audit_stability_.reset();
   return true;
@@ -937,6 +1015,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
   RCLCPP_WARN(get_logger(),"Ingress review %d exhausted approaches (%zu/%zu entrance cells freshly observed)",
     id,review.observed.size(),review.entrances.size());
   review.blocked=true;
+  saveIngressReviewProgress();
   return true;
  }
  auto region=std::find_if(active_residual_.regions.begin(),active_residual_.regions.end(),[&](const auto & entry) {
@@ -971,6 +1050,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  const double margin=params_.exploration_boundary_margin_m;
  const auto epoch=random_epoch_;
  ++review.attempts;
+ if(!saveIngressReviewProgress())return true;
  ingress_review_worker_=id;
  active_plan_future_=std::async(std::launch::async,[pair,task,body,config,sensor,boundary,margin,epoch,excluded] {
    return planSpatialRegion(*pair,task,body,config,sensor,boundary,margin,5.,4,1,epoch,{},0.,{},excluded);

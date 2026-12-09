@@ -101,26 +101,33 @@ TEST(FloorTermination, RestoresOriginalGeometryAfterCurrentEntranceChanges)
   ASSERT_TRUE(octomap_msgs::fullMapToMsg(*pair->tree,message));
   message.header.frame_id="map";
   pair->version.source_digest=octomapDigest(message);
+  pair->source_stamp_ns=1000;
   const auto cells=fixture.classified().work.front().region.cells;
+  const auto entrances=ingressReviewEntrances(OccupancyGrid2d(pair->floor),cells);
   const auto schema=floorSchemaDigest(*pair->floor);
   const auto root=std::filesystem::temp_directory_path()/
     ("go2-termination-test-"+std::to_string(Clock::now().time_since_epoch().count()));
-  ASSERT_TRUE(writeFloorTermination(root,{pair,fixture.model,fixture.start,cells}));
+  const FloorTerminationRecord first{pair,fixture.model,fixture.start,cells,entrances,pair->version.source_digest,0};
+  ASSERT_TRUE(writeFloorTermination(root,first));
+  ASSERT_TRUE(writeFloorTermination(root,{pair,fixture.model,fixture.start,cells,entrances,pair->version.source_digest,1000,terminationRecordName(first)}));
   const auto paths=floorTerminationFiles({root},"task-1",schema);
   ASSERT_EQ(paths.size(),1u);
   const auto persisted=readFloorTermination(paths.front(),"task-1",schema,fixture.model);
   ASSERT_TRUE(persisted);
   fixture.open(12);
-  EXPECT_TRUE(replayFloorTermination(*persisted,Clock::now()+std::chrono::seconds(1)));
+  EXPECT_EQ(persisted->cells,cells);
+  EXPECT_EQ(persisted->entrances,entrances);
+  EXPECT_EQ(persisted->review_stamp,1000);
   EXPECT_FALSE(readFloorTermination(paths.front(),"task-2",schema,fixture.model));
   const auto current=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,
     Clock::now()+std::chrono::seconds(1));
   EXPECT_FALSE(current.excludes(cells));
   std::filesystem::remove(paths.front());
+  std::filesystem::remove(root/terminationRecordName(first));
   std::filesystem::remove(root);
 }
 
-TEST(FloorTermination, IndependentVerifierUsesHistoricalGeometryAndExactCells)
+TEST(FloorTermination, IndependentVerifierLoadsFinalCertificateAndExactCells)
 {
   ObservedEntrance fixture;
   fixture.floor->header.frame_id="map";
@@ -130,10 +137,14 @@ TEST(FloorTermination, IndependentVerifierUsesHistoricalGeometryAndExactCells)
   ASSERT_TRUE(octomap_msgs::fullMapToMsg(*pair->tree,message));
   message.header.frame_id="map";
   pair->version.source_digest=octomapDigest(message);
+  pair->source_stamp_ns=1000;
   const auto cells=fixture.classified().work.front().region.cells;
+  const auto entrances=ingressReviewEntrances(OccupancyGrid2d(pair->floor),cells);
   const auto directory=std::filesystem::temp_directory_path()/
     ("go2-verifier-test-"+std::to_string(Clock::now().time_since_epoch().count()));
-  ASSERT_TRUE(writeFloorTermination(directory,{pair,fixture.model,fixture.start,cells}));
+  const FloorTerminationRecord first{pair,fixture.model,fixture.start,cells,entrances,pair->version.source_digest,0};
+  ASSERT_TRUE(writeFloorTermination(directory,first));
+  ASSERT_TRUE(writeFloorTermination(directory,{pair,fixture.model,fixture.start,cells,entrances,pair->version.source_digest,1000,terminationRecordName(first)}));
   fixture.open(12);
   FloorTerminationVerifier verifier;
   verifier.poll(*pair,fixture.model,{directory});
@@ -188,6 +199,42 @@ TEST(FloorTermination, ProvisionalCellsPauseWorkWithoutAuthorizingHandoff)
   mask.release(id);
   EXPECT_FALSE(mask.excluded(cells.front()));
   EXPECT_EQ(original,pair.floor->data);
+}
+
+TEST(FloorTermination, CheckpointPreservesPartialReviewAndRejectsCorruption)
+{
+  const auto root=std::filesystem::temp_directory_path()/
+    ("go2-review-progress-"+std::to_string(Clock::now().time_since_epoch().count()));
+  const FloorIngressModel model{.21,.10,.15,.48,.12,.16};
+  FloorTerminationMask original;
+  original.reset("review-task",42,100);
+  ProvisionalIngress value;
+  value.cells={14,15};
+  value.entrances={4,5};
+  value.source_digest=22;
+  value.source_generation=3;
+  value.recordScan({4});
+  value.last_scan=123;
+  value.attempts=1;
+  value.tried={22};
+  value.witness="go2-ingress-review-task_42_provisional_123.cdr";
+  ASSERT_GT(original.provision(value),0);
+  ASSERT_TRUE(original.saveReviews(root,model));
+  const auto path=root/"go2-ingress-review-task_42_reviews.cdr";
+  FloorTerminationMask restored;
+  restored.reset("review-task",42,100);
+  ASSERT_TRUE(restored.loadReviews(path,model));
+  ASSERT_EQ(restored.reviews().size(),1u);
+  const auto & review=restored.reviews().begin()->second;
+  EXPECT_EQ(review.attempts,1u);
+  EXPECT_EQ(review.observed,std::set<int>{4});
+  EXPECT_FALSE(review.covered());
+  EXPECT_TRUE(restored.excluded(14));
+  EXPECT_FALSE(restored.contains(14));
+  {std::ofstream invalid(path,std::ios::app);invalid<<'x';}
+  EXPECT_FALSE(restored.loadReviews(path,model));
+  std::filesystem::remove(path);
+  std::filesystem::remove(root);
 }
 
 TEST(FloorTermination, ATransientObservationDoesNotSealARegion)
