@@ -1605,6 +1605,7 @@ void FrontierExplorerNode::stopCompletionPollCallback()
   // Drain cancelled-context work without blocking the executor or retaining
   // completed region buffers/source snapshots until the next exploration run.
   if(active_plan_future_.valid() && active_plan_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+    ingress_review_worker_=0;
     try{(void)active_plan_future_.get();}catch(const std::exception & e){RCLCPP_DEBUG(get_logger(),"Stopped residual worker: %s",e.what());}
   }
   if (!core_ || !core_->ready_for_shutdown() || active_plan_future_.valid()) {

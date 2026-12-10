@@ -696,14 +696,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
     floor_inventory_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
   try {
    auto result=floor_inventory_future_.get();
-   if(result.epoch==random_epoch_ && result.key==layout_key)floor_inventory_=std::move(result);
-   else RCLCPP_INFO(get_logger(),"Floor inventory discarded: geometry, scope or origin changed");
+   if(result.epoch==random_epoch_)floor_inventory_=std::move(result);
   }catch(const std::exception & e) {
    RCLCPP_ERROR(get_logger(),"Floor inventory worker failed: %s",e.what());
   }
  }
  const bool have_inventory=floor_inventory_.epoch==random_epoch_ && floor_inventory_.key==layout_key;
- if(!have_inventory || !floor_inventory_.layout.complete || !floor_inventory_.layout.projection_complete) {
+ const bool verified_inventory=have_inventory && floor_inventory_.layout.complete &&
+    floor_inventory_.layout.projection_complete;
+ if(!verified_inventory) {
   residual_audit_stability_.reset();
   if(!have_inventory && !floor_inventory_future_.valid()) {
    const auto boundary=params_.exploration_boundary_polygon;
@@ -711,24 +712,39 @@ void FrontierExplorerNode::serviceActiveResidual() {
    const auto config=surface_goal_config_;
    const auto logger=get_logger();
    const auto epoch=random_epoch_;
+   auto refinements=floor_inventory_.epoch==epoch?floor_inventory_.refinements:FloorInventoryRefinements{};
    floor_inventory_future_=std::async(std::launch::async,
-     [pair,start,config,boundary,margin,transition,proofs=std::move(proofs),
+     [pair,start,config,boundary,margin,transition,proofs,refinements=std::move(refinements),
       verified_spatial_start,logger,layout_key,epoch] {
        auto result=buildFloorInventory(*pair,start,config,boundary,margin,transition.get(),proofs,
-         verified_spatial_start,logger);
+         verified_spatial_start,logger,std::chrono::seconds(5),refinements);
        result.key=layout_key;result.epoch=epoch;
        return result;
      });
   }
-  if(have_inventory)log_schedule("entrance_layout_unavailable");
-  else log_schedule("floor_inventory_pending");
-  return;
  }
- const bool layout_changed=active_layout_digest_!=layout_key ||
-   active_sync_octomap_!=pair->version.octomap_generation;
+ // While live geometry changes, current observations may still generate work.
+ // Only a complete matching inventory can produce new proof or finish a floor.
+ auto active_key=layout_key;
+ mapHashMix(active_key,verified_inventory);
+ const bool layout_changed=active_layout_digest_!=active_key ||
+   (verified_inventory && active_sync_octomap_!=pair->version.octomap_generation);
  if(layout_changed) {
-  active_layout_=floor_inventory_.layout;
-  if(!floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
+  if(verified_inventory)active_layout_=floor_inventory_.layout;
+  else {
+   const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+   const auto & boundary=params_.exploration_boundary_polygon;
+   const auto margin=params_.exploration_boundary_margin_m;
+   auto current=extractFloorInventory(*pair,start,boundary,margin,nullptr,proofs,{},verified_spatial_start,deadline);
+   if(!current.complete){log_schedule("entrance_layout_unavailable");return;}
+   if(!appendProjectionObservationTasks(current,*pair,{},surface_goal_config_,boundary,margin,
+       deadline,[&](int cell){return proofs[cell]!=0;})) {
+    log_schedule("floor_inventory_pending");return;
+   }
+   active_layout_=std::move(current);
+   log_schedule("floor_inventory_pending_candidates");
+  }
+  if(verified_inventory && !floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
    std::set<uint64_t> observed;
    for(auto & work:active_layout_.work) {
     if(work.proof!=0 || work.region.state!="verified_inaccessible")continue;
@@ -765,7 +781,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
    }
    floor_termination_.retainObservations(observed);
   }
-  active_layout_digest_=layout_key;
+  active_layout_digest_=active_key;
  }
  double sensor_offset=0,sensor_height=0;
  try{const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);sensor_offset=std::hypot(mount.transform.translation.x,mount.transform.translation.y);sensor_height=mount.transform.translation.z;}
@@ -791,7 +807,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);
    if(review==floor_termination_.reviews().end())return;
-   if(result.selected && result.epoch==random_epoch_ && !spatialVersionFailure(result.evidence,*pair)) {
+   if(verified_inventory && result.selected && result.epoch==random_epoch_ && !spatialVersionFailure(result.evidence,*pair)) {
     const auto & option=*result.selected;
     const double yaw=residualYaw(pose->orientation);
     const bool at_view=std::hypot(pose->position.x-option.pose.x,pose->position.y-option.pose.y)<=.08 &&
@@ -820,11 +836,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
    return;
   }
   const auto * cause=result.epoch!=random_epoch_?"worker_epoch_changed":spatialVersionFailure(result.evidence,*pair);
+  bool route_changed=false;
   if(!cause && result.region.route_dependency && result.region.route_height_band) {
    const auto & route=*result.region.route_dependency;
    const auto [low,high]=*result.region.route_height_band;
-   if(route.octomap_hash!=observedVolumeDigest(*pair->tree,route,low,high))
-    cause="worker_route_geometry_changed";
+   route_changed=route.octomap_hash!=observedVolumeDigest(*pair->tree,route,low,high);
+   // Updated route geometry invalidates searches and failure history. A
+   // positive viewpoint can still request a fresh Floor3D path. Dispatch
+   // checks that returned path and its observation stance on both live maps.
+   if(route_changed && !result.selected)cause="worker_route_geometry_changed";
   }
   if(!cause && std::hypot(pose->position.x-result.evidence.start_x,pose->position.y-result.evidence.start_y)>.3)
    cause="worker_start_moved";
@@ -847,7 +867,9 @@ void FrontierExplorerNode::serviceActiveResidual() {
   const auto current=active_residual_.regions.find(id);
   if(current==active_residual_.regions.end())return;
   const bool unchanged=current->second.dependency_hash==result.region.dependency_hash;
-  if(unchanged)active_residual_.apply(std::move(result));
+  if(unchanged && !route_changed)active_residual_.apply(std::move(result));
+  if(route_changed)RCLCPP_INFO(get_logger(),
+    "Residual viewpoint requesting a fresh route after map geometry changed region=%lu",id);
   // A positive option can cross an unrelated map update only if dispatch
   // revalidates the measured route and the current entrance geometry.
   if(selected && current->second.schedulable(params_.floor_cleanup_budget_s) &&
