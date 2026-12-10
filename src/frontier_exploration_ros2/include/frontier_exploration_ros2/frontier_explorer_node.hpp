@@ -119,12 +119,13 @@ private:
   void handleControlRequest(
     const std::shared_ptr<srv::ControlExploration::Request> request,
     std::shared_ptr<srv::ControlExploration::Response> response);
-  void startExplorationRuntime();
+  void startExplorationRuntime(bool preserve_progress=false);
   void localizationWatchdogCallback();
   bool localization_watchdog_enabled_{false};
   LocalizationFreshness localization_freshness_;
   rclcpp::TimerBase::SharedPtr localization_watchdog_timer_;
-  void requestStopExplorationRuntime(bool quit_after_stop, const std::string & reason);
+  void requestStopExplorationRuntime(bool quit_after_stop,const std::string & reason,bool preserve_progress=false);
+  void pauseFloorSession(const char * reason);
   void enterColdIdle();
   void ensureWatchdogTimer();
   void ensureControlTimerCanceled();
@@ -334,7 +335,7 @@ private:
   rclcpp::TimerBase::SharedPtr floor_session_timer_;
   msg::FloorSession floor_session_;
   std::string explorer_instance_;
-  bool managed_floor_sessions_{false}, floor_session_fenced_{false};
+  bool managed_floor_sessions_{false}, floor_session_fenced_{false}, floor_session_paused_{false};
   std::chrono::steady_clock::time_point floor_session_seen_;
   int64_t floor_session_clock_{0};
   std::atomic<bool> floor_clock_rewound_{false};

@@ -134,6 +134,8 @@ private:
         ack.floor_session_id = session.floor_session_id;
         ack.generation = session.generation;
         ack.phase = session.phase;
+        ack.paused = session.paused;
+        ack.recovery_sequence = session.recovery_sequence;
         ack.idle = true;
         participant_pub_->publish(ack);
         if (!session.generation || !source_ ||

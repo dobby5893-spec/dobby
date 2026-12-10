@@ -1066,7 +1066,7 @@ bool FrontierExplorerNode::maybeFinalizeMapProcessingRateEstimate()
   return true;
 }
 
-void FrontierExplorerNode::startExplorationRuntime()
+void FrontierExplorerNode::startExplorationRuntime(bool preserve_progress)
 {
   if(localization_watchdog_enabled_) {
     localization_freshness_.reset(get_clock()->now().nanoseconds());
@@ -1079,7 +1079,7 @@ void FrontierExplorerNode::startExplorationRuntime()
   runtime_state_ = RuntimeState::RUNNING;
   ensureDeferredShutdownTimerCanceled();
   ensureStopCompletionTimerCanceled();
-  core_->start_exploration_session();
+  core_->start_exploration_session(preserve_progress);
 
   if (params_.frontier_suppression_enabled) {
     suppression_activation_logged_ = false;
@@ -1270,14 +1270,16 @@ void FrontierExplorerNode::scheduleControlRequest(
 
 void FrontierExplorerNode::requestStopExplorationRuntime(
   bool quit_after_stop,
-  const std::string & reason)
+  const std::string & reason,bool preserve_progress)
 {
   if (floor_session_.phase != msg::FloorSession::CLOSING) revokeFloorCompletion("exploration stopped");
   ++surface_goal_epoch_; ++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false;
   if(residual_compute_handle_)residual_compute_client_->async_cancel_goal(residual_compute_handle_);
   if(residual_phase_==ResidualPhase::Navigating)cancelResidualNavigation(SpatialOutcome::StaleMap,"exploration_stop_requested");
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"exploration_stop_requested");
-  active_residual_.clear();active_layout_={};active_layout_digest_=0;residual_input_scans_.clear();
+  if(!preserve_progress)active_residual_.clear();
+  active_layout_={};active_layout_digest_=0;residual_input_scans_.clear();
+  residual_audit_stability_.reset();
   random_policy_.last_time=-1;random_avoid_.clear();
   surface_goal_cache_.clear();
   surface_goal_queue_.clear();
@@ -1285,7 +1287,7 @@ void FrontierExplorerNode::requestStopExplorationRuntime(
   surface_retry_anchor_.reset();
   ensureControlTimerCanceled();
   pending_quit_after_stop_ = quit_after_stop;
-  core_->stop_exploration_session(reason);
+  core_->stop_exploration_session(reason,preserve_progress);
   publishFrontierMarkers({});
   enterColdIdle();
 
@@ -1330,8 +1332,18 @@ void FrontierExplorerNode::applyFloorSession(const msg::FloorSession & session)
     RCLCPP_INFO(get_logger(), "Applied floor session task=%s floor=%s z=%.3f",
       session.task_id.c_str(), session.floor_session_id.c_str(), session.floor_z);
   }
+  const bool recovered=floor_session_.paused && session.phase==msg::FloorSession::ACTIVE &&
+    !session.paused && session.recovery_sequence==floor_session_.recovery_sequence;
+  if(recovered && (controlState()!=srv::ControlExploration::Request::STATE_IDLE ||
+    !core_->ready_for_shutdown()))return;
+  if(session.paused)pauseFloorSession("Manager requested same-floor recovery");
+  if(recovered || session.phase!=msg::FloorSession::ACTIVE)floor_session_paused_=false;
+  if(recovered)RCLCPP_INFO(get_logger(),"Explorer recovery acknowledged sequence=%lu floor=%s",
+    session.recovery_sequence,session.floor_session_id.c_str());
   floor_session_ = session;
   floor_session_seen_ = std::chrono::steady_clock::now();
+  RCLCPP_DEBUG(get_logger(),"Explorer received Manager heartbeat phase=%u paused=%d recovery=%lu stamp=%ld",
+    session.phase,int(session.paused),session.recovery_sequence,sessionStamp(session.heartbeat));
 }
 
 bool FrontierExplorerNode::acceptManagedControl(const srv::ControlExploration::Request & request,
@@ -1343,9 +1355,11 @@ bool FrontierExplorerNode::acceptManagedControl(const srv::ControlExploration::R
   if (!sessionControlMatches(request, floor_session_) || request.delay_seconds != 0 ||
     request.quit_after_stop || request.command_sequence < command_sequence_ ||
     (request.command_sequence == command_sequence_ && request.action != last_session_command_) ||
-    (start && (floor_session_fenced_ || floor_clock_rewound_.load() || floor_session_.phase != msg::FloorSession::ACTIVE ||
+    (start && (floor_session_fenced_ || floor_session_paused_ || floor_clock_rewound_.load() ||
+      floor_session_.paused || floor_session_.phase != msg::FloorSession::ACTIVE ||
       std::chrono::duration<double>(std::chrono::steady_clock::now() - floor_session_seen_).count() > floor_session_lease_s_ ||
       !paired_floor_map_ || (now() - rclcpp::Time(paired_floor_map_->floor->header.stamp)).seconds() > 1.5 ||
+      (floor_session_.recovery_sequence && (!(paired_floor_map_->version.scope==MapScope{floor_session_.task_id,floor_session_.floor_session_id,floor_session_.map_producer,floor_session_.generation}) || !getCurrentPose())) ||
       (!core_->ready_for_shutdown() && runtime_state_ != RuntimeState::RUNNING))) ||
     (!start && (request.action != Control::ACTION_STOP || floor_session_.phase != msg::FloorSession::CLOSING))) {
     response.message = "Wrong or unavailable floor session, phase, or command sequence";
@@ -1371,17 +1385,34 @@ void FrontierExplorerNode::revokeFloorCompletion(const char * reason)
   completion_key_ = completion_checked_generation_ = 0;
 }
 
+void FrontierExplorerNode::pauseFloorSession(const char * reason)
+{
+  if(floor_session_paused_)return;
+  floor_session_paused_=true;
+  RCLCPP_WARN(get_logger(),"Explorer paused floor=%s recovery=%lu reason=%s",
+    floor_session_.floor_session_id.c_str(),floor_session_.recovery_sequence,reason);
+  if(runtime_state_==RuntimeState::RUNNING)requestStopExplorationRuntime(false,reason,true);
+}
+
 void FrontierExplorerNode::floorSessionHeartbeat()
 {
   using Control = srv::ControlExploration::Request;
   const auto stamp = now().nanoseconds();
   const bool rewound = floor_clock_rewound_.exchange(false);
-  if (floor_session_.generation && (rewound || stamp < floor_session_clock_ ||
-    (floor_session_.phase != msg::FloorSession::CLOSED &&
-    std::chrono::duration<double>(std::chrono::steady_clock::now() - floor_session_seen_).count() > floor_session_lease_s_))) {
-    floor_session_fenced_ = true;
-    revokeFloorCompletion("session lease or clock lost");
-    if (runtime_state_ == RuntimeState::RUNNING) requestStopExplorationRuntime(false, "Floor session lost");
+  const double heartbeat_age=std::chrono::duration<double>(
+    std::chrono::steady_clock::now()-floor_session_seen_).count();
+  const bool lease_expired=heartbeat_age>floor_session_lease_s_;
+  if(floor_session_.generation && !floor_session_fenced_) {
+    const bool clock_lost=rewound || stamp<floor_session_clock_;
+    if(clock_lost || (lease_expired && floor_session_.phase==msg::FloorSession::CLOSING)) {
+      floor_session_fenced_=true;
+      const char * reason=clock_lost?"ROS clock moved backwards":"Manager lease expired during formal closure";
+      RCLCPP_ERROR(get_logger(),"Explorer fenced floor=%s reason=%s heartbeat_age_s=%.3f",
+        floor_session_.floor_session_id.c_str(),reason,heartbeat_age);
+      revokeFloorCompletion(reason);
+      if(runtime_state_==RuntimeState::RUNNING)requestStopExplorationRuntime(false,reason);
+    }else if(lease_expired && floor_session_.phase==msg::FloorSession::ACTIVE)
+      pauseFloorSession("Manager heartbeat lease expired");
   }
   floor_session_clock_ = stamp;
   if (floor_session_.phase == msg::FloorSession::CLOSED && runtime_state_ == RuntimeState::RUNNING)
@@ -1415,8 +1446,12 @@ void FrontierExplorerNode::floorSessionHeartbeat()
   ack.floor_session_id = floor_session_.floor_session_id;
   ack.generation = floor_session_.generation;
   ack.phase = floor_session_fenced_ ? 0 : floor_session_.phase;
+  ack.recovery_sequence=floor_session_.recovery_sequence;
+  ack.paused=floor_session_paused_;
   ack.idle = controlState() == Control::STATE_IDLE && core_ && core_->ready_for_shutdown();
   floor_participant_pub_->publish(ack);
+  RCLCPP_DEBUG(get_logger(),"Explorer sent heartbeat phase=%u paused=%d recovery=%lu idle=%d stamp=%ld",
+    ack.phase,int(ack.paused),ack.recovery_sequence,int(ack.idle),stamp);
 }
 
 void FrontierExplorerNode::handleControlRequest(
@@ -1491,7 +1526,7 @@ void FrontierExplorerNode::handleControlRequest(
       return;
     }
 
-    startExplorationRuntime();
+    startExplorationRuntime(managed_floor_sessions_ && floor_session_.recovery_sequence!=0);
     response->accepted = true;
     response->scheduled = false;
     response->state = controlState();

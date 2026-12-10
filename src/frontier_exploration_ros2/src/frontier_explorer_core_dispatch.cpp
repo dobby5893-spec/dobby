@@ -589,7 +589,7 @@ void FrontierExplorerCore::try_send_next_goal()
     widen_unknown_search();
 }
 
-void FrontierExplorerCore::reset_exploration_runtime_state(bool clear_maps)
+void FrontierExplorerCore::reset_exploration_runtime_state(bool clear_maps,bool preserve_progress)
 {
   no_next_goal_.clear();
   last_residual_dispatch_.clear();last_residual_dispatch_ns_=-1;
@@ -618,14 +618,19 @@ void FrontierExplorerCore::reset_exploration_runtime_state(bool clear_maps)
   frontier_snapshot.reset();
   raw_frontier_debug_cache.reset();
   mrtsp_order_cache.reset();
-  frontier_suppression_.reset();
-  observation_progress_.clear();
+  if (!preserve_progress) {
+    frontier_suppression_.reset();
+    observation_progress_.clear();
+  }
   region_task_.clear();region_gain_pending_=false;
   symmetric_relocation_.clear();symmetry_requested_=false;
   relocation_arrival_anchor_.reset();relocation_arrival_until_=0;
   symmetric_no_goal_wait_=0;symmetric_wait_sample_=-1;
-  floor_coverage_.clear();floor_handoff_requested_=false;last_floor_handoff_ns_=0;
-  if(callbacks.set_floor_cleanup_mode)callbacks.set_floor_cleanup_mode(false);
+  if (!preserve_progress) {
+    floor_coverage_.clear();
+    if(callbacks.set_floor_cleanup_mode)callbacks.set_floor_cleanup_mode(false);
+  }
+  floor_handoff_requested_=false;last_floor_handoff_ns_=0;
   pending_observation_progress_.reset();
   frontier_suppression_activation_ns_.reset();
 
@@ -650,9 +655,9 @@ void FrontierExplorerCore::reset_exploration_runtime_state(bool clear_maps)
   }
 }
 
-void FrontierExplorerCore::start_exploration_session()
+void FrontierExplorerCore::start_exploration_session(bool preserve_progress)
 {
-  reset_exploration_runtime_state(true);
+  reset_exploration_runtime_state(!preserve_progress,preserve_progress);
   exploration_enabled = true;
   if (params.frontier_suppression_enabled) {
     frontier_suppression_activation_ns_ =
@@ -661,10 +666,15 @@ void FrontierExplorerCore::start_exploration_session()
   }
 }
 
-void FrontierExplorerCore::stop_exploration_session(const std::string & reason)
+void FrontierExplorerCore::stop_exploration_session(const std::string & reason,bool preserve_progress)
 {
   exploration_enabled = false;
-  reset_exploration_runtime_state(true);
+  if(preserve_progress) {
+    pending_frontier_sequence.clear();
+    pending_frontier_selection_mode.clear();
+    pending_frontier_dispatch_context.clear();
+    reset_replacement_candidate_tracking();
+  } else reset_exploration_runtime_state(true);
   if (goal_in_progress) {
     request_active_goal_cancel(reason);
   }

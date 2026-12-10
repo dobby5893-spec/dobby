@@ -16,6 +16,7 @@ string floor_session_id
 uint64 session_generation
 string explorer_instance
 uint64 command_sequence
+uint64 recovery_sequence
 ---
 bool accepted
 bool scheduled
@@ -26,3 +27,4 @@ string floor_session_id
 uint64 session_generation
 string explorer_instance
 uint64 command_sequence
+uint64 recovery_sequence

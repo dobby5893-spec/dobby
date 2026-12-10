@@ -11,3 +11,5 @@ builtin_interfaces/Time heartbeat
 uint8 phase
 string explorer_instance
 string map_producer
+uint64 recovery_sequence
+bool paused

@@ -57,6 +57,7 @@ inline bool validSession(const msg::FloorSession & s, int64_t now)
     sessionIdentity(s.explorer_instance) && sessionIdentity(s.map_producer) &&
     std::isfinite(s.floor_z) && s.generation &&
     s.phase >= msg::FloorSession::PREPARING && s.phase <= msg::FloorSession::CLOSED &&
+    (!s.paused || (s.phase==msg::FloorSession::ACTIVE && s.recovery_sequence)) &&
     sessionStamp(s.started_at) > 0 && s.started_at.nanosec < 1000000000 &&
     s.heartbeat.nanosec < 1000000000 && sessionStamp(s.heartbeat) >= sessionStamp(s.started_at) &&
     sessionStamp(s.heartbeat) <= now + 100000000;
@@ -67,16 +68,24 @@ inline bool validSession(const msg::FloorSession & s, int64_t now)
 inline bool canApplySession(const msg::FloorSession & current, const msg::FloorSession & next,
   bool idle)
 {
-  if (!current.generation) return idle && next.phase == msg::FloorSession::PREPARING;
+  if (!current.generation)
+    return idle && next.phase==msg::FloorSession::PREPARING && !next.recovery_sequence && !next.paused;
   if (current.task_id != next.task_id || current.explorer_instance != next.explorer_instance ||
     current.map_producer != next.map_producer) return false;
   if (current.generation == next.generation) {
+    // Only an active floor can negotiate a new pause. A delayed ACTIVE
+    // heartbeat cannot release a pause from a different sequence.
+    if(next.recovery_sequence!=current.recovery_sequence &&
+       (current.phase!=msg::FloorSession::ACTIVE || next.phase!=msg::FloorSession::ACTIVE ||
+        !next.paused || next.recovery_sequence!=current.recovery_sequence+1))return false;
+    if(next.paused && !current.paused && next.recovery_sequence==current.recovery_sequence)return false;
     return current.floor_session_id == next.floor_session_id && current.floor_z == next.floor_z &&
       current.started_at == next.started_at && next.phase >= current.phase &&
       sessionStamp(next.heartbeat) >= sessionStamp(current.heartbeat);
   }
   return idle && current.phase == msg::FloorSession::CLOSED && next.generation == current.generation + 1 &&
-    next.floor_session_id != current.floor_session_id && next.phase == msg::FloorSession::PREPARING;
+    next.floor_session_id != current.floor_session_id && next.phase == msg::FloorSession::PREPARING &&
+    !next.recovery_sequence && !next.paused;
 }
 
 inline bool sessionSnapshot(const msg::FloorSession & s, const msg::FloorMapSnapshot & map)
@@ -96,12 +105,14 @@ void stampSessionControl(Control & request, const msg::FloorSession & session, u
   request.session_generation = session.generation;
   request.explorer_instance = session.explorer_instance;
   request.command_sequence = sequence;
+  request.recovery_sequence = session.recovery_sequence;
 }
 
 template<typename Control>
 bool sessionControlMatches(const Control & request, const msg::FloorSession & session)
 {
   return sameSession(session, request.task_id, request.floor_session_id, request.session_generation) &&
-    request.explorer_instance == session.explorer_instance && request.command_sequence;
+    request.explorer_instance == session.explorer_instance && request.command_sequence &&
+    request.recovery_sequence==session.recovery_sequence;
 }
 }  // namespace frontier_exploration_ros2

@@ -7,3 +7,5 @@ string floor_session_id
 uint64 generation
 uint8 phase
 bool idle
+uint64 recovery_sequence
+bool paused

@@ -65,6 +65,41 @@ struct MapConsistencyTestAccess {
   m.idle_handoff_request_=m.pending_handoff_->request_id;
   m.closing_started_at_=m.sim();
  }
+ static void pauseAndRecover(MultifloorManager & m,bool explorer_lost) {
+  const auto original=m.session_;
+  auto & lost=explorer_lost?m.explorer_:m.slice_;
+  lost.seen-=std::chrono::seconds(11);
+  m.tick();
+  ASSERT_EQ(m.state_,MultifloorManager::State::SESSION_WAIT);
+  ASSERT_TRUE(m.session_.paused);
+  EXPECT_EQ(m.session_.phase,original.ACTIVE);
+  EXPECT_EQ(m.session_.floor_session_id,original.floor_session_id);
+  EXPECT_EQ(m.session_.generation,original.generation);
+  EXPECT_EQ(m.session_.recovery_sequence,original.recovery_sequence+1);
+  auto echo=[&](auto & source,bool idle) {
+    auto ack=source.value;
+    ack.paused=true;
+    ack.recovery_sequence=m.session_.recovery_sequence;
+    ack.idle=idle;
+    m.receiveParticipant(ack);
+  };
+  echo(m.explorer_,false);
+  echo(m.slice_,true);
+  catchUp(m);
+  m.tick();
+  EXPECT_TRUE(m.session_.paused);
+  echo(m.explorer_,true);
+  loseLocalization(m);
+  m.tick();
+  EXPECT_TRUE(m.session_.paused);
+  pose(m);
+  m.tick();
+  EXPECT_FALSE(m.session_.paused);
+  EXPECT_EQ(m.state_,MultifloorManager::State::STARTING_NEXT_FLOOR);
+  EXPECT_FALSE(m.pending_handoff_);
+  EXPECT_EQ(m.session_.generation,original.generation);
+  EXPECT_EQ(m.session_.task_id,original.task_id);
+ }
  static void assertLateNotificationsCannotReleaseNewOwner(MultifloorManager & m) {
   const auto old=++m.epoch_;
   const auto current=++m.epoch_;
@@ -257,6 +292,12 @@ TEST_F(HandoffConsistency, LateGoalNotificationsCannotReleaseCurrentOwner){
 }
 TEST_F(HandoffConsistency, UnknownResultDoesNotConfirmMotionTerminated){
  A::assertUnknownResultDoesNotReleaseOwner(*manager);
+}
+TEST_F(HandoffConsistency, ExplorerLeaseLossWaitsForIdleAndRecoversSameFloor) {
+ A::pauseAndRecover(*manager,true);
+}
+TEST_F(HandoffConsistency, SliceLeaseLossRecoversWithoutChangingFloorScope) {
+ A::pauseAndRecover(*manager,false);
 }
 TEST_F(HandoffConsistency, NoNotificationsAcceptedWhileStopping){A::stopping(*manager);A::accept(*manager,A::report(*manager));EXPECT_FALSE(A::pending(*manager));}
 }

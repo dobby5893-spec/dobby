@@ -224,12 +224,17 @@ private:
   const auto & expected=participant.role==Participant::EXPLORER?session_.explorer_instance:session_.map_producer;
   if((!expected.empty() && participant.instance_id!=expected) ||
     (expected.empty() && participant.generation))return;
+  if(participant.recovery_sequence!=session_.recovery_sequence)return;
   *seen=SeenParticipant{participant,std::chrono::steady_clock::now()};
+  RCLCPP_DEBUG(get_logger(),"Manager received heartbeat role=%u phase=%u paused=%d recovery=%lu idle=%d stamp=%ld",
+    participant.role,participant.phase,int(participant.paused),participant.recovery_sequence,int(participant.idle),
+    now().nanoseconds());
  }
  bool participantCurrent(const SeenParticipant & seen,uint8_t phase=0) const {
   return std::chrono::duration<double>(std::chrono::steady_clock::now()-seen.seen).count()<=rpc_timeout_ &&
     maps::sameSession(session_,seen.value.task_id,seen.value.floor_session_id,seen.value.generation) &&
-    seen.value.phase && (!phase || seen.value.phase==phase);
+    seen.value.phase && (!phase || seen.value.phase==phase) &&
+    seen.value.recovery_sequence==session_.recovery_sequence && seen.value.paused==session_.paused;
  }
  bool available(const SeenParticipant & seen) const {
   return !seen.value.instance_id.empty() && seen.value.idle && !seen.value.generation &&
@@ -237,12 +242,15 @@ private:
  }
  void setPhase(uint8_t phase) {
   session_.phase=phase;
+  if(phase!=Session::ACTIVE)session_.paused=false;
   publishSession();
  }
  void publishSession() {
   if(!session_.generation)return;
   session_.heartbeat=now();
   session_pub_->publish(session_);
+  RCLCPP_DEBUG(get_logger(),"Manager sent heartbeat phase=%u paused=%d recovery=%lu stamp=%ld",
+    session_.phase,int(session_.paused),session_.recovery_sequence,maps::sessionStamp(session_.heartbeat));
  }
  void openFloorSession() {
   if(session_.task_id.empty()) {
@@ -253,6 +261,8 @@ private:
   session_.map_producer=slice_.value.instance_id;
   session_.floor_session_id=maps::newSessionIdentity();
   ++session_.generation;
+  session_.recovery_sequence=0;
+  session_.paused=false;
   session_.floor_z=active_floor_;
   session_.started_at=now();
   ++context_epoch_;
@@ -351,7 +361,7 @@ private:
   return model && model->values()==maps::completionObservabilityModel(message).values();
  }
  void acceptFloorCompletion(const Completion & message) {
-  if(clock_rewound_.load() || session_.phase==Session::CLOSED ||
+  if(clock_rewound_.load() || session_.paused || session_.phase==Session::CLOSED ||
     !maps::completionIdentity(message,session_,now().nanoseconds())) {
    RCLCPP_DEBUG(get_logger(),"Ignored floor completion from an incompatible session or producer");
    return;
@@ -595,6 +605,20 @@ private:
      }
    });
  }
+ void pauseFloorSession() {
+  const auto wall=std::chrono::steady_clock::now();
+  RCLCPP_WARN(get_logger(),"Manager pausing floor=%s Explorer_age_s=%.3f phase=%u Slice_age_s=%.3f phase=%u",
+    session_.floor_session_id.c_str(),std::chrono::duration<double>(wall-explorer_.seen).count(),
+    explorer_.value.phase,std::chrono::duration<double>(wall-slice_.seen).count(),slice_.value.phase);
+  ++epoch_;++context_epoch_;rpc_pending_=false;restart_floor_when_closed_=false;
+  cancelOwnGoals();
+  pending_handoff_.reset();suspended_handoff_.reset();
+  waitForSession("participant lease lost or Explorer requested recovery");
+  ++session_.recovery_sequence;
+  session_.paused=true;
+  pause_map_generation_=paired_floor_map_?paired_floor_map_->version.floor_map_generation:0;
+  publishSession();
+ }
  void stopFrontier() {
   if(!control_->service_is_ready() || rpc_pending_ || !participantCurrent(explorer_,Session::CLOSING))return;
   if(pending_handoff_ && !handoffReady())invalidateHandoff();
@@ -646,6 +670,7 @@ private:
       participantCurrent(slice_,Session::ACTIVE) && pairedInputsReady()) {
      state_=State::EXPLORE_FLOOR;
      RCLCPP_INFO(get_logger(),"Explorer running for floor %s",session_.floor_session_id.c_str());
+     if(session_.recovery_sequence)RCLCPP_INFO(get_logger(),"Manager recovery START accepted sequence=%lu",session_.recovery_sequence);
     }
    }catch(const std::exception & e){RCLCPP_WARN(get_logger(),"%s",e.what());}
   });
@@ -1017,6 +1042,22 @@ private:
   }
   if(state_==State::SESSION_WAIT) {
    if(follow_owner_)return;
+   if(session_.phase==Session::ACTIVE && session_.paused) {
+    if(!current || stair_mode_ || handoff_ || rpc_pending_ || !pairedInputsReady() ||
+       !(paired_floor_map_->version.scope==maps::MapScope{session_.task_id,session_.floor_session_id,
+         session_.map_producer,session_.generation}) ||
+       paired_floor_map_->version.floor_map_generation<=pause_map_generation_ ||
+       !participantCurrent(explorer_,Session::ACTIVE) || !explorer_.value.idle ||
+       !participantCurrent(slice_,Session::ACTIVE) || !safeStandingPose(*current) ||
+       std::abs(current->feet.z-active_floor_)>=.15)return;
+    session_.paused=false;
+    recovery_released_at_=wall;
+    state_=State::STARTING_NEXT_FLOOR;
+    RCLCPP_INFO(get_logger(),"Manager recovery handshake ready floor=%s sequence=%lu map_generation=%lu",
+      session_.floor_session_id.c_str(),session_.recovery_sequence,paired_floor_map_->version.floor_map_generation);
+    publishSession();
+    return;
+   }
    if(session_.phase==Session::CLOSING && restart_floor_when_closed_)setPhase(Session::CLOSED);
    else if(session_.phase==Session::CLOSING)stopFrontier();
    if(restart_floor_when_closed_ && !follow_owner_ && current && freshMap() &&
@@ -1051,8 +1092,7 @@ private:
   if(!exploration_enabled_)return;
   if(state_==State::EXPLORE_FLOOR) {
    if(!participantCurrent(explorer_,Session::ACTIVE) || !participantCurrent(slice_,Session::ACTIVE)) {
-    setPhase(Session::CLOSING);
-    waitForSession("Explorer or slice producer lost; new processes cannot adopt a live task");
+    pauseFloorSession();
     return;
    }
    if(pending_handoff_ && !handoffReady())suspendHandoff();
@@ -1097,12 +1137,21 @@ private:
     openFloorSession();
     return;
    }
+   if(session_.phase==Session::ACTIVE && session_.recovery_sequence &&
+      std::chrono::duration<double>(wall-recovery_released_at_).count()>rpc_timeout_ &&
+      (!participantCurrent(explorer_,Session::ACTIVE) || !participantCurrent(slice_,Session::ACTIVE))) {
+    pauseFloorSession();
+    return;
+   }
    if(sim()-switch_time_<settle_ || !current || std::abs(current->feet.z-active_floor_)>=.15 || !pairedInputsReady() ||
      (require_startup_ready_ && !startup_ready_))return;
    if(session_.phase==Session::PREPARING && participantCurrent(explorer_,Session::PREPARING) &&
      explorer_.value.idle && participantCurrent(slice_,Session::PREPARING))setPhase(Session::ACTIVE);
    if(session_.phase==Session::ACTIVE && participantCurrent(explorer_,Session::ACTIVE) &&
-     participantCurrent(slice_,Session::ACTIVE))startFrontier();
+     participantCurrent(slice_,Session::ACTIVE)) {
+    if(session_.recovery_sequence && !safeStandingPose(*current))return;
+    startFrontier();
+   }
   }
  }
  std::string map_frame_,body_frame_,feet_frame_,floor_planner_,stair_planner_,controller_,stair_checker_,entry_checker_,gait_node_;
@@ -1133,6 +1182,8 @@ private:
  std::optional<Handoff> handoff_;
  std::optional<FirstFollow> first_follow_;
  std::optional<SurfacePoint> pre_handoff_pose_;
+ std::chrono::steady_clock::time_point recovery_released_at_{};
+ uint64_t pause_map_generation_{0};
  bool exploration_enabled_{true},require_startup_ready_{false},startup_ready_{false},restart_floor_when_closed_{false},landing_ready_{false};
  std::unordered_set<std::string> handled_reports_;
  uint64_t report_sequence_{0},context_epoch_{0},follow_owner_{0};

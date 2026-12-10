@@ -66,6 +66,26 @@ TEST(FloorSession, PinnedTaskAndMonotonicFloorLifecycle)
   EXPECT_NE(first.floor_session_id, next.floor_session_id); // Even at the same height.
 }
 
+TEST(FloorSession, RecoveryEpochFencesDelayedAndClosedHeartbeats)
+{
+  auto active=session();
+  active.phase=active.ACTIVE;
+  auto pause=active;
+  pause.paused=true;
+  pause.recovery_sequence=1;
+  EXPECT_TRUE(canApplySession(active,pause,false));
+  EXPECT_FALSE(canApplySession(pause,active,true));
+  auto restored=pause;
+  restored.paused=false;
+  EXPECT_TRUE(canApplySession(pause,restored,true));
+  EXPECT_FALSE(canApplySession(restored,pause,true));
+  auto other=pause;
+  other.floor_session_id=newSessionIdentity();
+  EXPECT_FALSE(canApplySession(active,other,true));
+  active.phase=active.CLOSED;
+  EXPECT_FALSE(canApplySession(active,pause,true));
+  EXPECT_FALSE(canApplySession(active,restored,true));
+}
 TEST(FloorSession, RejectsRetainedSnapshotAndProducerCounterCollision)
 {
   const auto s = session();

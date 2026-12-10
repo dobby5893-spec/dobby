@@ -312,6 +312,21 @@ struct ActiveResidualNodeTestAccess {
    EXPECT_TRUE(finalIngressSourceValid(*saved,{directory.path},"review-task",schema,model));
   }
  }
+ static void pauseWithExistingProofs(FrontierExplorerNode & n) {
+  const auto & floor=*n.paired_floor_map_->floor;
+  n.floor_termination_.reset("pause-task",floorSchemaDigest(floor),floor.data.size());
+  n.floor_termination_.accept({15*50+35});
+  ProvisionalIngress review;
+  review.cells={16*50+35};review.entrances={16*50+34};
+  review.attempts=1;
+  ASSERT_GT(n.floor_termination_.provision(std::move(review)),0);
+  n.pauseFloorSession("test heartbeat loss");
+ }
+ static bool retainedProofs(const FrontierExplorerNode & n) {
+  const auto id=n.floor_termination_.reviewOf(16*50+35);
+  return n.floor_termination_.contains(15*50+35) && id>0 &&
+    n.floor_termination_.reviews().at(id).attempts==1;
+ }
  static void disableTimersForFinalCheck(FrontierExplorerNode & n){n.floor_cleanup_mode_=false;}
 };
 class ActiveResidualNode:public ::testing::Test {
@@ -510,6 +525,20 @@ TEST_F(ActiveResidualNode, StopCancelsExecutingResidualNavigation) {
  wait([&]{return held->is_canceling();});EXPECT_TRUE(A::cancelPending(*n));
  held->canceled(std::make_shared<Nav::Result>());wait([&]{return A::phase(*n)==0;});
  EXPECT_EQ(navigation_calls,1);
+}
+TEST_F(ActiveResidualNode, SessionPauseCancelsOneNavigationAndRetainsTerminalAndProvisionalCells) {
+ hold_nav=true;A::begin(*n);wait([&]{return bool(held);});
+ const int old=A::dispatch(*n);
+ A::pauseWithExistingProofs(*n);
+ wait([&]{return held->is_canceling();});
+ ASSERT_TRUE(A::retainedProofs(*n));
+ EXPECT_EQ(navigation_calls,1);
+ held->canceled(std::make_shared<Nav::Result>());
+ wait([&]{return A::phase(*n)==0;});
+ A::lateResult(*n,old);
+ EXPECT_EQ(A::phase(*n),0);
+ EXPECT_EQ(navigation_calls,1);
+ EXPECT_TRUE(A::retainedProofs(*n));
 }
 TEST_F(ActiveResidualNode, DuplicateOctomapStampCannotCreditNewGain) {
  arrive();baseline();

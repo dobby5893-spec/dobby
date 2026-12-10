@@ -352,8 +352,8 @@ public:
   bool dispatch_pending_frontier_goal(
     const std::optional<geometry_msgs::msg::Pose> & current_pose = std::nullopt);
 
-  void start_exploration_session();
-  void stop_exploration_session(const std::string & reason = "Stopping exploration session");
+  void start_exploration_session(bool preserve_progress=false);
+  void stop_exploration_session(const std::string & reason = "Stopping exploration session",bool preserve_progress=false);
   [[nodiscard]] bool ready_for_shutdown() const;
 
   void handle_exploration_complete(const geometry_msgs::msg::Pose & current_pose);
@@ -603,7 +603,7 @@ private:
   void start_active_goal_progress_tracking();
   void commit_deferred_costmap_search_input_updates();
   void note_active_goal_progress(double distance_remaining);
-  void reset_exploration_runtime_state(bool clear_maps);
+  void reset_exploration_runtime_state(bool clear_maps,bool preserve_progress=false);
 
   std::optional<DispatchContext> dispatch_context_for(int dispatch_id) const;
 };
