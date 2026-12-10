@@ -399,8 +399,7 @@ TEST_F(ActiveResidualNode, UpdatedEntranceAllowsAnotherRegionAfterOrdinaryFallba
  A::addPendingEntrance(*n);
  EXPECT_EQ(A::emptyFrontier(*n),0);
  ASSERT_TRUE(A::entranceRequested(*n));
- A::service(*n);
- EXPECT_TRUE(A::workerValid(*n));
+ wait([&]{A::service(*n);return A::workerValid(*n);});
  EXPECT_EQ(navigation_calls,1);
 }
 TEST_F(ActiveResidualNode, Nav2FailureCannotBecomeNoRouteCompletion) {

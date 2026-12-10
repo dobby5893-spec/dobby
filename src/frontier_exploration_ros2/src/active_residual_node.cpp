@@ -669,42 +669,65 @@ void FrontierExplorerNode::serviceActiveResidual() {
  mapHashMix(layout_key,transition_hash);
  int robot_x,robot_y;
  if(!grid.worldToMapNoThrow(start.first,start.second,robot_x,robot_y)){log_schedule("robot_outside_floor_grid");return;}
- mapHashMix(layout_key,robot_y*grid.getSizeX()+robot_x);
+ // Include the finer grid used by cropped ingress checks in the origin key.
+ const auto & info=pair->floor->info;
+ mapHashMix(layout_key,std::floor(2*(start.first-info.origin.position.x)/info.resolution));
+ mapHashMix(layout_key,std::floor(2*(start.second-info.origin.position.y)/info.resolution));
+ if(!inventory_geometry_source_ ||
+    inventory_geometry_source_->version.source_digest!=pair->version.source_digest) {
+  inventory_geometry_=floorInventoryGeometry(*pair,ingress_model);
+  inventory_geometry_source_=pair;
+ }
+ mapHashMix(layout_key,inventory_geometry_);
+ const auto & scope=pair->version.scope;
+ for(const auto & id:{scope.task,scope.session,scope.producer}) {
+  for(unsigned char c:id)mapHashMix(layout_key,c);
+  mapHashMix(layout_key,0);
+ }
+ mapHashMix(layout_key,scope.session_generation);
+ std::vector<int> proofs(pair->floor->data.size());
+ for(size_t cell=0;cell<proofs.size();++cell) {
+  proofs[cell]=floor_termination_.contains(cell)?-1:floor_termination_.reviewOf(cell);
+  if(proofs[cell]){mapHashMix(layout_key,cell);mapHashMix(layout_key,proofs[cell]);}
+ }
+ const bool verified_spatial_start=grid.getCost(robot_x,robot_y)!=0 && measuredClearanceRestored(true);
+ mapHashMix(layout_key,verified_spatial_start);
+ if(floor_inventory_future_.valid() &&
+    floor_inventory_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+  try {
+   auto result=floor_inventory_future_.get();
+   if(result.epoch==random_epoch_ && result.key==layout_key)floor_inventory_=std::move(result);
+   else RCLCPP_INFO(get_logger(),"Floor inventory discarded: geometry, scope or origin changed");
+  }catch(const std::exception & e) {
+   RCLCPP_ERROR(get_logger(),"Floor inventory worker failed: %s",e.what());
+  }
+ }
+ const bool have_inventory=floor_inventory_.epoch==random_epoch_ && floor_inventory_.key==layout_key;
+ if(!have_inventory || !floor_inventory_.layout.complete || !floor_inventory_.layout.projection_complete) {
+  residual_audit_stability_.reset();
+  if(!have_inventory && !floor_inventory_future_.valid()) {
+   const auto boundary=params_.exploration_boundary_polygon;
+   const auto margin=params_.exploration_boundary_margin_m;
+   const auto config=surface_goal_config_;
+   const auto logger=get_logger();
+   const auto epoch=random_epoch_;
+   floor_inventory_future_=std::async(std::launch::async,
+     [pair,start,config,boundary,margin,transition,proofs=std::move(proofs),
+      verified_spatial_start,logger,layout_key,epoch] {
+       auto result=buildFloorInventory(*pair,start,config,boundary,margin,transition.get(),proofs,
+         verified_spatial_start,logger);
+       result.key=layout_key;result.epoch=epoch;
+       return result;
+     });
+  }
+  if(have_inventory)log_schedule("entrance_layout_unavailable");
+  else log_schedule("floor_inventory_pending");
+  return;
+ }
  const bool layout_changed=active_layout_digest_!=layout_key ||
    active_sync_octomap_!=pair->version.octomap_generation;
  if(layout_changed) {
-  const auto ingress_started=std::chrono::steady_clock::now();
-  const auto deadline=ingress_started+std::chrono::seconds(5);
-  const auto ingress=inspectFloorIngress(*pair,start,ingress_model,deadline);
-  const auto basic_ms=std::chrono::duration<double,std::milli>(
-    std::chrono::steady_clock::now()-ingress_started).count();
-  FloorIngressRefinementTiming refinement;
-  const bool transition_band=transition && verifiedTransitionBand(*transition,ingress);
-  const bool verified_spatial_start=grid.getCost(robot_x,robot_y)!=0 &&
-    measuredClearanceRestored(true);
-  active_layout_=extractResidualLayout(grid,start,params_.exploration_boundary_polygon,
-    params_.exploration_boundary_margin_m,deadline,[&](int x,int y) {
-      const int cell=y*grid.getSizeX()+x;
-      return !floor_termination_.excluded(cell) && transition_band &&
-        verifiedTransitionCell(*pair->floor,*transition,ingress,cell);
-    },[&](int x,int y) {
-      const int cell=y*grid.getSizeX()+x;
-      return floor_termination_.contains(cell)?-1:floor_termination_.reviewOf(cell);
-    },
-    verified_spatial_start);
-  if(!active_layout_.complete){log_schedule("entrance_layout_unavailable");residual_audit_stability_.reset();return;}
-  if(!ingress.complete) {
-   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),30000,
-     "Residual ingress proof unavailable: %s; retaining potential entrances",
-     ingress.height_context_unverified?"terrain extends beyond flat-floor evidence":"incomplete map or proof budget");
-  }
-  for(auto & work:active_layout_.work)if(work.proof!=0) {
-   work.region.state=work.proof<0?"verified_inaccessible":"provisional_inaccessible";
-   work.frontier.clear();
-  }
-  classifyResidualIngress(active_layout_,grid,ingress,[&](const std::vector<int> & cells) {
-    return refinedFloorIngressExcludes(*pair,start,ingress_model,ingress,cells,deadline,&refinement);
-  });
+  active_layout_=floor_inventory_.layout;
   if(!floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
    std::set<uint64_t> observed;
    for(auto & work:active_layout_.work) {
@@ -742,15 +765,6 @@ void FrontierExplorerNode::serviceActiveResidual() {
    }
    floor_termination_.retainObservations(observed);
   }
-  const auto projection_started=std::chrono::steady_clock::now();
-  active_layout_.projection_complete=appendProjectionObservationTasks(active_layout_,*pair,ingress,
-    surface_goal_config_,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,deadline,
-    [&](int cell){return floor_termination_.excluded(cell);});
-  RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,
-    "Floor ingress timing basic_ms=%.2f refined_ms=%.2f refined=%u orientation_ms=%.2f orientation=%u projection_ms=%.2f",
-    basic_ms,refinement.grid_ms,refinement.grids,refinement.orientation_ms,refinement.orientations,
-    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-projection_started).count());
-  if(!active_layout_.projection_complete)log_schedule("projection_inventory_unavailable");
   active_layout_digest_=layout_key;
  }
  double sensor_offset=0,sensor_height=0;

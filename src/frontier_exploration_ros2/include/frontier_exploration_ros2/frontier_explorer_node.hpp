@@ -18,6 +18,7 @@ limitations under the License.
 #pragma once
 
 #include "frontier_exploration_ros2/floor_completion_v5.hpp"
+#include "frontier_exploration_ros2/floor_inventory.hpp"
 #include <atomic>
 
 #include <chrono>
@@ -175,6 +176,10 @@ private:
   std::optional<SpatialAttempt> residual_option_;
   uint64_t residual_region_{0},residual_token_{0},active_residual_epoch_{0},active_layout_digest_{0};
   ResidualLayout active_layout_;
+  std::future<FloorInventory> floor_inventory_future_;
+  FloorInventory floor_inventory_;
+  std::shared_ptr<const PairedFloorMap> inventory_geometry_source_;
+  uint64_t inventory_geometry_{0};
   AuditMapEvidence residual_option_evidence_;
   UnknownVoxelWindow residual_unknown_window_;
   int residual_dispatch_{-1};
