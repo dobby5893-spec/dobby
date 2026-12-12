@@ -712,7 +712,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   residual_compute_client_=rclcpp_action::create_client<ResidualCompute>(this,"/compute_path_to_pose");
   callbacks.residual_task_pending=[this]() {
     return runtime_state_==RuntimeState::RUNNING &&
-      (residual_phase_!=ResidualPhase::Idle || (floor_cleanup_mode_ && active_plan_future_.valid()));
+      residual_phase_!=ResidualPhase::Idle;
   };
   callbacks.residual_verification_blocked=[this]() {
     return runtime_state_==RuntimeState::RUNNING && floor_cleanup_mode_ && residual_waiting_evidence_;
@@ -2394,7 +2394,6 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
 
 void FrontierExplorerNode::serviceSurfaceValidation()
 {
-  serviceResidualAudit();
   const auto now=std::chrono::steady_clock::now();
   if (surface_goal_future_.valid() &&
     surface_goal_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready)
@@ -2415,7 +2414,7 @@ void FrontierExplorerNode::serviceSurfaceValidation()
     }
   }
   if (surface_goal_future_.valid() || !surface_goal_validation_enabled_ ||
-    active_plan_future_.valid() || residual_phase_!=ResidualPhase::Idle) {return;}
+    residual_phase_!=ResidualPhase::Idle) {return;}
   const auto start=getCurrentPose();
   if (!start) {return;}
   recordVisitedOpen(*start);
@@ -2547,8 +2546,11 @@ void FrontierExplorerNode::mapProcessingTimerCallback()
     latest_pending_map_msg_.reset();
   }
 
+  // Frontier validation also runs inside dispatch. Never start another
+  // motion owner reentrantly from a candidate validation callback.
   serviceSurfaceValidation();
   core_->processPendingMapUpdate();
+  serviceResidualAudit();
 }
 
 void FrontierExplorerNode::suppressionWatchdogCallback()

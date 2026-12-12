@@ -179,6 +179,7 @@ private:
   ResidualLayout active_layout_;
   std::future<FloorInventory> floor_inventory_future_;
   FloorInventory floor_inventory_;
+  std::chrono::steady_clock::time_point inventory_retry_after_{};
   std::shared_ptr<const PairedFloorMap> inventory_geometry_source_;
   uint64_t inventory_geometry_{0};
   AuditMapEvidence residual_option_evidence_;

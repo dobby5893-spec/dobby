@@ -212,6 +212,10 @@ struct ActiveResidualNodeTestAccess {
   f->header.stamp=rclcpp::Time(n.now().nanoseconds()-5000000000LL);p->floor=f;n.paired_floor_map_=p;n.surface_hint_map_=f;n.floor_cleanup_mode_=true;
   if(expire)n.residual_phase_started_=n.now().seconds()-n.params_.floor_cleanup_budget_s-1;
  }
+ static bool ownsMotion(FrontierExplorerNode & n) {
+  n.floor_cleanup_mode_=true;
+  return n.core_->callbacks.residual_task_pending();
+ }
  static void finishedWorker(FrontierExplorerNode & n){n.active_plan_future_=std::async(std::launch::async,[]{return SpatialPlan{};});}
  static bool workerValid(FrontierExplorerNode & n){return n.active_plan_future_.valid();}
  static void stop(FrontierExplorerNode & n){n.requestStopExplorationRuntime(false,"test stop");}
@@ -445,6 +449,14 @@ TEST_F(ActiveResidualNode, StopPreventsLatePlanFromLaunchingNavigation) {
  A::begin(*n);A::stop(*n);auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(150);
  while(std::chrono::steady_clock::now()<until){executor.spin_some();std::this_thread::sleep_for(std::chrono::milliseconds(5));}
  EXPECT_EQ(navigation_calls,0);EXPECT_EQ(A::phase(*n),0);
+}
+TEST_F(ActiveResidualNode, BackgroundSearchDoesNotOwnMotionButCheckingPathDoes) {
+ A::finishedWorker(*n);
+ ASSERT_TRUE(A::workerValid(*n));
+ EXPECT_FALSE(A::ownsMotion(*n));
+ A::begin(*n);
+ EXPECT_TRUE(A::ownsMotion(*n));
+ A::stop(*n);
 }
 TEST_F(ActiveResidualNode, EmptyFrontierRequestsActiveObservationBeforeRandomRecovery) {
  EXPECT_EQ(A::emptyFrontier(*n),0);EXPECT_TRUE(A::cleanup(*n));
