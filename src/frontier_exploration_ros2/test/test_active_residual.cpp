@@ -495,3 +495,40 @@ TEST(ObservabilityProof, ModelAndMapScopeChangesInvalidateWitness)
  fixture.model.collision_radius=.06;
  EXPECT_FALSE(verifyUnobservableVolume(*fixture.pair,{fixture.target},fixture.model,Clock::now()+std::chrono::seconds(2)).proof);
 }
+
+TEST(ActiveResidual, LocalOrderCoversOriginalAnnulusOnceIncludingProjectedCells) {
+ auto p=scene(120);
+ auto r=region(*p);
+ SurfaceSearchConfig c;c.infer_flat_support=true;
+ auto result=planSpatialRegion(*p,r,{.5,1.5,.21,0},c,sensor(),{},0,5,4,4,1);
+ ASSERT_TRUE(result.region.order);
+ const auto & order=*result.region.order;
+ std::set<int> expected;
+ OccupancyGrid2d grid(p->floor);
+ for(int i=0;i<120*30;++i) {
+  const auto xy=grid.mapToWorld(i%120,i/120);
+  for(int target:r.frontier) {
+   auto t=grid.mapToWorld(target%120,target/120);
+   const auto d=std::hypot(t.first-xy.first,t.second-xy.second);
+   if(d>=.1 && d<=4.)expected.insert(i);
+  }
+ }
+ EXPECT_EQ(order.size(),expected.size());
+ EXPECT_EQ(std::set<int>(order.begin(),order.end()),expected);
+ EXPECT_LT(order.size(),120u*30);
+ auto next=planSpatialRegion(*p,result.region,{.5,1.5,.21,0},c,sensor(),{},0,5,4,4,1);
+ EXPECT_EQ(result.region.order,next.region.order);
+}
+TEST(ActiveResidual, ChangedRouteKeepsLocalProgressAndRechecksFailedPaths) {
+ SpatialRegion r;r.scan_remaining=9;r.cursor=17;r.spent=180;
+ r.rejected={{6,SpatialOutcome::SupportUnverified},{7,SpatialOutcome::NoRoute}};
+ r.attempts[8].arrived=true;r.attempts[8].outcome=SpatialOutcome::ObservedNoGain;
+ r.attempts[9].outcome=SpatialOutcome::Ready;
+ ActiveResidualBook::invalidateRoutes(r);
+ EXPECT_EQ(r.scan_remaining,9);EXPECT_EQ(r.cursor,17);
+ ASSERT_EQ(r.rejected.size(),1u);EXPECT_EQ(r.rejected.front().first,6);
+ EXPECT_EQ(r.attempts.at(8).outcome,SpatialOutcome::ObservedNoGain);
+ EXPECT_NE(r.attempts.at(9).outcome,SpatialOutcome::Ready);
+ r.enumerated=true;
+ EXPECT_TRUE(r.schedulable(180));EXPECT_FALSE(r.resolved());
+}

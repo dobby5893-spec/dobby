@@ -860,7 +860,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
    // Updated route geometry invalidates searches and failure history. A
    // positive viewpoint can still request a fresh Floor3D path. Dispatch
    // checks that returned path and its observation stance on both live maps.
-   if(route_changed && !result.selected)cause="worker_route_geometry_changed";
+   if(route_changed && !result.selected) {
+    // Accept only unchanged local evidence, never a stale route decision.
+    const auto local=active_residual_.regions.find(result.region.region.id);
+    if(local!=active_residual_.regions.end() &&
+       local->second.dependency_hash==result.region.dependency_hash && result.region.order) {
+     ActiveResidualBook::invalidateRoutes(result.region);
+     route_changed=false;
+    }else cause="worker_route_geometry_changed";
+   }
   }
   if(!cause && std::hypot(pose->position.x-result.evidence.start_x,pose->position.y-result.evidence.start_y)>.3)
    cause="worker_start_moved";
@@ -883,6 +891,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
   const auto current=active_residual_.regions.find(id);
   if(current==active_residual_.regions.end())return;
   const bool unchanged=current->second.dependency_hash==result.region.dependency_hash;
+  RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,
+    "Residual progress region=%lu remaining=%d rejected=%zu attempts=%zu applied=%d",
+    id,result.region.scan_remaining,result.region.rejected.size(),result.region.attempts.size(),
+    int(unchanged && !route_changed));
   if(unchanged && !route_changed)active_residual_.apply(std::move(result));
   if(route_changed)RCLCPP_INFO(get_logger(),
     "Residual viewpoint requesting a fresh route after map geometry changed region=%lu",id);

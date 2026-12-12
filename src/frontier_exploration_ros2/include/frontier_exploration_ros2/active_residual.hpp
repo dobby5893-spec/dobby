@@ -95,6 +95,8 @@ struct SpatialRegion {
  }
  int ingress_review{0};
  bool projection_only{false},transition{false},enumerated{false},verified_enclosed{false};
+ // Immutable XY order only. A cache hit never certifies support or motion.
+ std::shared_ptr<const std::vector<int>> order;
  int cursor{0},scan_remaining{-1};
  double retry_visited_at{0};double spent{0},cooldown_until{0};uint64_t dependency_hash{0},input_hash{0},executions{0},round_progress{0};unsigned rounds{0};
  ObservabilityModel proof_model;
@@ -235,12 +237,25 @@ public:
     const auto [low,high]=*it->second.route_height_band;
     route_changed=route.octomap_hash!=observedVolumeDigest(*pair.tree,route,low,high);
    }
+   // Only a remote route changed: keep the current pass and stance-only
+   // failures. Retry the affected routes after untested cells, not ahead of
+   // them on every cloud. Never reuse a previously ready path.
+   if(route_changed && !checked && it->second.input_hash==h && it->second.order &&
+      !it->second.resolved() && !it->second.ingress_review) {
+    auto & r=it->second;
+    invalidateRoutes(r);
+    mapHashMix(r.dependency_hash,++revision);
+    continue;
+   }
    if(it==regions.end() || it->second.input_hash!=h || route_changed || (checked && !proof_current)) {
     SpatialRegion r;r.region=w.region;r.frontier=w.frontier;r.transition=w.stair;r.projection_only=w.projection_only;r.dependency_hash=h;
     // Preserve the next position in the lattice. Revisit a full pass in
     // rotated order, since newly opened space may precede the old cursor.
     if(it!=regions.end()) {
-     r.cursor=it->second.cursor;
+     if(it->second.frontier==w.frontier) {
+      r.cursor=it->second.cursor;
+      r.order=it->second.order;
+     }
      if(proof_current) {
       r.verified_enclosed=it->second.verified_enclosed;r.region.observation_proof=it->second.region.observation_proof;
       r.proof_geometry_digest=it->second.proof_geometry_digest;r.proof_model=it->second.proof_model;
@@ -261,6 +276,25 @@ public:
   for(auto it=regions.begin();it!=regions.end();) {
    if(!alive.count(it->first)){it=regions.erase(it);++revision;}else ++it;
   }
+ }
+ static void invalidateRoutes(SpatialRegion & r) {
+  // Reuse the existing retry mechanism. These are scheduling hints only.
+  for(auto it=r.rejected.begin();it!=r.rejected.end();) {
+   if(it->second!=SpatialOutcome::NoRoute){++it;continue;}
+   auto & a=r.attempts[it->first];
+   a.cell=it->first;
+   if(!a.arrived){a.outcome=SpatialOutcome::Timeout;a.retries=0;}
+   it=r.rejected.erase(it);
+  }
+  for(auto & [cell,a]:r.attempts) {
+   (void)cell;
+   if(!a.arrived && (a.outcome==SpatialOutcome::Ready || a.outcome==SpatialOutcome::Timeout ||
+      a.outcome==SpatialOutcome::NavigationFailed || a.outcome==SpatialOutcome::NoRoute)) {
+    a.outcome=SpatialOutcome::Timeout;a.retries=0;
+   }
+  }
+  r.route_dependency.reset();r.route_height_band.reset();
+  r.spent=0;r.cooldown_until=0;r.round_progress=0;
  }
  static MapDependency dependency(const ResidualRegion & r,const OccupancyGrid2d & grid,double padding) {
   MapDependency d;d.region=r.id;d.min_x=d.min_y=INFINITY;d.max_x=d.max_y=-INFINITY;
