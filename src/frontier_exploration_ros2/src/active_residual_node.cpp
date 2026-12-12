@@ -852,6 +852,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
    return;
   }
   const auto * cause=result.epoch!=random_epoch_?"worker_epoch_changed":spatialVersionFailure(result.evidence,*pair);
+  if(!cause && std::hypot(pose->position.x-result.evidence.start_x,pose->position.y-result.evidence.start_y)>.3)
+   cause="worker_start_moved";
+  if(!cause && active_residual_.rotateSearch(result.region)) {
+   RCLCPP_DEBUG(get_logger(),"Residual cursor preserved region=%lu next=%d",
+    result.region.region.id,result.region.cursor);
+  }
   bool route_changed=false;
   if(!cause && result.region.route_dependency && result.region.route_height_band) {
    const auto & route=*result.region.route_dependency;
@@ -870,8 +876,6 @@ void FrontierExplorerNode::serviceActiveResidual() {
     }else cause="worker_route_geometry_changed";
    }
   }
-  if(!cause && std::hypot(pose->position.x-result.evidence.start_x,pose->position.y-result.evidence.start_y)>.3)
-   cause="worker_start_moved";
   if(cause) {
    RCLCPP_INFO(get_logger(),"Residual worker discarded region=%lu reason=%s selected=%d dependencies=%zu plan=(%lu,%lu) current=(%lu,%lu)",
     result.region.region.id,cause,int(result.selected.has_value()),result.evidence.dependencies.size(),
@@ -893,8 +897,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(current==active_residual_.regions.end())return;
   const bool unchanged=current->second.dependency_hash==result.region.dependency_hash;
   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,
-    "Residual progress region=%lu remaining=%d rejected=%zu attempts=%zu applied=%d",
-    id,result.region.scan_remaining,result.region.rejected.size(),result.region.attempts.size(),
+    "Residual progress region=%lu next=%d remaining=%d rejected=%zu attempts=%zu applied=%d",
+    id,result.region.cursor,result.region.scan_remaining,result.region.rejected.size(),result.region.attempts.size(),
     int(unchanged && !route_changed));
   if(unchanged && !route_changed)active_residual_.apply(std::move(result));
   if(route_changed)RCLCPP_INFO(get_logger(),

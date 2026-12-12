@@ -533,3 +533,19 @@ TEST(ActiveResidual, ChangedRouteKeepsLocalProgressAndRechecksFailedPaths) {
  r.enumerated=true;
  EXPECT_TRUE(r.schedulable(180));EXPECT_FALSE(r.resolved());
 }
+
+TEST(ActiveResidual, LiveMapChangeRotatesOnlyOrderAndNeverTransfersProof) {
+ ActiveResidualBook book;
+ auto & current=book.regions[42];current.region.id=42;current.frontier={1,2};
+ auto old=current;
+ old.order=std::make_shared<const std::vector<int>>(std::vector<int>{2,3,4});
+ old.cursor=2;old.enumerated=true;old.scan_remaining=0;
+ old.attempts[4].outcome=SpatialOutcome::Ready;
+ old.rejected={{3,SpatialOutcome::NoRoute}};
+ ASSERT_TRUE(book.rotateSearch(old));
+ EXPECT_EQ(current.cursor,2);EXPECT_EQ(current.scan_remaining,-1);
+ EXPECT_FALSE(current.enumerated);EXPECT_TRUE(current.rejected.empty());EXPECT_TRUE(current.attempts.empty());
+ current.frontier.push_back(5);EXPECT_FALSE(book.rotateSearch(old));
+ current.frontier=old.frontier;current.region.state="verified_inaccessible";
+ EXPECT_FALSE(book.rotateSearch(old));
+}

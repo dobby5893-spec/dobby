@@ -281,6 +281,19 @@ public:
    if(!alive.count(it->first)){it=regions.erase(it);++revision;}else ++it;
   }
  }
+ // The map changed during a batch. Rotate the next full pass, never
+ // transfer a negative, positive, or completion result to new evidence.
+ bool rotateSearch(const SpatialRegion & previous) {
+  auto it=regions.find(previous.region.id);
+  if(it==regions.end() || !previous.order || previous.order->empty())return false;
+  auto & current=it->second;
+  if(current.frontier!=previous.frontier || current.resolved() ||
+     current.region.state=="provisional_inaccessible" || current.enumerated ||
+     current.scan_remaining>=0 || current.ingress_review || previous.ingress_review)return false;
+  current.order=previous.order;
+  current.cursor=previous.cursor;
+  return true;
+ }
  static void invalidateRoutes(SpatialRegion & r) {
   // Reuse the existing retry mechanism. These are scheduling hints only.
   for(auto it=r.rejected.begin();it!=r.rejected.end();) {
