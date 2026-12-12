@@ -1,3 +1,4 @@
+#include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/floor_inventory.hpp"
 #include "go2_multifloor_exploration/floor_slice.hpp"
 #include <future>
@@ -59,6 +60,31 @@ int main(int argc,char **argv)
   std::cout<<"tasks="<<inventory.layout.work.size()<<" complete="<<inventory.layout.complete
     <<" projection_complete="<<inventory.layout.projection_complete<<" heartbeat_ticks="<<ticks
     <<" max_gap_ms="<<maximum_gap_ms<<"\n";
+  if(std::getenv("REPLAY_STANCES")) {
+    // Fixed synthetic mount for comparable scheduling benchmarks, not a live TF.
+    VisibilitySensor sensor;sensor.z=.35;
+    config.snap_radius=.15;config.infer_flat_support=true;
+    config.clearance_margin=.04;config.narrow_clearance_margin=.01;
+    const ResidualPose body{start.first,start.second,z+config.support_reference_height,0.};
+    ActiveResidualBook book;
+    book.sync(inventory.layout,pair,boundary,.15,.6);
+    unsigned batches=0,selected=0,rejected=0;
+    const auto begin=Clock::now();
+    for(auto & [id,region]:book.regions) {
+      if(!region.schedulable(180.))continue;
+      for(int round=0;round<2 && region.schedulable(180.);++round) {
+        auto plan=planSpatialRegion(pair,region,body,config,sensor,boundary,.15,5.,4,4,1);
+        ++batches;selected+=bool(plan.selected);
+        region=std::move(plan.region);
+        if(plan.selected)break;
+      }
+      rejected+=region.rejected.size();
+      std::cout<<"region="<<id<<" entrances="<<region.frontier.size()<<" rejected="<<region.rejected.size()
+        <<" remaining="<<region.scan_remaining<<" attempts="<<region.attempts.size()<<"\n";
+    }
+    std::cout<<"batches="<<batches<<" selected="<<selected<<" rejected="<<rejected
+      <<" elapsed="<<std::chrono::duration<double>(Clock::now()-begin).count()<<std::endl;
+  }
   const bool match=argc==5 || inventory.layout.work.size()==std::stoul(argv[5]);
   auto next=pair;
   ++next.version.octomap_generation;
