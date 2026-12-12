@@ -69,6 +69,10 @@ inline const char * spatialOutcomeName(SpatialOutcome s) {
  }
 }
 struct SpatialAttempt {
+ bool needsRetry(unsigned limit)const {
+  return !arrived && ((outcome==SpatialOutcome::Timeout && retries<limit) ||
+                      (outcome==SpatialOutcome::NoRoute && retries==0));
+ }
  int cell{-1};ResidualPose pose;SpatialOutcome outcome{SpatialOutcome::Timeout};
  std::vector<int> visible_cells;unsigned retries{0};uint64_t coverage_hash{0};size_t visible_count{0};
  uint64_t observed_geometry{0};
@@ -113,7 +117,7 @@ struct SpatialRegion {
   if(resolved() || region.state=="provisional_inaccessible" || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
-  for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || (a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retry_limit))return true;
+  for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.needsRetry(retry_limit))return true;
   return false;
  }
  std::string classification(double budget)const {
@@ -283,14 +287,14 @@ public:
    if(it->second!=SpatialOutcome::NoRoute){++it;continue;}
    auto & a=r.attempts[it->first];
    a.cell=it->first;
-   if(!a.arrived){a.outcome=SpatialOutcome::Timeout;a.retries=0;}
+   if(!a.arrived){a.outcome=SpatialOutcome::NoRoute;a.retries=0;}
    it=r.rejected.erase(it);
   }
   for(auto & [cell,a]:r.attempts) {
    (void)cell;
    if(!a.arrived && (a.outcome==SpatialOutcome::Ready || a.outcome==SpatialOutcome::Timeout ||
       a.outcome==SpatialOutcome::NavigationFailed || a.outcome==SpatialOutcome::NoRoute)) {
-    a.outcome=SpatialOutcome::Timeout;a.retries=0;
+    a.outcome=SpatialOutcome::NoRoute;a.retries=0;
    }
   }
   r.route_dependency.reset();r.route_height_band.reset();

@@ -528,7 +528,8 @@ TEST(ActiveResidual, ChangedRouteKeepsLocalProgressAndRechecksFailedPaths) {
  EXPECT_EQ(r.scan_remaining,9);EXPECT_EQ(r.cursor,17);
  ASSERT_EQ(r.rejected.size(),1u);EXPECT_EQ(r.rejected.front().first,6);
  EXPECT_EQ(r.attempts.at(8).outcome,SpatialOutcome::ObservedNoGain);
- EXPECT_NE(r.attempts.at(9).outcome,SpatialOutcome::Ready);
+ EXPECT_EQ(r.attempts.at(9).outcome,SpatialOutcome::NoRoute);
+ EXPECT_TRUE(r.attempts.at(9).needsRetry(4));
  r.enumerated=true;
  EXPECT_TRUE(r.schedulable(180));EXPECT_FALSE(r.resolved());
 }

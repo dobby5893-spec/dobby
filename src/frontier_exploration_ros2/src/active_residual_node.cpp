@@ -880,7 +880,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
    return;
   }
   auto id=result.region.region.id;const auto evidence=result.evidence;const auto selected=result.selected;
-  bool timed=!result.complete_input;for(const auto & a:result.region.attempts)timed|=a.second.outcome==SpatialOutcome::Timeout;
+  // Historical retries must not keep inflating a new worker's time budget.
+  const bool timed=!result.complete_input || result.elapsed>=residual_audit_budget_;
   residual_audit_budget_=timed?std::min(60.,residual_audit_budget_*2):5.;
   const auto & rejected=result.rejection;
   RCLCPP_INFO(get_logger(),

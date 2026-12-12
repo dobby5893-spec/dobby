@@ -285,7 +285,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        return observationCoversCandidate(pair,visit,option,config.support_probe_depth,
            std::max({.8,config.body_height,sensor.z}));
      });
-     if(equivalent){out.region.attempts.erase(cell);return false;}
+     // A covered direction does not rule out a different ray at this XY.
+     if(equivalent)continue;
      // Nearby observations can see different voxels around an occluder.
      // Suppress another attempt only after comparing the actual coverage.
      const auto redundant=!option.ingress_review && std::any_of(out.region.attempts.begin(),out.region.attempts.end(),
@@ -300,7 +301,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
            observationCoversCandidate(pair,visit,option,config.support_probe_depth,
              std::max({.8,config.body_height,sensor.z})));
        });
-     if(redundant)return false;
+     if(redundant)continue;
      option.region_bounds=region_box;
      auto route_config=config;route_config.search_deadline=std::min(deadline,Clock::now()+
        std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(std::min(4.,std::max(.5,budget/10.)))));
@@ -367,7 +368,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     // Drain already validated options before allocating another candidate batch.
    } else if(out.region.enumerated) {
     std::vector<int> retry;
-    for(const auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Timeout && !a.second.arrived && a.second.retries<retries)retry.push_back(a.first);
+    for(const auto & a:out.region.attempts)if(a.second.needsRetry(retries))retry.push_back(a.first);
     for(int cell:retry){if(tested++>=batch)break;evaluate(cell,out.region.attempts[cell].retries+1);}
    } else {
     if(!out.region.order) {
@@ -420,11 +421,12 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     const auto & order=*out.region.order;
     const int count=static_cast<int>(order.size());
     if(out.region.scan_remaining<0)out.region.scan_remaining=count;
-    const auto slice=Clock::now()+std::chrono::milliseconds(120);
+    const auto slice=Clock::now()+std::chrono::milliseconds(100);
     while(out.region.scan_remaining>0) {
-     // Amortize cheap rejections without raising retry limits or delaying a
+     // Yield after expensive route checks. Amortize cheap rejections without delaying a
      // selected goal. Review jobs retain their explicit sample budget.
-     if(tested>=batch && (out.selected || out.region.ingress_review || Clock::now()>=slice))break;
+     if(tested && (Clock::now()>=slice || out.route_ms>0.) && !out.region.ingress_review && !out.selected)break;
+     if(tested>=batch && (out.selected || out.region.ingress_review))break;
      budgetCheck(deadline);const int cell=order[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
      auto xy=grid.mapToWorld(cell%width,cell/width);
