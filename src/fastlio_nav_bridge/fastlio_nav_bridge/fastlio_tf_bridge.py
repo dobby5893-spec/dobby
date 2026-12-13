@@ -59,7 +59,52 @@ def interpolate_world_pose(history, stamp_ns):
     sign = 1 if sum(x*y for x,y in zip(a[1],b[1])) >= 0 else -1
     q = [(1-fraction)*x+fraction*sign*y for x,y in zip(a[1],b[1])]
     norm = math.sqrt(sum(v*v for v in q))
+    if not math.isfinite(norm) or norm < 1e-9:
+        return None
     return (tuple((1-fraction)*x+fraction*y for x,y in zip(a[0],b[0])), tuple(v/norm for v in q))
+
+
+def level_rotation(mapped_body, world_body):
+    """Minimal rotation from the measured world vertical in camera_init to map Z."""
+    # Both poses refer to the same body at the same scan timestamp. Discard
+    # translation and heading. Never force a ramp or the robot itself level.
+    for q in (mapped_body, world_body):
+        if not math.isclose(math.hypot(*q), 1., abs_tol=.001):
+            raise ValueError('Invalid attitude for vertical alignment')
+    x, y, z, w = world_body
+    up_body = rotate_vector((-x, -y, -z, w), (0., 0., 1.))
+    ux, uy, uz = rotate_vector(mapped_body, up_body)
+    if uz <= 0.:
+        raise ValueError('Inconsistent world and mapping verticals')
+    rotation = (uy, -ux, 0., math.hypot(ux, uy, uz)+uz)
+    norm = math.hypot(*rotation)
+    return tuple(v/norm for v in rotation)
+
+
+class FreshAlignment:
+    """Collect a contiguous window of stable scan-time verticals before fusion."""
+
+    def __init__(self):
+        self.gate = StableAlignment(minimum_age=4., window=2., angle=.005)
+
+    def add(self, stamp, mapped_body, world_body):
+        samples = self.gate.samples
+        if samples and stamp <= samples[-1][0]:
+            return None
+        if samples and stamp-samples[-1][0] > .5:
+            samples.clear()
+        try:
+            rotation = level_rotation(mapped_body, world_body)
+        except ValueError:
+            samples.clear()
+            return None
+        origin = (0., 0., 0.)
+        if not self.gate.add(stamp, (origin, rotation)) or len(samples) < 10:
+            return None
+        # Shortest-arc quaternions all have positive w.
+        total = tuple(sum(t[1][axis] for _, t in samples) for axis in range(4))
+        norm = math.hypot(*total)
+        return origin, tuple(v/norm for v in total)
 
 
 def yaw_from_quaternion(quaternion):
@@ -124,16 +169,14 @@ class FastLioTfBridge(Node):
         self.world_history = deque(maxlen=3000)
         resume_path = self.declare_parameter('resume_state', '').value
         self.resume = json.loads(Path(resume_path).read_text()) if resume_path else None
-        self.alignment_gate = StableAlignment()
+        self.alignment_gate = StableAlignment() if self.resume else FreshAlignment()
         self.last_alignment_log = -1e9
         self.alignment_publisher = self.create_publisher(Header, '/fastlio/map_alignment_ready',
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.map_anchor = None if self.resume else ((0., 0., 0.), (0., 0., 0., 1.))
+        self.map_anchor = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
-        if self.map_anchor is not None:
-            self.publish_map_anchor()
         self.retry_timer = self.create_timer(0.01, self.retry_pending, clock=rclpy.clock.Clock())
 
         self.local_odom_subscription = self.create_subscription(
@@ -270,18 +313,28 @@ class FastLioTfBridge(Node):
             aligned = interpolate_world_pose(self.world_history, ns(message))
             if aligned is None:
                 return False
-            world_to_map = compose_transform(self.resume['map_body'], inverse_transform(self.resume['world_body']))
-            desired = compose_transform(world_to_map, aligned)
-            candidate = compose_transform(desired, inverse_transform(pose_transform(message.pose.pose)))
-            if not self.alignment_gate.add(ns(message)*1e-9, candidate):
-                seconds = ns(message)*1e-9
+            seconds = ns(message)*1e-9
+            mapped = pose_transform(message.pose.pose)
+            if self.resume:
+                # Stored voxels, poses and session evidence already share this frame.
+                world_to_map = compose_transform(
+                    self.resume['map_body'], inverse_transform(self.resume['world_body']))
+                candidate = compose_transform(compose_transform(world_to_map, aligned),
+                                              inverse_transform(mapped))
+                anchor = candidate if self.alignment_gate.add(seconds, candidate) else None
+            else:
+                anchor = self.alignment_gate.add(seconds, mapped[1], aligned[1])
+            if anchor is None:
                 if seconds-self.last_alignment_log > 5.0:
-                    self.get_logger().info('Resume initialization: age=%.1fs; waiting for stable alignment before map fusion' % (seconds-self.alignment_gate.first))
+                    self.get_logger().info('Waiting for stable alignment before map fusion')
                     self.last_alignment_log = seconds
-                return True  # Consume warmup scans without publishing a map transform.
-            self.map_anchor = candidate
+                return True
+            self.map_anchor = anchor
             self.publish_map_anchor()
-            self.get_logger().info('Restored map alignment from checkpoint and current simulation spawn')
+            if self.resume:
+                self.get_logger().info('Restored map alignment from checkpoint and current simulation spawn')
+            else:
+                self.get_logger().info('Fresh map leveled before fusion: rotation=%s' % (anchor[1],))
         foot_to_body = ((stance.translation.x, stance.translation.y, stance.translation.z),
                         (stance.rotation.x, stance.rotation.y, stance.rotation.z, stance.rotation.w))
         map_body = compose_transform(self.map_anchor, pose_transform(message.pose.pose))
