@@ -60,6 +60,9 @@ def generate_launch_description():
                 # pose search. A 10 cm voxel can consume a 5 cm clearance.
                 'resolution': 0.05,
                 'sensor_model.max_range': 8.0,
+                # Retain oblique wall returns while keeping negative ray evidence.
+                'sensor_model.hit': 0.90,
+                'sensor_model.miss': 0.47,
                 'point_cloud_min_z': -0.5,
                 'point_cloud_max_z': 6.0,
                 'occupancy_min_z': 0.20,
