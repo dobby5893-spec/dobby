@@ -45,7 +45,9 @@ int main(int argc,char **argv)
     detection.clearance_margin=.01;detection.snap_radius=.15;detection.infer_flat_support=true;
     const SurfacePoint feet{start.first,start.second,std::stod(argv[5]),std::stod(argv[6])};
     const auto scan=detectStairs(*tree,detection,feet,StairOptions{});
-    const auto mask=transitionFootprint(*tree,scan.candidates,data.width,data.height,
+    std::vector<StairCandidate> entries;
+    mergeStairEntries(entries,scan.candidates);
+    const auto mask=transitionFootprint(*tree,entries,data.width,data.height,
       data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max());
     if(scan.timed_out || !mask.complete)return 6;
     hint=*floor;hint->data=mask.cells;
@@ -79,7 +81,60 @@ int main(int argc,char **argv)
   if(hint) {
     // A single frozen source has neither independent generations nor
     // post-arrival review scans. Do not manufacture durable certificates.
+    const auto ingress=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&*hint);
+    if(!ingress.complete)return 7;
+    size_t lower=0,ordinary=0,cut=0;
+    for(size_t i=0;i<floor->data.size();++i)if(floor->data[i]<0) {
+      if(hint->data[i]==100) {
+        lower+=ingress.nominal_possible[i];
+        ordinary+=!ingress.ordinary_possible.empty() && ingress.ordinary_possible[i];
+      }
+      cut+=!ingress.behind_stairs.empty() && ingress.behind_stairs[i] && hint->data[i]!=100;
+    }
+    const auto t=Clock::now();
+    const auto local=runtimeInventoryGeometry(pair,start,model,boundary,.15);
+    const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+    std::cout<<"mask_lower="<<lower<<" mask_ordinary="<<ordinary<<" beyond_cut="<<cut
+      <<" full="<<floorInventoryGeometry(pair,model)<<" local="<<local
+      <<" local_ms="<<elapsed<<" floor="<<floorDigest(*floor)<<" hint="<<floorDigest(*hint)
+      <<" seed="<<sx<<","<<sy<<" origin="<<start.first<<","<<start.second<<"\n";
     auto layout=inventory.layout;
+    if(std::getenv("REPLAY_CACHE")) {
+      for(const auto & [key,closed]:inventory.refinements)
+        std::cout<<"crop_key="<<key<<" closed="<<closed<<"\n";
+      // Positive control: perturb one remote overhead voxel above observed
+      // open floor. Pick the column from the floor, never a scene coordinate.
+      const int pad=2+std::ceil((model.radius+std::abs(model.offset)+
+        2*tree->getResolution())/data.resolution);
+      bool found=false;
+      for(int y=pad;y+pad<int(data.height) && !found;++y)
+        for(int x=pad;x+pad<int(data.width) && !found;++x) {
+          const auto xy=grid.mapToWorld(x,y);
+          if(!is_inside_exploration_boundary(xy,boundary,.15))continue;
+          bool clear=true;
+          for(int dy=-pad;dy<=pad && clear;++dy)for(int dx=-pad;dx<=pad;++dx)
+            if(grid.getCost(x+dx,y+dy)!=0){clear=false;break;}
+          if(!clear)continue;
+          const auto noise=std::make_shared<octomap::OcTree>(*tree);
+          const octomap::point3d point(xy.first,xy.second,z+model.height+2*config.snap_vertical_range);
+          const auto prior=noise->search(point);
+          noise->setNodeValue(point,prior && noise->isNodeOccupied(prior)?-2.f:2.f);
+          auto newer=pair;newer.tree=noise;
+          ++newer.version.octomap_generation;
+          newer.version.source_digest=wholeOctomapDigest(*noise);
+          auto entry=inventory;
+          entry.runtime_version=entry.source;
+          entry.key=floorInventoryGeometry(pair,model);
+          entry.runtime_key=local;
+          const auto full=floorInventoryGeometry(newer,model);
+          const auto next_local=runtimeInventoryGeometry(newer,start,model,boundary,.15);
+          auto binding=inventoryUse(entry,newer,model,start,entry.epoch,full,next_local);
+          std::cout<<"control_full_hit="<<(entry.key==full)
+            <<" control_runtime_hit="<<(binding!=InventoryUse::Miss)
+            <<" control_audit="<<(binding==InventoryUse::Exact)<<"\n";
+          found=true;
+        }
+    }
     unsigned waiting=0,waiting_cells=0,other=0,other_cells=0,marked=0;
     for(auto & w:layout.work) {
       if(w.projection_only)continue;
@@ -101,6 +156,8 @@ int main(int argc,char **argv)
     auto audit=book.audit(180.,start,model);
     audit.complete=layout.complete && layout.projection_complete;
     if(audit.transition>0.)audit.transition_hash=floorDigest(*hint);
+    double unverified_area=0.;
+    for(const auto & r:audit.regions)if(r.state=="unverified")unverified_area+=r.area;
     auto count=std::count_if(audit.regions.begin(),audit.regions.end(),
       [](const auto & r){return r.state=="unverified";});
     for(const auto & r:audit.regions)if(r.state!="unverified" && r.state!="transition") {
@@ -110,7 +167,7 @@ int main(int argc,char **argv)
     }
     std::cout<<"raw_area="<<audit.remaining<<" masked_unknown="<<marked
       <<" transition_area="<<audit.transition<<" pending_area="<<audit.pending
-      <<" unverified="<<count<<" pending_witness="<<waiting<<" witness_cells="<<waiting_cells
+      <<" unverified_area="<<unverified_area<<" unverified="<<count<<" pending_witness="<<waiting<<" witness_cells="<<waiting_cells
       <<" other="<<other<<" other_cells="<<other_cells<<" projection="<<audit.projection_pending
       <<" audit_handoff="<<audit.handoff()<<"\n";
   }
