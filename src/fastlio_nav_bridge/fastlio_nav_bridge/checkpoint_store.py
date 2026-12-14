@@ -20,7 +20,7 @@ def world_fingerprint(path):
 
 
 def full_octomap_file(data, resolution):
-    """OcTree full format: float log odds + child mask, recursively, per node."""
+    """Octree full format: float log odds + child mask, recursively, per node."""
     if sys.byteorder != 'little' or not math.isfinite(resolution) or resolution <= 0:
         raise ValueError('Unsupported OctoMap platform/resolution')
     if not data or len(data) % 5:
@@ -71,7 +71,7 @@ def save_checkpoint(root, state, files):
     manifest = dict(state, schema=1,
                     files={k: digest(v) for k, v in files.items()})
     _write(staging / 'state.json', json.dumps(manifest, allow_nan=False,
-                                             indent=2).encode())
+                                              indent=2).encode())
     _sync_dir(staging)
     os.replace(staging, root / name)
     _sync_dir(root)

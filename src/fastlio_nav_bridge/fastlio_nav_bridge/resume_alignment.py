@@ -16,11 +16,14 @@ class StableAlignment:
         if self.first is None:
             self.first = stamp
         self.samples.append((stamp, transform))
-        while len(self.samples)>1 and self.samples[1][0] <= stamp-self.window:
+        while len(self.samples) > 1 and self.samples[1][0] <= stamp-self.window:
             self.samples.popleft()
         if stamp-self.first < self.minimum_age or stamp-self.samples[0][0] < self.window:
             return False
         p, q = transform
-        return all(math.dist(p, previous[0]) <= self.distance and
-                   2*math.acos(min(1.,abs(sum(a*b for a,b in zip(q,previous[1]))))) <= self.angle
-                   for _,previous in self.samples)
+        return all(
+            math.dist(p, previous[0]) <= self.distance
+            and 2 * math.acos(min(1.0, abs(sum(a * b for a, b in zip(q, previous[1])))))
+            <= self.angle
+            for _, previous in self.samples
+        )

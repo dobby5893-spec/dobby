@@ -33,7 +33,11 @@ def generate_launch_description():
             package='fastlio_nav_bridge',
             executable='fastlio_tf_bridge',
             name='fastlio_tf_bridge',
-            parameters=[{'use_sim_time': True, 'resume_state': ParameterValue(LaunchConfiguration('resume_state'), value_type=str)}],
+            parameters=[{
+                'use_sim_time': True,
+                'resume_state': ParameterValue(
+                    LaunchConfiguration('resume_state'), value_type=str),
+            }],
             output='screen',
         ),
         Node(
@@ -54,7 +58,8 @@ def generate_launch_description():
             parameters=[{
                 'use_sim_time': True,
                 'frame_id': 'map',
-                'octomap_path': ParameterValue(LaunchConfiguration('octomap_path'), value_type=str),
+                'octomap_path': ParameterValue(
+                    LaunchConfiguration('octomap_path'), value_type=str),
                 'base_frame_id': 'body',
                 # Preserve doorway gaps in the obstacle map as well as the
                 # pose search. A 10 cm voxel can consume a 5 cm clearance.

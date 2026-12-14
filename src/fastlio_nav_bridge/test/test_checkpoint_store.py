@@ -1,4 +1,3 @@
-import json
 import struct
 
 import pytest
@@ -8,8 +7,8 @@ from fastlio_nav_bridge.checkpoint_store import (
 
 
 def state(world='world-a'):
-    return dict(world_sha256=world, map_body=[[1.,2.,.2],[0.,0.,0.,1.]],
-                world_body=[[1.,2.,.2],[0.,0.,0.,1.]])
+    return dict(world_sha256=world, map_body=[[1., 2., .2], [0., 0., 0., 1.]],
+                world_body=[[1., 2., .2], [0., 0., 0., 1.]])
 
 
 def test_full_map_preserves_free_probability_and_tree_structure():
@@ -27,7 +26,7 @@ def test_restart_loads_last_committed_generation_and_rejects_wrong_world(tmp_pat
     directory = save_checkpoint(tmp_path, state(), {'map.ot': b'fullmap'})
     loaded, metadata = load_checkpoint(tmp_path, 'world-a')
     assert loaded == directory
-    assert metadata['map_body'][0] == [1.,2.,.2]
+    assert metadata['map_body'][0] == [1., 2., .2]
     with pytest.raises(ValueError, match='different world'):
         load_checkpoint(tmp_path, 'world-b')
 
@@ -49,7 +48,7 @@ def test_retention_is_bounded_and_keeps_two_rollback_copies(tmp_path):
 
 def test_invalid_pose_and_traversal_are_rejected(tmp_path):
     bad = state()
-    bad['map_body'][1] = [0,0,0,0]
+    bad['map_body'][1] = [0, 0, 0, 0]
     save_checkpoint(tmp_path, bad, {'map.ot': b'bad'})
     with pytest.raises(ValueError, match='quaternion'):
         load_checkpoint(tmp_path)

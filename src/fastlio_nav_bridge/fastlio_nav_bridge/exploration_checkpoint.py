@@ -22,7 +22,10 @@ from frontier_exploration_ros2.msg import FloorSession
 from frontier_exploration_ros2.srv import ControlExploration
 
 from .checkpoint_store import (
-    collect_ingress_witnesses, full_octomap_file, load_checkpoint, save_checkpoint, world_fingerprint,
+    collect_ingress_witnesses,
+    full_octomap_file,
+    save_checkpoint,
+    world_fingerprint,
 )
 from .fastlio_tf_bridge import pose_transform, compose_transform, inverse_transform, rotate_vector
 
@@ -39,11 +42,13 @@ def transform_tuple(transform):
 class ExplorationCheckpoint(Node):
     def __init__(self):
         super().__init__('exploration_checkpoint')
-        self.root = Path(self.declare_parameter('checkpoint_dir', '/home/dobby/scan/checkpoints/current').value)
+        self.root = Path(self.declare_parameter('checkpoint_dir',
+                         '/home/dobby/scan/checkpoints/current').value)
         self.root.mkdir(parents=True, exist_ok=True)
         self.lock = (self.root / '.writer.lock').open('a')
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.world = self.declare_parameter('world', '/home/dobby/scan/worlds/research_two_floor.world').value
+        self.world = self.declare_parameter(
+            'world', '/home/dobby/scan/worlds/research_two_floor.world').value
         self.fingerprint = world_fingerprint(self.world)
         self.resume_path = self.declare_parameter('resume_state', '').value
         self.managed = self.declare_parameter('managed_floor_sessions', False).value
@@ -67,10 +72,12 @@ class ExplorationCheckpoint(Node):
         self.listener = TransformListener(self.tf, self)
         durable = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(Octomap, '/octomap_full', self.on_map, durable)
-        self.create_subscription(Odometry, '/odom/ground_truth', self.odom.append, qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/odom/ground_truth',
+                                 self.odom.append, qos_profile_sensor_data)
         self.create_subscription(String, '/multifloor/checkpoint_state', self.on_floor, durable)
         self.create_subscription(PointCloud2, '/Laser_map', self.on_cloud, durable)
-        self.history_publisher = self.create_publisher(PointCloud2, '/checkpoint/previous_cloud_map', durable)
+        self.history_publisher = self.create_publisher(
+            PointCloud2, '/checkpoint/previous_cloud_map', durable)
         self.status = self.create_publisher(String, '/exploration_checkpoint/status', durable)
         self.create_service(Trigger, '/exploration_checkpoint/save', self.manual_save)
         if self.managed:
@@ -123,10 +130,11 @@ class ExplorationCheckpoint(Node):
             raise ValueError('World odometry is not synchronized with map')
         a, b = pose_transform(before.pose.pose), pose_transform(after.pose.pose)
         fraction = (target-t0)/(t1-t0) if t1 != t0 else 0.0
-        sign = 1 if sum(x*y for x,y in zip(a[1],b[1])) >= 0 else -1
-        q = [(1-fraction)*x+fraction*sign*y for x,y in zip(a[1],b[1])]
+        sign = 1 if sum(x*y for x, y in zip(a[1], b[1])) >= 0 else -1
+        q = [(1-fraction)*x+fraction*sign*y for x, y in zip(a[1], b[1])]
         norm = math.sqrt(sum(x*x for x in q))
-        return (tuple((1-fraction)*x+fraction*y for x,y in zip(a[0],b[0])), tuple(x/norm for x in q))
+        return (tuple((1-fraction)*x+fraction*y for x,
+                y in zip(a[0], b[0])), tuple(x/norm for x in q))
 
     def snapshot(self):
         if self.resume and not self.resume_validated:
@@ -139,51 +147,90 @@ class ExplorationCheckpoint(Node):
         if not -0.1 <= age <= 2.0:
             raise ValueError('Map is not fresh')
         world = self.aligned_world_pose(self.map.header.stamp)
-        old = next((m for m in reversed(self.odom)
-                    if stamp_ns(m.header.stamp) <= stamp_ns(self.map.header.stamp)-500000000), None)
+        old = next(
+            (
+                m
+                for m in reversed(self.odom)
+                if stamp_ns(m.header.stamp) <= stamp_ns(self.map.header.stamp) - 500000000
+            ),
+            None,
+        )
         if old is None:
             raise ValueError('Waiting for stationary history')
         previous = pose_transform(old.pose.pose)
-        if math.dist(world[0], previous[0]) > 0.025 or abs(sum(x*y for x,y in zip(world[1],previous[1]))) < 0.999:
+        if (
+            math.dist(world[0], previous[0]) > 0.025
+            or abs(sum(x * y for x, y in zip(world[1], previous[1]))) < 0.999
+        ):
             raise ValueError('Checkpoint deferred until robot stands still')
         # A tilted robot on stairs is not a safe Gazebo spawn checkpoint.
         if abs(rotate_vector(world[1], (0, 0, 1))[2]) < math.cos(0.12):
             raise ValueError('Checkpoint deferred on inclined terrain')
         stamp = Time.from_msg(self.map.header.stamp)
         body = transform_tuple(self.tf.lookup_transform('map', 'base_link', stamp).transform)
-        feet = transform_tuple(self.tf.lookup_transform('map', 'base_footprint', stamp).transform)
-        state = dict(world=self.world, world_sha256=self.fingerprint, map_body=body,
-                     world_body=world, map_feet=feet, floor=self.floor,
-                     resolution=self.map.resolution, node_count=len(self.map.data)//5, saved_unix=time.time(),
-                     original_sim_stamp=[self.map.header.stamp.sec, self.map.header.stamp.nanosec])
+        feet = transform_tuple(
+            self.tf.lookup_transform('map', 'base_footprint', stamp).transform
+        )
+        state = dict(
+            world=self.world,
+            world_sha256=self.fingerprint,
+            map_body=body,
+            world_body=world,
+            map_feet=feet,
+            floor=self.floor,
+            resolution=self.map.resolution,
+            node_count=len(self.map.data) // 5,
+            saved_unix=time.time(),
+            original_sim_stamp=[self.map.header.stamp.sec, self.map.header.stamp.nanosec],
+        )
         raw = np.asarray(self.map.data, dtype=np.int8).tobytes()
         files = {'map.ot': full_octomap_file(raw, self.map.resolution)}
         if self.cloud is not None:
             import copy
             cloud = copy.deepcopy(self.cloud)
-            anchor = transform_tuple(self.tf.lookup_transform('map', cloud.header.frame_id, Time()).transform)
+            anchor = transform_tuple(self.tf.lookup_transform(
+                'map', cloud.header.frame_id, Time()).transform)
             # PCL cloud fields can include padding; preserve layout and other fields.
-            fields = {f.name:f.offset for f in cloud.fields}
+            fields = {f.name: f.offset for f in cloud.fields}
             data = bytearray(cloud.data)
-            xyz = [np.ndarray((cloud.height, cloud.width), dtype='<f4', buffer=data,
-                              offset=fields[k], strides=(cloud.row_step, cloud.point_step)) for k in ('x','y','z')]
+            xyz = [
+                np.ndarray(
+                    (cloud.height, cloud.width),
+                    dtype='<f4',
+                    buffer=data,
+                    offset=fields[k],
+                    strides=(cloud.row_step, cloud.point_step),
+                )
+                for k in ('x', 'y', 'z')
+            ]
             q = anchor[1]
-            rotation = np.array([rotate_vector(q, axis) for axis in ((1,0,0),(0,1,0),(0,0,1))]).T
-            points = np.stack(xyz,axis=-1) @ rotation.T + np.array(anchor[0])
+            rotation = np.array([rotate_vector(q, axis)
+                                for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]).T
+            points = np.stack(xyz, axis=-1) @ rotation.T + np.array(anchor[0])
             for index in range(3):
-                xyz[index][:] = points[...,index]
+                xyz[index][:] = points[..., index]
             cloud.data = bytes(data)
             cloud.header.frame_id = 'map'
-            if self.previous_cloud is not None and self.previous_cloud.point_step == cloud.point_step:
+            if (
+                self.previous_cloud is not None
+                and self.previous_cloud.point_step == cloud.point_step
+            ):
                 previous = self.previous_cloud
                 # Display history is bounded independently of the exact navigation map.
+
                 def rows(message):
-                    return b''.join(bytes(message.data)[row*message.row_step:row*message.row_step+message.width*message.point_step]
-                                    for row in range(message.height))
+                    return b''.join(
+                        bytes(message.data)[
+                            row * message.row_step:row * message.row_step
+                            + message.width * message.point_step
+                        ]
+                        for row in range(message.height)
+                    )
+
                 combined = rows(previous) + rows(cloud)
                 points = np.frombuffer(combined, dtype=np.dtype('V%d' % cloud.point_step))
                 if len(points) > 500000:
-                    points = points[np.linspace(0,len(points)-1,500000,dtype=np.int64)]
+                    points = points[np.linspace(0, len(points)-1, 500000, dtype=np.int64)]
                 cloud.height, cloud.width = 1, len(points)
                 cloud.row_step = cloud.width*cloud.point_step
                 cloud.data = points.tobytes()
@@ -236,12 +283,19 @@ class ExplorationCheckpoint(Node):
                     # Verify current mapping frame against the independent Gazebo spawn.
                     actual_world = pose_transform(self.odom[-1].pose.pose)
                     if math.dist(actual_world[0], self.resume['world_body'][0]) > 0.2:
-                        raise ValueError('Simulation did not spawn at saved position; exploration remains stopped')
-                    world_to_map = compose_transform(saved, inverse_transform(self.resume['world_body']))
-                    expected = compose_transform(world_to_map, pose_transform(self.odom[-1].pose.pose))
-                    angle = 2*math.acos(min(1., abs(sum(a*b for a,b in zip(current[1],expected[1])))))
+                        raise ValueError(
+                            'Simulation did not spawn at saved position;'
+                            ' exploration remains stopped'
+                        )
+                    world_to_map = compose_transform(
+                        saved, inverse_transform(self.resume['world_body']))
+                    expected = compose_transform(
+                        world_to_map, pose_transform(self.odom[-1].pose.pose))
+                    angle = 2 * \
+                        math.acos(min(1., abs(sum(a*b for a, b in zip(current[1], expected[1])))))
                     if math.dist(current[0], expected[0]) > 0.12 or angle > 0.12:
-                        raise ValueError('Resume alignment error exceeds 12 cm; exploration remains stopped')
+                        raise ValueError(
+                            'Resume alignment error exceeds 12 cm; exploration remains stopped')
                 if self.recovery_ready_since is None:
                     self.recovery_ready_since = now
                 if now-self.recovery_ready_since >= 3.0 and self.pending is None:
@@ -258,7 +312,11 @@ class ExplorationCheckpoint(Node):
                     reply = self.pending.result()
                     self.started = bool(reply.accepted)
                     self.pending = None
-                    self.state_message('exploration started' if self.started else 'start rejected: ' + reply.message)
+                    self.state_message(
+                        'exploration started'
+                        if self.started
+                        else 'start rejected: ' + reply.message
+                    )
             except Exception as error:
                 self.recovery_ready_since = None
                 if now-self.last_log > 15:

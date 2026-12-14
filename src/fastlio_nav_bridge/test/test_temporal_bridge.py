@@ -14,10 +14,11 @@ def test_delayed_lidar_uses_matching_odom_instead_of_latest_pose():
     message.pose.pose.position.z = .2
     message.pose.pose.orientation.w = 1.
     node.world_history = deque([message])
-    node.map_anchor = ((0.,0.,0.),(0.,0.,0.,1.))
+    node.map_anchor = ((0., 0., 0.), (0., 0., 0., 1.))
     node.latest_local_odom = message
-    node.latest_local_foot = ((99.,0.,0.),(0.,0.,0.,1.))
+    node.latest_local_foot = ((99., 0., 0.), (0., 0., 0., 1.))
     transforms = []
+
     def lookup(parent, child, stamp):
         assert stamp.nanoseconds == 10000000000
         result = TransformStamped()
@@ -37,11 +38,14 @@ def test_delayed_lidar_uses_matching_odom_instead_of_latest_pose():
 
 def test_resume_interpolates_ten_hz_odometry_with_a_32_ms_scan_offset():
     from fastlio_nav_bridge.fastlio_tf_bridge import interpolate_world_pose
-    messages=[]
-    for nanosecond, x in ((0, 1.0),(100000000, 2.0)):
-        message=Odometry();message.header.stamp.sec=10;message.header.stamp.nanosec=nanosecond
-        message.pose.pose.position.x=x;message.pose.pose.orientation.w=1.
+    messages = []
+    for nanosecond, x in ((0, 1.0), (100000000, 2.0)):
+        message = Odometry()
+        message.header.stamp.sec = 10
+        message.header.stamp.nanosec = nanosecond
+        message.pose.pose.position.x = x
+        message.pose.pose.orientation.w = 1.
         messages.append(message)
-    pose=interpolate_world_pose(messages,10032000000)
-    assert abs(pose[0][0]-1.32)<1e-10
-    assert interpolate_world_pose(messages,10101000000) is None
+    pose = interpolate_world_pose(messages, 10032000000)
+    assert abs(pose[0][0]-1.32) < 1e-10
+    assert interpolate_world_pose(messages, 10101000000) is None

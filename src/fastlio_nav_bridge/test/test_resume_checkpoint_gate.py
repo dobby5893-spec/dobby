@@ -1,14 +1,14 @@
 from types import SimpleNamespace
 from collections import deque
 from unittest.mock import Mock
-import struct
 import pytest
 from fastlio_nav_bridge.exploration_checkpoint import ExplorationCheckpoint
 from fastlio_nav_bridge.checkpoint_store import save_checkpoint, load_checkpoint
 
+
 def test_unverified_resume_cannot_replace_any_committed_generation(tmp_path):
-    state = dict(world_sha256='world', map_body=[[0,0,0],[0,0,0,1]],
-                 world_body=[[0,0,0],[0,0,0,1]])
+    state = dict(world_sha256='world', map_body=[[0, 0, 0], [0, 0, 0, 1]],
+                 world_body=[[0, 0, 0], [0, 0, 0, 1]])
     for index in range(3):
         save_checkpoint(tmp_path, state, {'map.ot': str(index).encode()})
     latest = (tmp_path/'LATEST').read_bytes()
@@ -21,6 +21,7 @@ def test_unverified_resume_cannot_replace_any_committed_generation(tmp_path):
     assert {p.name for p in tmp_path.glob('generation-*')} == original
     assert load_checkpoint(tmp_path)[1]['world_sha256'] == 'world'
 
+
 def test_manual_save_reports_deferred_without_touching_saved_progress():
     node = SimpleNamespace(resume={'node_count': 10}, resume_validated=False)
     node.snapshot = lambda: ExplorationCheckpoint.snapshot(node)
@@ -31,6 +32,7 @@ def test_manual_save_reports_deferred_without_touching_saved_progress():
     assert 'until resume alignment is verified' in result.message
     node.state_message.assert_not_called()
 
+
 @pytest.mark.parametrize('start_enabled', [True, False])
 def test_failed_spawn_validation_never_opens_writer(monkeypatch, start_enabled):
     import fastlio_nav_bridge.exploration_checkpoint as module
@@ -39,16 +41,32 @@ def test_failed_spawn_validation_never_opens_writer(monkeypatch, start_enabled):
         translation=SimpleNamespace(x=0., y=0., z=0.),
         rotation=SimpleNamespace(x=0., y=0., z=0., w=1.))
     body = SimpleNamespace(transform=transform,
-        header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)))
+                           header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)))
     world = SimpleNamespace(position=SimpleNamespace(x=1., y=0., z=0.),
-        orientation=SimpleNamespace(x=0., y=0., z=0., w=1.))
+                            orientation=SimpleNamespace(x=0., y=0., z=0., w=1.))
     node = SimpleNamespace(
-        managed=False, started=not start_enabled, start_enabled=start_enabled, pending=None,
-        recovery_ready_since=None, control=Mock(), map=SimpleNamespace(data=[0]*50),
-        floor={'phase': 1}, resume={'node_count': 10, 'map_body': [[0,0,0],[0,0,0,1]],
-        'world_body': [[0,0,0],[0,0,0,1]]}, resume_validated=False,
-        tf=Mock(), odom=deque([SimpleNamespace(pose=SimpleNamespace(pose=world))]),
-        last_log=0., last_save=0., interval=30., state_message=Mock(), get_logger=Mock())
+        managed=False,
+        started=not start_enabled,
+        start_enabled=start_enabled,
+        pending=None,
+        recovery_ready_since=None,
+        control=Mock(),
+        map=SimpleNamespace(data=[0] * 50),
+        floor={'phase': 1},
+        resume={
+            'node_count': 10,
+            'map_body': [[0, 0, 0], [0, 0, 0, 1]],
+            'world_body': [[0, 0, 0], [0, 0, 0, 1]],
+        },
+        resume_validated=False,
+        tf=Mock(),
+        odom=deque([SimpleNamespace(pose=SimpleNamespace(pose=world))]),
+        last_log=0.0,
+        last_save=0.0,
+        interval=30.0,
+        state_message=Mock(),
+        get_logger=Mock(),
+    )
     node.control.service_is_ready.return_value = True
     node.tf.lookup_transform.return_value = body
     node.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=1000000000))

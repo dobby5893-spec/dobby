@@ -123,7 +123,11 @@ def test_successful_resolver_supplies_same_prior_to_dependent_group(tmp_path):
     state = sample_state()
     path.write_text(json.dumps(state))
     calls = []
-    result = module.resolved_ground_actions(SimpleNamespace(returncode=0), WORLD, path,
-        lambda region: calls.append(region) or ['navigation_group'])
+    result = module.resolved_ground_actions(
+        SimpleNamespace(returncode=0),
+        WORLD,
+        path,
+        lambda region: calls.append(region) or ['navigation_group'],
+    )
     assert result == ['navigation_group']
     assert calls == [continuous_ground_region(WORLD, state)]

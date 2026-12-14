@@ -1,7 +1,6 @@
 """Isolated ROS test of timestamp/stability gating without Gazebo or navigation."""
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -61,30 +60,48 @@ def test_resolver_waits_for_fresh_stable_measured_alignment(tmp_path, monkeypatc
             odom.header.frame_id, odom.child_frame_id = 'world', 'base_link'
             odom.header.stamp = stamp(elapsed)
             p, q = body_world
-            odom.pose.pose.position.x, odom.pose.pose.position.y, odom.pose.pose.position.z = p
-            odom.pose.pose.orientation.x, odom.pose.pose.orientation.y, odom.pose.pose.orientation.z, odom.pose.pose.orientation.w = q
+            (
+                odom.pose.pose.position.x,
+                odom.pose.pose.position.y,
+                odom.pose.pose.position.z,
+            ) = p
+            (
+                odom.pose.pose.orientation.x,
+                odom.pose.pose.orientation.y,
+                odom.pose.pose.orientation.z,
+                odom.pose.pose.orientation.w,
+            ) = q
             odom_pub.publish(odom)
             mapped = compose_transform(transform, body_world)
             message = TransformStamped()
             message.header.frame_id, message.child_frame_id = 'map', 'base_link'
             message.header.stamp = stamp(max(.001, elapsed-2.) if stale else elapsed)
             p, q = mapped
-            message.transform.translation.x = p[0]+(.06 if jitter and int(elapsed*10)%2 else 0.)
+            message.transform.translation.x = p[0]+(.06 if jitter and int(elapsed*10) % 2 else 0.)
             message.transform.translation.y, message.transform.translation.z = p[1:]
-            message.transform.rotation.x, message.transform.rotation.y, message.transform.rotation.z, message.transform.rotation.w = q
+            (
+                message.transform.rotation.x,
+                message.transform.rotation.y,
+                message.transform.rotation.z,
+                message.transform.rotation.w,
+            ) = q
             tf_pub.publish(TFMessage(transforms=[message]))
             rclpy.spin_once(node, timeout_sec=.01)
             time.sleep(.02)
 
     try:
         pump(2.5, stale=True)
-        assert process.poll() is None and not output.exists(), 'Stale TF opened the navigation gate'
-        pump(2., jitter=True)
-        assert process.poll() is None and not output.exists(), 'Unstable alignment opened the gate'
-        pump(10.)
-        assert process.poll() == 0, (tmp_path/'resolver.log').read_text()
+        assert (
+            process.poll() is None and not output.exists()
+        ), 'Stale TF opened the navigation gate'
+        pump(2.0, jitter=True)
+        assert (
+            process.poll() is None and not output.exists()
+        ), 'Unstable alignment opened the gate'
+        pump(10.0)
+        assert process.poll() == 0, (tmp_path / 'resolver.log').read_text()
         region = read_alignment_region(output, world)
-        assert all(abs(a-b)<1e-6 for a, b in zip(region[:7], (*transform[0], *transform[1])))
+        assert all(abs(a-b) < 1e-6 for a, b in zip(region[:7], (*transform[0], *transform[1])))
         assert region[7:] == [9.5, 6.5, .1]
     finally:
         if process.poll() is None:

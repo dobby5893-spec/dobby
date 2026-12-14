@@ -16,7 +16,7 @@ from tf2_ros import Buffer, TransformListener
 from .checkpoint_store import world_fingerprint
 from .continuous_ground import continuous_ground_region, verified_slab_world
 from .fastlio_tf_bridge import (compose_transform, inverse_transform,
-                               interpolate_world_pose, rotate_vector)
+                                interpolate_world_pose, rotate_vector)
 from .resume_alignment import StableAlignment
 
 
@@ -65,10 +65,19 @@ class GroundPriorResolver(Node):
             stance = transform_tuple(self.tf.lookup_transform(
                 'base_footprint', 'base_link', Time.from_msg(body.header.stamp)).transform)
             world_feet = compose_transform(world, inverse_transform(stance))
-            if abs(world_feet[0][2]) > .10 or rotate_vector(world[1], (0, 0, 1))[2] < math.cos(.12):
+            if abs(world_feet[0][2]) > 0.10 or rotate_vector(world[1], (0, 0, 1))[
+                2
+            ] < math.cos(0.12):
                 raise ValueError('Robot is not standing on the verified first-floor slab')
-            previous = next((m for m in reversed(self.history)
-                             if m.header.stamp.sec*1000000000+m.header.stamp.nanosec <= stamp-500000000), None)
+            previous = next(
+                (
+                    m
+                    for m in reversed(self.history)
+                    if m.header.stamp.sec * 1000000000 + m.header.stamp.nanosec
+                    <= stamp - 500000000
+                ),
+                None,
+            )
             if previous is None:
                 raise ValueError('Waiting for stationary world odometry history')
             p = previous.pose.pose.position
@@ -89,7 +98,9 @@ class GroundPriorResolver(Node):
             temporary.write_text(json.dumps(state, allow_nan=False))
             os.replace(temporary, self.output)
             self.done = True
-            self.get_logger().info('Fresh first-floor alignment verified; navigation can load the slab prior')
+            self.get_logger().info(
+                'Fresh first-floor alignment verified; navigation can load the slab prior'
+            )
         except Exception as error:
             if wall_now-self.last_log > 5.:
                 self.get_logger().info(str(error))
