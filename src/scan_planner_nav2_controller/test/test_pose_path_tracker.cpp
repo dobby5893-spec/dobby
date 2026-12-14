@@ -4,6 +4,23 @@
 using scan_planner_nav2_controller::PosePathTracker;
 constexpr double pi = 3.14159265358979323846;
 
+TEST(PosePathTracker, ProbesNeverReturnToConsumedSegmentsAndFollowReplacement)
+{
+  PosePathTracker tracker;
+  tracker.setPlan({{0,0,0,0},{1,0,0,0},{2,0,0,0},{2,1,0,0}});
+  tracker.command({0,0,0,0},.3,.5,1.);
+  tracker.command({1.5,0,0,0},.3,.5,1.);
+  for(int i=0;i<4;++i) {
+    const auto p=tracker.forwardProbe({1.5,0,0,0});
+    EXPECT_GE(p.from.x,1.5);
+    EXPECT_EQ(p.goal.y,1.);
+    EXPECT_EQ(p.to.y,i%2);
+  }
+  tracker.setPlan({{1.5,0,0,0},{1.5,-1,0,0}});
+  tracker.command({1.5,0,0,0},.3,.5,1.);
+  EXPECT_EQ(tracker.forwardProbe({1.5,0,0,0}).to.y,-1.);
+}
+
 TEST(PosePathTracker, BlockedTurnCanFirstCorrectToItsPlannedAnchor)
 {
   PosePathTracker tracker;

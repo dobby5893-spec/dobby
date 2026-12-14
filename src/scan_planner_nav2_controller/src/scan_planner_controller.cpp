@@ -488,6 +488,25 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   output.header.stamp = node_->now();
   output.header.frame_id = costmap_ros_->getBaseFrameID();
 
+  // Nav2 can replace the route without a new Explorer dispatch. Inspect the
+  // tracker's remaining motions and endpoint, never the original global path.
+  // The per-command predictive sweep below remains mandatory on every tick.
+  if(flat_motion) {
+    PosePathTracker::ForwardProbe probe;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      probe=pose_tracker_.forwardProbe({start->x,start->y,start->z,start->yaw});
+    }
+    const auto point=[](const PoseReference & v) {
+      return go2_surface_3d_planner::SurfacePoint{v.x,v.y,v.z,v.yaw};
+    };
+    if(!graph.isWalkableSurface(point(probe.goal)) ||
+       !graph.isMotionValid(point(probe.from),point(probe.to))) {
+      RCLCPP_WARN(node_->get_logger(),"Live 3D stance or remaining sweep invalid; stopping for replan");
+      return request_replan();
+    }
+  }
+
   std::optional<go2_surface_3d_planner::SurfacePoint> unsupported_next;
   const auto valid = [&](const PoseCommand & command) {
       auto previous = *start;

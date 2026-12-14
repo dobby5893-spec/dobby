@@ -42,7 +42,7 @@ public:
         throw std::invalid_argument("Non-finite pose path");
       }
     }
-    path_ = path; index_ = 0; have_height_offset_ = false;turn_watch_active_=false;
+    path_ = path; index_ = 0; probe_ = 0; have_height_offset_ = false;turn_watch_active_=false;
   }
 
   PoseCommand command(const PoseReference & measured, double max_speed,
@@ -151,6 +151,17 @@ public:
     }
     return now-turn_progress_time_>=timeout;
   }
+  // Advance one check per control cycle across the *active* suffix. Merged
+  // straight segments begin at the measured stance, never the old connector.
+  struct ForwardProbe {PoseReference from, to, goal;};
+  ForwardProbe forwardProbe(const PoseReference & feet)
+  {
+    if(path_.empty())throw std::logic_error("No active pose path");
+    if(index_>=path_.size())return {feet,feet,path_.back()};
+    if(probe_<index_ || probe_>=path_.size())probe_=index_;
+    const auto i=probe_++;
+    return {i==index_?feet:path_[i-1],path_[i],path_.back()};
+  }
   PoseReference currentTarget() const {return path_.at(index_);}
   std::size_t index() const {return index_;}
   PoseCommand turnPositionCorrection(const PoseReference & measured,double max_speed,double horizon) const
@@ -170,6 +181,7 @@ public:
   double initialSurfaceHeight() const {return path_.front().z;}
 
 private:
+  std::size_t probe_{0};
   std::vector<PoseReference> path_;
   std::size_t index_{0};
   bool have_height_offset_{false};

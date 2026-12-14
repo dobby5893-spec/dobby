@@ -13,6 +13,19 @@ inline void sealSpatialDependency(AuditMapEvidence & evidence,MapDependency depe
  dependency.octomap_hash=observedVolumeDigest(*pair.tree,dependency,bottom,top);
  evidence.dependencies.push_back(dependency);
 }
+// Once accepted by Nav2, the pose and planning dependencies are historical.
+// The controller owns live forward sweeps, including after a new Nav2 plan.
+inline bool residualExecutionCurrent(const AuditMapEvidence & sent,const PairedFloorMap & current)
+{
+  const auto & v=current.version;
+  return current.floor && v.scope==sent.version.scope &&
+    v.octomap_generation>=sent.version.octomap_generation &&
+    v.floor_map_generation>=sent.version.floor_map_generation &&
+    (v.octomap_generation!=sent.version.octomap_generation || v.source_digest==sent.version.source_digest) &&
+    (v.floor_map_generation!=sent.version.floor_map_generation || v.floor_digest==sent.version.floor_digest) &&
+    floorSchemaDigest(*current.floor)==sent.schema;
+}
+
 inline const char * spatialVersionFailure(const AuditMapEvidence & evidence,const PairedFloorMap & pair)
 {
  const auto & old=evidence.version;const auto & current=pair.version;
@@ -247,10 +260,12 @@ public:
    // Only a remote route changed: keep the current pass and stance-only
    // failures. Retry the affected routes after untested cells, not ahead of
    // them on every cloud. Never reuse a previously ready path.
-   if(route_changed && !checked && it->second.input_hash==h && it->second.order &&
+   if(route_changed && (!checked || proof_current) && it->second.input_hash==h &&
       !it->second.resolved() && !it->second.ingress_review) {
     auto & r=it->second;
     invalidateRoutes(r);
+    // Older exhausted regions without an order have no cursor to resume.
+    if(!r.order){r.enumerated=false;r.scan_remaining=-1;}
     mapHashMix(r.dependency_hash,++revision);
     continue;
    }
@@ -342,7 +357,12 @@ public:
       std::hypot(x-r.route_origin->first,y-r.route_origin->second)<=.35)continue;
    const auto origin=std::make_pair(int64_t(std::floor(x/.35)),int64_t(std::floor(y/.35)));
    if(r.evaluated_origins.size()>=128 || !r.evaluated_origins.insert(origin).second)continue;
-   restartEvidence(r);
+   invalidateRoutes(r);
+   r.scan_remaining=-1;r.enumerated=false;
+   for(auto it=r.attempts.begin();it!=r.attempts.end();) {
+    if(!it->second.arrived && it->second.outcome==SpatialOutcome::NoRoute)it=r.attempts.erase(it);
+    else ++it;
+   }
    r.route_origin=std::make_pair(x,y);changed=true;
   }
   return changed;

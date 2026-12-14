@@ -468,11 +468,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   std::shared_ptr<const PairedFloorMap> current;
   {std::lock_guard<std::mutex> lock(surface_map_mutex_);current=paired_floor_map_;}
   if(residual_cancel_outcome_)cancelResidualNavigation(*residual_cancel_outcome_);
-  else if(random_stair_mode_ || !current || !current->floor ||
-     !(current->version.scope==residual_option_evidence_.version.scope) ||
-     current->version.octomap_generation<residual_option_evidence_.version.octomap_generation ||
-     current->version.floor_map_generation<residual_option_evidence_.version.floor_map_generation ||
-     floorSchemaDigest(*current->floor)!=residual_option_evidence_.schema)
+  else if(random_stair_mode_ || !current || !residualExecutionCurrent(residual_option_evidence_,*current))
    cancelResidualNavigation(SpatialOutcome::StaleMap,"navigation_floor_context_changed");
   else if(now-residual_nav_started_>=params_.floor_cleanup_budget_s)
    cancelResidualNavigation(SpatialOutcome::Timeout,"navigation_timeout");

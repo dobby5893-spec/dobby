@@ -519,6 +519,30 @@ TEST(ActiveResidual, LocalOrderCoversOriginalAnnulusOnceIncludingProjectedCells)
  auto next=planSpatialRegion(*p,result.region,{.5,1.5,.21,0},c,sensor(),{},0,5,4,4,1);
  EXPECT_EQ(result.region.order,next.region.order);
 }
+TEST(ActiveResidual, DispatchIsIndependentOfMovingStartAndRemoteMapEpochs) {
+ auto p=scene(120);
+ auto sent=beginMapEvidence(*p,.5,1.5);
+ sent.start_x+=2.;
+ ++p->version.source_digest;
+ EXPECT_FALSE(residualExecutionCurrent(sent,*p));
+ ++p->version.octomap_generation;
+ ++p->version.floor_map_generation;
+ ++p->version.floor_digest;
+ EXPECT_TRUE(residualExecutionCurrent(sent,*p));
+ ++p->version.scope.session_generation;
+ EXPECT_FALSE(residualExecutionCurrent(sent,*p));
+}
+TEST(ActiveResidual, OriginChangeKeepsStanceFailuresAndObservedCoverage) {
+ ActiveResidualBook book;
+ auto & r=book.regions[1];r.region.id=1;r.enumerated=true;r.route_origin=std::make_pair(0.,0.);
+ r.rejected={{2,SpatialOutcome::Occluded},{3,SpatialOutcome::NoRoute}};
+ r.attempts[4].arrived=true;r.attempts[4].outcome=SpatialOutcome::ObservedNoGain;
+ EXPECT_TRUE(book.changedOrigin(1.,0.,180.));
+ ASSERT_EQ(r.rejected.size(),1u);
+ EXPECT_EQ(r.rejected.front().first,2);
+ EXPECT_TRUE(r.attempts.at(4).arrived);
+ EXPECT_TRUE(r.schedulable(180.));
+}
 TEST(ActiveResidual, ChangedRouteKeepsLocalProgressAndRechecksFailedPaths) {
  SpatialRegion r;r.scan_remaining=9;r.cursor=17;r.spent=180;
  r.rejected={{6,SpatialOutcome::SupportUnverified},{7,SpatialOutcome::NoRoute}};
