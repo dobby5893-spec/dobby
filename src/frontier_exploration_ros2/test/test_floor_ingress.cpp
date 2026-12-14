@@ -627,6 +627,32 @@ TEST(FloorIngress, RemoteJitterReusesOnlyUnchangedRefinementSeeds)
   EXPECT_FALSE(inventoryOriginCurrent(inv,pair,fixture.model,{.84,.86}));
 }
 
+TEST(FloorIngress, UnmarkedUpperLandingRequiresEveryEntranceToCrossMeasuredStairs)
+{
+  FloorIngress g;
+  g.complete=g.bounded_complete=true;
+  g.possible.resize(35);g.nominal_possible.resize(35);g.ordinary_possible.resize(35);
+  for(int i=15;i<=19;++i)g.possible[i]=1;
+  g.ordinary_possible[15]=g.nominal_possible[15]=1;
+  std::vector<uint8_t> steps(35);
+  steps[17]=1;
+  nav_msgs::msg::OccupancyGrid floor,mask;
+  floor.data.assign(35,-1);mask.data.assign(35,0);mask.data[17]=100;
+  auto landing=[&](){
+    g.behind_stairs=stairCut(g,7,5,15,steps);
+    return verifiedTransitionCell(floor,mask,g,19);
+  };
+  EXPECT_TRUE(landing());
+  EXPECT_FALSE(verifiedStairColumn(floor,mask,g,19));
+  g.possible[10]=1;EXPECT_FALSE(landing());  // diagonal detour
+  steps[10]=1;EXPECT_TRUE(landing());       // second stair entrance
+  g.nominal_possible[10]=1;EXPECT_FALSE(landing()); // underneath
+  g.nominal_possible[10]=0;g.ordinary_possible[19]=1;EXPECT_FALSE(landing());
+  g.ordinary_possible[19]=0;g.possible[20]=1;EXPECT_FALSE(landing()); // grid edge
+  g.possible[20]=0;g.possible[18]=0;EXPECT_FALSE(landing()); // disconnected
+  g.possible[18]=1;g.complete=false;EXPECT_FALSE(landing());
+}
+
 TEST(FloorIngress, UpperProjectionCannotHideOrdinaryBypass)
 {
   auto floor=nav_msgs::msg::OccupancyGrid{};

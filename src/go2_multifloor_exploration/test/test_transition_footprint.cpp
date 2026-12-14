@@ -21,6 +21,16 @@ TEST(TransitionFootprint, MarksObservedConnectedStepsWithoutSwallowingAdjacentRo
  // Unobserved continuation and a disconnected elevated object stay unclassified.
  EXPECT_EQ(mask.cells[10*30+24],0);
 }
+TEST(TransitionFootprint, PublicationAndFinalReplayRetainTheSameChains)
+{
+  StairCandidate a{},b{},c{};
+  b.first_tread.x=a.first_tread.x+.1;
+  c.first_tread.x=a.first_tread.x+1.;
+  std::vector<StairCandidate> entries{a};
+  EXPECT_TRUE(mergeStairEntries(entries,{b,c}));
+  EXPECT_EQ(entries.size(),2u);
+  EXPECT_FALSE(mergeStairEntries(entries,{b,c}));
+}
 TEST(TransitionFootprint, UpperFlightAndBracketedShadowRemainBoundToMeasuredChain)
 {
  octomap::OcTree tree(.05);

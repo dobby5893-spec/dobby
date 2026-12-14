@@ -552,14 +552,7 @@ private:
   regions_pub_->publish(m);
  }
  void remember(const StairScan & scan) {
-  bool changed=false;
-  for(const auto & c:scan.candidates) {
-   if(std::none_of(entries_.begin(),entries_.end(),[&](const auto & old){return std::hypot(old.first_tread.x-c.first_tread.x,old.first_tread.y-c.first_tread.y)<.65 &&
-    std::abs(old.first_tread.z-c.first_tread.z)<.15 && std::abs(std::remainder(old.first_tread.yaw-c.first_tread.yaw,2*M_PI))<.35;})) {
-    if(entries_.size()<128) {entries_.push_back(c);changed=true;}
-   }
-  }
-  if(changed)ingress_check_.reset();
+  if(mergeStairEntries(entries_,scan.candidates))ingress_check_.reset();
   publishRegions();
  }
  void publishState() {
@@ -897,11 +890,13 @@ private:
    if(handoff_check)result.source_tree_hash=maps::wholeOctomapDigest(*tree);
    try {
     result.scan=detectStairs(*tree,c,stance,opt);
-    for(const auto & candidate:result.scan.candidates) known.push_back(candidate);
-    if(slice)result.footprint=transitionFootprint(*tree,known,slice->info.width,slice->info.height,
+    auto retained=known;
+    mergeStairEntries(retained,result.scan.candidates);
+    if(slice)result.footprint=transitionFootprint(*tree,retained,slice->info.width,slice->info.height,
       slice->info.resolution,slice->info.origin.position.x,slice->info.origin.position.y,
       slice->info.origin.position.z,c.max_step_height,c.search_deadline);
     if(!selecting)return result;
+    for(const auto & candidate:result.scan.candidates)known.push_back(candidate);
     if(!climbing) {c.excluded_regions.clear();for(const auto & entry:known)c.excluded_regions.push_back(entry.region);}
     for(const auto & candidate:known) {
      if(std::any_of(blocked.begin(),blocked.end(),[&](const auto & item){return std::hypot(item.first.x-candidate.first_tread.x,item.first.y-candidate.first_tread.y)<.65 && std::abs(item.first.z-candidate.first_tread.z)<.15;})) {continue;}

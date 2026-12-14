@@ -5,6 +5,22 @@
 #include <cstdint>
 #include <queue>
 namespace go2_multifloor_exploration {
+// Build the published mask with exactly the entries retained for final replay.
+inline bool mergeStairEntries(std::vector<StairCandidate> & entries,
+  const std::vector<StairCandidate> & candidates)
+{
+  const auto before=entries.size();
+  for(const auto & c:candidates) {
+    if(entries.size()>=128)break;
+    if(std::none_of(entries.begin(),entries.end(),[&](const auto & old){
+      return std::hypot(old.first_tread.x-c.first_tread.x,old.first_tread.y-c.first_tread.y)<.65 &&
+        std::abs(old.first_tread.z-c.first_tread.z)<.15 &&
+        std::abs(std::remainder(old.first_tread.yaw-c.first_tread.yaw,2*M_PI))<.35;
+    }))entries.push_back(c);
+  }
+  return entries.size()!=before;
+}
+
 struct TransitionFootprint {
  std::vector<int8_t> cells;
  bool complete{false};

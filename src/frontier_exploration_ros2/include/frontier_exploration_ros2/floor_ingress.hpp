@@ -44,6 +44,7 @@ struct FloorIngress
   // Upper alternatives touching each cell, in the same coordinates as the
   // independently reconstructed stair mask.
   std::vector<uint8_t> ordinary_possible;
+  std::vector<uint8_t> behind_stairs;
 
   bool excludes(const std::vector<int> & cells) const
   {
@@ -76,7 +77,10 @@ inline bool verifiedStairColumn(const nav_msgs::msg::OccupancyGrid & floor,
 inline bool verifiedTransitionCell(const nav_msgs::msg::OccupancyGrid & floor,
   const nav_msgs::msg::OccupancyGrid & stair_hint,const FloorIngress & ingress,int cell)
 {
-  return verifiedStairColumn(floor,stair_hint,ingress,cell) && floor.data[cell]<0;
+  if(cell<0 || size_t(cell)>=floor.data.size() || floor.data[cell]>=0)return false;
+  if(verifiedStairColumn(floor,stair_hint,ingress,cell))return true;
+  return verifiedTransitionBand(stair_hint,ingress) && ingress.behind_stairs.size()==floor.data.size() &&
+    ingress.behind_stairs[cell];
 }
 
 // Preserve optimistic XY connectivity. For every rejected centre square,
@@ -315,6 +319,46 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
 }
 }  // namespace detail
 
+// Flood the same optimistic graph twice. An unmarked unknown must be reachable
+// from the robot, but unreachable from ANY seed after removing stair-only
+// supports. Never turn a disconnected cavity or a map edge into a transition.
+inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int height,int start,
+  const std::vector<uint8_t> & measured)
+{
+  const int n=width*height;
+  if(width<=0 || height<=0 || start<0 || start>=n || !ingress.complete || !ingress.bounded_complete ||
+     ingress.possible.size()!=size_t(n) || ingress.nominal_possible.size()!=size_t(n) ||
+     ingress.ordinary_possible.size()!=size_t(n) || measured.size()!=size_t(n))return {};
+  const auto exclusive=[&](int i){
+    return ingress.possible[i] && !ingress.nominal_possible[i] && !ingress.ordinary_possible[i];
+  };
+  auto flood=[&](bool cut) {
+    std::vector<uint8_t> reached(n);
+    std::vector<int> queue;
+    auto seed=[&](int x,int y) {
+      if(x<0 || y<0 || x>=width || y>=height)return;
+      int i=y*width+x;
+      if(!ingress.possible[i] || reached[i] || (cut && measured[i] && exclusive(i)))return;
+      reached[i]=1;queue.push_back(i);
+    };
+    seed(start%width,start/width);
+    if(cut) {
+      for(int x=0;x<width;++x){seed(x,0);seed(x,height-1);}
+      for(int y=0;y<height;++y){seed(0,y);seed(width-1,y);}
+    }
+    for(size_t j=0;j<queue.size();++j) {
+      const int cell=queue[j];
+      for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x)seed(cell%width+x,cell/width+y);
+    }
+    return reached;
+  };
+  if(exclusive(start))return {};
+  auto from_robot=flood(false);
+  const auto bypass=flood(true);
+  for(int i=0;i<n;++i)from_robot[i]=from_robot[i] && !bypass[i] && exclusive(i);
+  return from_robot;
+}
+
 inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   std::chrono::steady_clock::time_point deadline,
@@ -339,10 +383,12 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
     // chain. Never remove the nominal interval, even below a high flight.
     const OccupancyGrid2d grid(pair.floor);
     std::vector<RaisedSupport> ordinary;
+    std::vector<uint8_t> measured(stair_hint->data.size());
     for(const auto & p:supports) {
       int x,y;
       if(p.top<=band.high || !grid.worldToMapNoThrow(p.x,p.y,x,y) ||
          stair_hint->data[y*grid.getSizeX()+x]!=100)ordinary.push_back(p);
+      else measured[y*grid.getSizeX()+x]=1;
     }
     if(ordinary.empty())result.ordinary_possible=nominal.possible;
     else if(ordinary.size()!=supports.size()) {
@@ -350,11 +396,17 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
       if(!lower.bounded_complete)return {};
       result.ordinary_possible=std::move(lower.possible);
     }
+    int x,y;
+    if(!result.ordinary_possible.empty() && grid.worldToMapNoThrow(robot.first,robot.second,x,y)) {
+      result.nominal_possible=std::move(nominal.possible);
+      result.behind_stairs=stairCut(result,grid.getSizeX(),grid.getSizeY(),y*grid.getSizeX()+x,measured);
+      if(std::chrono::steady_clock::now()>=deadline)return {};
+    }
   }
   result.raised=std::move(supports);
   result.low_feet=expanded.low;result.high_feet=expanded.high;
   result.height_context_unverified=extended;
-  result.nominal_possible=extended?std::move(nominal.possible):result.possible;
+  if(result.nominal_possible.empty())result.nominal_possible=extended?std::move(nominal.possible):result.possible;
   return result;
 }
 
