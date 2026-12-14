@@ -20,6 +20,56 @@ inline uint64_t floorInventoryGeometry(const PairedFloorMap & pair,const FloorIn
     x+info.width*info.resolution+padding,y+info.height*info.resolution+padding});
 }
 
+// Scheduling only. Include all unknown entrances plus the entire input
+// domain of projection candidates (even a currently disconnected free island).
+// A remote opening that changes approach membership changes this key too.
+inline uint64_t runtimeInventoryGeometry(const PairedFloorMap & pair,
+  std::pair<double,double> start,const FloorIngressModel & model,
+  const ExplorationBoundaryPolygon & boundary,double margin)
+{
+  const auto & f=*pair.floor;
+  const OccupancyGrid2d grid(pair.floor);
+  const int w=f.info.width,h=f.info.height;
+  const double r=f.info.resolution,v=pair.tree->getResolution();
+  const auto evidence=beginMapEvidence(pair,start.first,start.second,boundary,margin);
+  const auto reach=auditReachability(grid,evidence);
+  uint64_t key=evidence.schema;
+  mapHashMix(key,evidence.unknowns);mapHashDouble(key,v);
+  for(double a:{model.radius,model.offset,model.bottom,model.height,model.step,model.support_probe,margin})
+    mapHashDouble(key,a);
+  const int pad=std::ceil((model.radius+std::abs(model.offset)+2*v)/r);
+  // Integral image for testing coarse OctoMap leaves against the union
+  // of padded target columns without a tree traversal per region.
+  std::vector<int> acc((w+1)*(h+1));
+  auto at=[&](int x,int y)->int & {return acc[y*(w+1)+x];};
+  auto count=[&](int l,int b,int u,int t) {
+    l=std::clamp(l-pad,0,w);b=std::clamp(b-pad,0,h);
+    u=std::clamp(u+pad,0,w);t=std::clamp(t+pad,0,h);
+    return at(u,t)-at(l,t)-at(u,b)+at(l,b);
+  };
+  for(int y=0;y<h;++y)for(int x=0;x<w;++x) {
+    const int i=y*w+x;
+    const bool target=f.data[i]<0 || (f.data[i]==0?!reach[i]:
+      ((x && !f.data[i-1]) || (x+1<w && !f.data[i+1]) ||
+       (y && !f.data[i-w]) || (y+1<h && !f.data[i+w])));
+    at(x+1,y+1)=at(x+1,y)+at(x,y+1)-at(x,y)+
+      int(target && is_inside_exploration_boundary(grid.mapToWorld(x,y),boundary,margin));
+  }
+  for(int y=0;y<h;++y)for(int x=0;x<w;++x)if(count(x,y,x+1,y+1)) {
+    int i=y*w+x;
+    mapHashMix(key,i);mapHashMix(key,uint8_t(f.data[i]));mapHashMix(key,reach[i]);
+  }
+  for(auto it=pair.tree->begin_leafs();it!=pair.tree->end_leafs();++it) {
+    const double half=.5*it.getSize();
+    const double x=it.getX()-f.info.origin.position.x,y=it.getY()-f.info.origin.position.y;
+    if(!count(std::floor((x-half)/r),std::floor((y-half)/r),
+              std::ceil((x+half)/r),std::ceil((y+half)/r)))continue;
+    for(int d=0;d<3;++d)mapHashMix(key,it.getKey()[d]);
+    mapHashMix(key,it.getDepth());mapHashMix(key,pair.tree->isNodeOccupied(*it)?2:1);
+  }
+  return key;
+}
+
 using FloorInventoryRefinements=std::map<uint64_t,bool>;
 
 struct FloorInventory
@@ -29,6 +79,8 @@ struct FloorInventory
   uint64_t epoch{0};
   std::pair<double,double> origin{};
   MapVersion source;
+  uint64_t runtime_key{0};
+  MapVersion runtime_version;
   double stamp{0.};
   FloorInventoryRefinements refinements;
 };
@@ -81,6 +133,21 @@ inline bool inventoryOriginCurrent(const FloorInventory & result,const PairedFlo
        b.second/4>=bottom-pad && b.second/4<=top+pad)return false;
   }
   return true;
+}
+
+enum class InventoryUse {Miss, Runtime, Exact};
+inline InventoryUse inventoryUse(const FloorInventory & cached,const PairedFloorMap & pair,
+  const FloorIngressModel & model,std::pair<double,double> start,
+  uint64_t epoch,uint64_t exact_key,uint64_t local_key)
+{
+  if(cached.epoch!=epoch || !cached.layout.complete || !cached.layout.projection_complete ||
+     !monotonicallyCompatible(cached.source,pair.version) || cached.stamp>pair.source_stamp ||
+     !monotonicallyCompatible(cached.runtime_version,pair.version))return InventoryUse::Miss;
+  if(cached.key==exact_key && inventoryOriginCurrent(cached,pair,model,start))return InventoryUse::Exact;
+  if(local_key && cached.runtime_key==local_key &&
+     std::hypot(start.first-cached.origin.first,start.second-cached.origin.second)<=pair.floor->info.resolution)
+    return InventoryUse::Runtime;
+  return InventoryUse::Miss;
 }
 
 inline uint64_t floorRefinementKey(const PairedFloorMap & pair,const FloorIngressModel & model,

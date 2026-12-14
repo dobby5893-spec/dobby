@@ -181,7 +181,9 @@ private:
   FloorInventory floor_inventory_;
   std::chrono::steady_clock::time_point inventory_retry_after_{};
   std::shared_ptr<const PairedFloorMap> inventory_geometry_source_;
-  uint64_t inventory_geometry_{0};
+  uint64_t inventory_geometry_{0},inventory_local_geometry_{0};
+  int inventory_seed_x_{-1},inventory_seed_y_{-1};
+  bool inventory_audit_requested_{false};
   AuditMapEvidence residual_option_evidence_;
   UnknownVoxelWindow residual_unknown_window_;
   int residual_dispatch_{-1};

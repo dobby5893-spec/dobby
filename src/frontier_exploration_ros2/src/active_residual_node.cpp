@@ -447,7 +447,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(active_clock_>now)active_residual_.clear();
   else active_residual_.refreshContext(); // sync() still fences a changed map scope.
   residual_waiting_evidence_=residual_localization_missing_=false;
-  inventory_retry_after_={};
+  inventory_retry_after_={};inventory_audit_requested_=false;inventory_geometry_source_.reset();
   active_layout_digest_=0;active_sync_octomap_=active_sync_floor_=0;residual_audit_stability_.reset();
  }
  active_clock_=now;active_residual_epoch_=residual_context_;
@@ -685,11 +685,17 @@ void FrontierExplorerNode::serviceActiveResidual() {
  // The coarse seed controls global reachability. For a crop only
  // the finest seed read by the local classifier matters.
  mapHashMix(layout_key,robot_x);mapHashMix(layout_key,robot_y);
- if(!inventory_geometry_source_ ||
+ if(!inventory_geometry_source_ || inventory_seed_x_!=robot_x || inventory_seed_y_!=robot_y ||
+    inventory_geometry_source_->version.floor_digest!=pair->version.floor_digest ||
     inventory_geometry_source_->version.source_digest!=pair->version.source_digest) {
   inventory_geometry_=floorInventoryGeometry(*pair,ingress_model);
+  inventory_local_geometry_=runtimeInventoryGeometry(*pair,start,ingress_model,
+    params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+  inventory_seed_x_=robot_x;inventory_seed_y_=robot_y;
   inventory_geometry_source_=pair;
  }
+ auto local_key=inventory_local_geometry_;
+ mapHashMix(local_key,transition_hash);
  mapHashMix(layout_key,inventory_geometry_);
  const auto & scope=pair->version.scope;
  for(const auto & id:{scope.task,scope.session,scope.producer}) {
@@ -700,10 +706,17 @@ void FrontierExplorerNode::serviceActiveResidual() {
  std::vector<int> proofs(pair->floor->data.size());
  for(size_t cell=0;cell<proofs.size();++cell) {
   proofs[cell]=floor_termination_.contains(cell)?-1:floor_termination_.reviewOf(cell);
-  if(proofs[cell]){mapHashMix(layout_key,cell);mapHashMix(layout_key,proofs[cell]);}
+  if(proofs[cell]) {
+   mapHashMix(layout_key,cell);mapHashMix(layout_key,proofs[cell]);
+   mapHashMix(local_key,cell);mapHashMix(local_key,proofs[cell]);
+  }
  }
  const bool verified_spatial_start=grid.getCost(robot_x,robot_y)!=0 && measuredClearanceRestored(true);
  mapHashMix(layout_key,verified_spatial_start);
+ mapHashMix(local_key,verified_spatial_start);
+ auto use=[&](const FloorInventory & item) {
+  return inventoryUse(item,*pair,ingress_model,start,residual_context_,layout_key,local_key);
+ };
  if(floor_inventory_future_.valid() &&
     floor_inventory_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
   try {
@@ -711,15 +724,13 @@ void FrontierExplorerNode::serviceActiveResidual() {
    if(result.epoch==residual_context_) {
     // Coalesce changes while the cheap live layout still has useful work.
     // A stale inventory never authorizes a review or a floor handoff.
-    const bool stale=result.key!=layout_key || !inventoryOriginCurrent(result,*pair,ingress_model,start);
+    const auto completed=use(result);
+    const bool stale=completed!=InventoryUse::Exact;
     // The worker examined a real, immutable source. It may contribute
     // a historical sample, never a current witness or a handoff. Preserve
     // the original three generations / ten seconds / gap checks.
     const bool sampled=result.layout.complete && result.layout.projection_complete &&
-      result.source.scope==pair->version.scope &&
-      result.source.octomap_generation<=pair->version.octomap_generation &&
-      result.source.floor_map_generation<=pair->version.floor_map_generation &&
-      result.stamp<=pair->source_stamp;
+      monotonicallyCompatible(result.source,pair->version) && result.stamp<=pair->source_stamp;
     bool settling=false;
     if(sampled && stale) {
       std::set<uint64_t> observed;
@@ -734,26 +745,36 @@ void FrontierExplorerNode::serviceActiveResidual() {
       }
       floor_termination_.retainObservations(observed);
     }
-    inventory_retry_after_=stale && !settling && floor_termination_.reviews().empty()?
+    inventory_retry_after_=completed==InventoryUse::Miss && !settling && floor_termination_.reviews().empty()?
       std::chrono::steady_clock::now()+std::chrono::seconds(20):std::chrono::steady_clock::time_point{};
     RCLCPP_INFO(get_logger(),"Inventory result stale=%d built=%lu current=%lu floor=%lu geometry=%lu",
       int(stale),result.key,layout_key,pair->version.floor_digest,inventory_geometry_);
-    if(sampled)floor_inventory_=std::move(result);
+    // Never overwrite a stronger current binding with a late worker.
+    if(sampled && completed>=use(floor_inventory_))
+      floor_inventory_=std::move(result);
    }
   }catch(const std::exception & e) {
    RCLCPP_ERROR(get_logger(),"Floor inventory worker failed: %s",e.what());
   }
  }
- const bool have_inventory=floor_inventory_.epoch==residual_context_ && floor_inventory_.key==layout_key &&
-    inventoryOriginCurrent(floor_inventory_,*pair,ingress_model,start);
- const bool verified_inventory=have_inventory && floor_inventory_.layout.complete &&
-    floor_inventory_.layout.projection_complete;
- if(!verified_inventory) {
+ const auto binding=use(floor_inventory_);
+ const bool have_inventory=binding!=InventoryUse::Miss;
+ const bool verified_inventory=binding==InventoryUse::Exact;
+ if(have_inventory) {
+  if(!verified_inventory && floor_inventory_.runtime_version.octomap_generation!=pair->version.octomap_generation)
+   RCLCPP_DEBUG(get_logger(),"Runtime inventory reuse source=%lu current=%lu",
+     floor_inventory_.source.octomap_generation,pair->version.octomap_generation);
+  // Preserve the immutable source for audit and historical observations.
+  floor_inventory_.runtime_version=pair->version;
+ }
+ if(verified_inventory)inventory_audit_requested_=false;
+ else {
   residual_audit_stability_.reset();
   const bool useful_work=std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),
     [&](const auto & item){return item.second.schedulable(params_.floor_cleanup_budget_s);});
-  if(!floor_inventory_future_.valid() &&
-     (!useful_work || std::chrono::steady_clock::now()>=inventory_retry_after_)) {
+  if(!floor_inventory_future_.valid() && (!have_inventory || inventory_audit_requested_) &&
+     ((!useful_work && !have_inventory) || std::chrono::steady_clock::now()>=inventory_retry_after_)) {
+   inventory_audit_requested_=false;
    const auto boundary=params_.exploration_boundary_polygon;
    const auto margin=params_.exploration_boundary_margin_m;
    const auto config=surface_goal_config_;
@@ -762,22 +783,30 @@ void FrontierExplorerNode::serviceActiveResidual() {
    auto refinements=floor_inventory_.epoch==epoch?floor_inventory_.refinements:FloorInventoryRefinements{};
    floor_inventory_future_=std::async(std::launch::async,
      [pair,start,config,boundary,margin,transition,proofs,refinements=std::move(refinements),
-      verified_spatial_start,logger,layout_key,epoch] {
+      verified_spatial_start,logger,layout_key,local_key,epoch] {
        auto result=buildFloorInventory(*pair,start,config,boundary,margin,transition.get(),proofs,
          verified_spatial_start,logger,std::chrono::seconds(5),refinements);
        result.key=layout_key;result.epoch=epoch;
+       result.runtime_key=local_key;result.runtime_version=result.source;
        return result;
      });
   }
  }
  // While live geometry changes, current observations may still generate work.
  // Only a complete matching inventory can produce new proof or finish a floor.
- auto active_key=layout_key;
- mapHashMix(active_key,verified_inventory);
+ // Coalesce pending events with the same task/entrance geometry. Route
+ // dependencies are still synchronized below even when the layout is reused.
+ auto active_key=verified_inventory?layout_key:local_key;
+ mapHashMix(active_key,static_cast<uint64_t>(binding));
  const bool layout_changed=active_layout_digest_!=active_key ||
    (verified_inventory && active_sync_octomap_!=pair->version.octomap_generation);
  if(layout_changed) {
-  if(verified_inventory)active_layout_=floor_inventory_.layout;
+  if(have_inventory) {
+   active_layout_=floor_inventory_.layout;
+   // A locally reused negative answer may park work, never mint a witness.
+   if(!verified_inventory)for(auto & work:active_layout_.work)
+     if(!work.proof && work.region.state=="verified_inaccessible")work.region.state="awaiting_ingress";
+  }
   else {
    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
    const auto & boundary=params_.exploration_boundary_polygon;
@@ -844,7 +873,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
  try{const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);sensor_offset=std::hypot(mount.transform.translation.x,mount.transform.translation.y);sensor_height=mount.transform.translation.z;}
  catch(const tf2::TransformException &){log_schedule("sensor_mount_unavailable");return;}
  const double padding=sensor_offset+surface_goal_config_.snap_radius+surface_goal_config_.collision_radius+std::abs(surface_goal_config_.cylinder_offset)+pair->floor->info.resolution;
- if(layout_changed || active_sync_floor_!=pair->version.floor_map_generation) {
+ if(layout_changed || active_sync_floor_!=pair->version.floor_map_generation ||
+    active_sync_octomap_!=pair->version.octomap_generation) {
   const auto revision=active_residual_.revision;
   active_residual_.sync(active_layout_,*pair,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,padding,
     -std::max(2*surface_goal_config_.support_probe_depth,3*pair->tree->getResolution()),
@@ -1002,7 +1032,17 @@ void FrontierExplorerNode::serviceActiveResidual() {
      safe_history,terminated);
   });return;
  }
- if(!verified_inventory){log_schedule("awaiting_current_inventory");return;}
+ if(!verified_inventory) {
+  // Coalesce to the latest pair only at a real audit boundary. An exhausted
+  // ordinary task cannot authorize the floor by repeatedly rerunning inventory.
+  if(have_inventory && !floor_inventory_future_.valid()) {
+   const bool witness=std::any_of(active_layout_.work.begin(),active_layout_.work.end(),
+     [](const auto & w){return w.region.state=="awaiting_ingress";});
+   inventory_audit_requested_=witness || !floor_termination_.reviews().empty() ||
+     active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model).handoff();
+  }
+  log_schedule("awaiting_current_inventory");return;
+ }
  // A verified inventory with no more executable work can advance
  // pending reviews even when a different entrance awaits new evidence.
  if(!floor_termination_.reviews().empty())ingress_review_requested_=true;

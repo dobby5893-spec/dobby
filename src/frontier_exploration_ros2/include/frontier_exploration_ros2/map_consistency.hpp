@@ -78,6 +78,14 @@ struct MapDependency {
 };
 // Conservative vertical columns include support, body, sensor rays and upper-floor
 // occluders. Pruned leaves intersecting a column must not be missed by center tests.
+inline bool monotonicallyCompatible(const MapVersion & from,const MapVersion & to)
+{
+ return from.scope==to.scope && from.octomap_generation<=to.octomap_generation &&
+   from.floor_map_generation<=to.floor_map_generation &&
+   (from.octomap_generation!=to.octomap_generation || from.source_digest==to.source_digest) &&
+   (from.floor_map_generation!=to.floor_map_generation || from.floor_digest==to.floor_digest);
+}
+
 inline uint64_t regionalOctomapDigest(const octomap::OcTree & tree,const MapDependency & b) {
  uint64_t h=mapHashSeed();mapHashDouble(h,tree.getResolution());
  for(auto it=tree.begin_leafs();it!=tree.end_leafs();++it) {

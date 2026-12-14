@@ -613,6 +613,100 @@ TEST(FloorTermination, StableWitnessWaitDoesNotScanOrAuthorize)
   EXPECT_TRUE(book.next(180.));
 }
 
+TEST(FloorIngress, MeasuredTreadsCutAnUnmarkedPocketUntilSideEntranceOpens)
+{
+  ObservedEntrance f;
+  auto hint=*f.floor;
+  hint.data.assign(hint.data.size(),0);
+  // Leave one unmarked unknown behind an elevated entrance. The other
+  // three sides remain solid above the highest measured tread.
+  for(auto & cost:f.floor->data)if(cost<0)cost=0;
+  const int target=18*f.width+30;
+  f.floor->data[target]=-1;
+  const auto voxel=[&](int x,int y,int z,bool occupied) {
+    f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),occupied?3.f:-2.f);
+  };
+  for(int y=9;y<=26;++y) {
+    for(int x=20;x<=40;++x)if(y==9 || y==26 || x==40)
+      for(int z=9;z<=20;++z)voxel(x,y,z,true);
+    if(y==9 || y==26)continue;
+    for(int x:{15,20}) {
+      const int top=x==15?7:9;
+      voxel(x,y,top-1,true);
+      for(int z=top;z<=top+10;++z)voxel(x,y,z,false);
+      hint.data[y*f.width+x]=100;
+    }
+  }
+  const auto deadline=[](){return Clock::now()+std::chrono::seconds(2);};
+  const auto ingress=inspectFloorIngress(f.pair(),f.start,f.model,deadline(),&hint);
+  ASSERT_TRUE(ingress.complete);
+  EXPECT_EQ(hint.data[target],0);
+  EXPECT_TRUE(verifiedTransitionCell(*f.floor,hint,ingress,target));
+  const auto layout=extractFloorInventory(f.pair(),f.start,{},0,&hint,
+    std::vector<int>(hint.data.size()),ingress,false,deadline());
+  ASSERT_EQ(layout.work.size(),1u);
+  ASSERT_TRUE(layout.work.front().stair);
+  const auto & region=layout.work.front().region;
+  msg::FloorCompletion report;
+  report.start_x=f.start.first;report.start_y=f.start.second;
+  report.transition_area=report.remaining_area=region.area;report.transition_digest=floorDigest(hint);
+  report.ingress_radius=f.model.radius;report.ingress_offset=f.model.offset;
+  report.ingress_bottom=f.model.bottom;report.ingress_height=f.model.height;
+  report.ingress_step=f.model.step;report.ingress_support_probe=f.model.support_probe;
+  msg::FloorRegionEvidence proof;
+  proof.region_id=region.id;proof.area=region.area;proof.classification=msg::FloorRegionEvidence::TRANSITION;
+  proof.floor_cells.assign(region.cells.begin(),region.cells.end());
+  report.regions.push_back(proof);
+  EXPECT_TRUE(completionIngressCurrent(report,f.pair(),f.model,deadline(),&hint));
+  for(int y=12;y<24;++y) {
+    for(int z=2;z<=20;++z)voxel(40,y,z,false);
+    f.floor->data[y*f.width+40]=0;
+  }
+  EXPECT_FALSE(completionIngressCurrent(report,f.pair(),f.model,deadline(),&hint));
+}
+
+TEST(FloorInventory, RuntimeRebindCannotCertifyAuditOrHideAnEntranceChange)
+{
+  ObservedEntrance fixture;
+  auto p=fixture.pair();
+  const auto model=fixture.model;
+  auto local=[&]() {return runtimeInventoryGeometry(p,fixture.start,model,{},0.);};
+  auto full=[&]() {return floorInventoryGeometry(p,model);};
+  FloorInventory entry;
+  entry.layout.complete=entry.layout.projection_complete=true;
+  entry.origin=fixture.start;
+  entry.source=entry.runtime_version=p.version;
+  entry.key=full();entry.runtime_key=local();entry.epoch=4;
+  auto check=[&](){return inventoryUse(entry,p,model,fixture.start,4,full(),local());};
+  EXPECT_EQ(check(),InventoryUse::Exact);
+  fixture.tree->updateNode(octomap::point3d(.075,.075,.3),true);
+  ++p.version.source_digest; ++p.version.octomap_generation;
+  EXPECT_NE(full(),entry.key);
+  EXPECT_EQ(check(),InventoryUse::Runtime);
+  EXPECT_EQ(inventoryUse(entry,p,model,{.451,.851},4,full(),local()),InventoryUse::Runtime);
+  EXPECT_EQ(inventoryUse(entry,p,model,fixture.start,5,full(),local()),InventoryUse::Miss);
+  EXPECT_EQ(inventoryUse(entry,p,model,fixture.start,4,full(),local()+1),InventoryUse::Miss);
+  entry.runtime_version=p.version;
+  ++p.version.source_digest;
+  EXPECT_EQ(check(),InventoryUse::Miss);
+  ++p.version.octomap_generation;
+  fixture.wall(20,18,false);
+  EXPECT_EQ(check(),InventoryUse::Miss);
+}
+TEST(FloorInventory, RemoteOpeningAndNewProjectionInvalidateLocalBinding)
+{
+  ObservedEntrance f;
+  auto p=f.pair();
+  auto key=[&](){return runtimeInventoryGeometry(p,f.start,f.model,{},0.);};
+  for(int y=0;y<f.height;++y)f.floor->data[y*f.width+12]=100;
+  const auto closed=key();
+  f.floor->data[12]=0;
+  EXPECT_NE(closed,key());
+  const auto open=key();
+  f.floor->data[18*f.width+6]=-1;
+  EXPECT_NE(open,key());
+}
+
 TEST(FloorIngress, RemoteJitterReusesOnlyUnchangedRefinementSeeds)
 {
   ObservedEntrance fixture;
