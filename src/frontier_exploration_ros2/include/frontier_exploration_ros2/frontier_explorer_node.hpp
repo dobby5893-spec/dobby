@@ -204,6 +204,7 @@ private:
   bool ingress_review_requested_{false}, ingress_record_fault_{false};
   bool saveIngressReviewProgress();
   int ingress_review_worker_{0};
+  std::map<int,std::pair<uint64_t,std::pair<double,double>>> review_wait_;
   std::map<int64_t,std::vector<int>> ingress_review_scans_;
   bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,
     const std::shared_ptr<const octomap::OcTree> & live,const geometry_msgs::msg::Pose & pose);
@@ -230,7 +231,8 @@ private:
   IdleRecoveryHistory idle_recovery_;
   RandomRecoveryConfig random_sampling_;
   std::mt19937 random_rng_{std::random_device{}()};
-  uint64_t random_epoch_{0};
+  // Only session, motion-mode and recovery fences invalidate active motion.
+  uint64_t random_epoch_{0},residual_context_{0};
   struct RecoveryResult {
     std::optional<geometry_msgs::msg::PoseStamped> goal;
     geometry_msgs::msg::Pose start;

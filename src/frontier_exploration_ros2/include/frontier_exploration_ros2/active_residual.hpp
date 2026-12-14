@@ -114,7 +114,7 @@ struct SpatialRegion {
   return transition || region.state=="verified_inaccessible";
  }
  bool schedulable(double budget)const {
-  if(resolved() || region.state=="provisional_inaccessible" || verified_enclosed || region.observation_proof ||
+  if(resolved() || region.state=="provisional_inaccessible" || region.state=="awaiting_ingress" || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.needsRetry(retry_limit))return true;
@@ -122,6 +122,7 @@ struct SpatialRegion {
  }
  std::string classification(double budget)const {
   if(transition)return "transition";
+  if(region.state=="awaiting_ingress")return "unverified";
   if(region.state=="verified_inaccessible" || region.state=="provisional_inaccessible")return region.state;
   if(region.observation_proof)return "verified_unobservable";
   if(verified_enclosed)return "verified_enclosed";
@@ -204,7 +205,7 @@ public:
  void releaseVisitedCooldown(double now) {
   for(auto & item:regions) {
    auto & r=item.second;
-   if(r.retry_visited_at>0 && now>=r.retry_visited_at && r.enumerated) {
+   if(!r.resolved() && r.region.state!="provisional_inaccessible" && r.retry_visited_at>0 && now>=r.retry_visited_at && r.enumerated) {
     r.retry_visited_at=0;r.enumerated=false;r.scan_remaining=-1;
    }
   }
@@ -228,6 +229,8 @@ public:
    const double floor_z=pair.floor->info.origin.position.z;
    mapHashMix(h,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));mapHashMix(h,w.stair);
    mapHashMix(h,w.region.state=="verified_inaccessible");mapHashMix(h,w.projection_only);
+   mapHashMix(h,w.region.state=="provisional_inaccessible");
+   mapHashMix(h,w.region.state=="awaiting_ingress");
    for(int cell:w.frontier)mapHashMix(h,cell);
    alive.insert(w.region.id);auto it=regions.find(w.region.id);
    const bool checked=it!=regions.end() && (it->second.verified_enclosed ||

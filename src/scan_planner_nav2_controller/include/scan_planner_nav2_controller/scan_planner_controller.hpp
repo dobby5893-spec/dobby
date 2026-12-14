@@ -1,5 +1,6 @@
 #include <atomic>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64_multi_array.hpp>
 #ifndef SCAN_PLANNER_NAV2_CONTROLLER__SCAN_PLANNER_CONTROLLER_HPP_
 #define SCAN_PLANNER_NAV2_CONTROLLER__SCAN_PLANNER_CONTROLLER_HPP_
 
@@ -111,6 +112,8 @@ private:
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stair_mode_sub_;
   std::optional<go2_surface_3d_planner::SurfaceSearchConfig> last_support_plane_;
   std::mutex surface_mutex_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr reservations_sub_;
+  std::vector<go2_surface_3d_planner::SurfaceExclusionRegion> reservations_;
   std::shared_ptr<const octomap::OcTree> surface_map_;
   double surface_map_stamp_{-1.};
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr surface_sub_;

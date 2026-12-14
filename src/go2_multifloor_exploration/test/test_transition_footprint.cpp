@@ -21,6 +21,53 @@ TEST(TransitionFootprint, MarksObservedConnectedStepsWithoutSwallowingAdjacentRo
  // Unobserved continuation and a disconnected elevated object stay unclassified.
  EXPECT_EQ(mask.cells[10*30+24],0);
 }
+TEST(TransitionFootprint, UpperFlightAndBracketedShadowRemainBoundToMeasuredChain)
+{
+ octomap::OcTree tree(.05);
+ StairCandidate stair;
+ stair.chain={{.025,.025,1.55,0.}};
+ for(int x=0;x<7;++x) {
+   if(x==4)continue;
+   const double z=1.55+.05*x;
+   tree.updateNode(octomap::point3d(.025+x*.10,.025,z-.025),true);
+ }
+ tree.updateNode(octomap::point3d(1.525,.025,1.825),true);
+ tree.updateInnerOccupancy();
+ auto mask=transitionFootprint(tree,{stair},20,10,.1,0.,0.,0.,.12,
+   std::chrono::steady_clock::now()+std::chrono::seconds(1));
+ ASSERT_TRUE(mask.complete);
+ EXPECT_EQ(mask.cells[4],100);
+ EXPECT_EQ(mask.cells[6],100);
+ EXPECT_EQ(mask.cells[7],0);
+ EXPECT_EQ(mask.cells[15],0);
+ EXPECT_EQ(stairTreadReservations(tree,{stair}).size(),1u);
+}
+
+TEST(TransitionFootprint, SwitchbackNeedsAscendingReturnsAcrossTheLanding)
+{
+ octomap::OcTree tree(.05);
+ StairCandidate stair;
+ for(int i=0;i<=9;++i) {
+   const double x=.025+.1*i,z=1.1+i*.10;
+   tree.updateNode(octomap::point3d(x,.025,z-.025),true);
+   if(i<3)stair.chain.push_back({x,.025,z,0.});
+ }
+ auto mask=[&](){
+   tree.updateInnerOccupancy();
+   return transitionFootprint(tree,{stair},20,20,.1,0.,0.,0.,.12,
+     std::chrono::steady_clock::now()+std::chrono::seconds(1));
+ };
+ tree.updateNode(octomap::point3d(.925,1.025,1.975),true);
+ EXPECT_EQ(mask().cells[10*20+9],0);
+ for(int i=1;i<=5;++i)
+   tree.updateNode(octomap::point3d(.925-.10*i,1.025,1.975+.10*i),true);
+ const auto m=mask();
+ EXPECT_TRUE(m.complete);
+ EXPECT_EQ(m.cells[10*20+5],100);
+ EXPECT_EQ(m.cells[5*20+9],100);
+ EXPECT_EQ(m.cells[15*20+9],0);
+}
+
 TEST(TransitionFootprint, TreadReservationLeavesRoomUnderSuspendedFlight)
 {
  octomap::OcTree tree(.05);

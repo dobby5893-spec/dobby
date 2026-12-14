@@ -126,7 +126,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   random_stair_sub_=create_subscription<std_msgs::msg::Bool>("/multifloor/stair_mode",
     rclcpp::QoS(1).reliable().transient_local(),[this](std_msgs::msg::Bool::SharedPtr message) {
       if(random_stair_mode_!=message->data) {
-        random_stair_mode_=message->data;++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+        random_stair_mode_=message->data;++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
         random_policy_.last_time=-1;random_avoid_.clear();
       }
     });
@@ -1273,7 +1273,7 @@ void FrontierExplorerNode::requestStopExplorationRuntime(
   const std::string & reason,bool preserve_progress)
 {
   if (floor_session_.phase != msg::FloorSession::CLOSING) revokeFloorCompletion("exploration stopped");
-  ++surface_goal_epoch_; ++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+  ++surface_goal_epoch_; ++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
   if(residual_compute_handle_)residual_compute_client_->async_cancel_goal(residual_compute_handle_);
   if(residual_phase_==ResidualPhase::Navigating)cancelResidualNavigation(SpatialOutcome::StaleMap,"exploration_stop_requested");
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"exploration_stop_requested");
@@ -1314,7 +1314,7 @@ void FrontierExplorerNode::applyFloorSession(const msg::FloorSession & session)
     !canApplySession(floor_session_, session, controlState() == srv::ControlExploration::Request::STATE_IDLE)) return;
   if (session.generation != floor_session_.generation) {
     idle_recovery_.clear();
-    ++random_epoch_;
+    ++random_epoch_;++residual_context_;
     ++surface_goal_epoch_;
     current_floor_completion_.reset();
     current_completion_evidence_.reset();
@@ -3032,7 +3032,7 @@ void FrontierExplorerNode::dispatchClearanceRequest(const GoalDispatchRequest & 
       status=action_msgs::msg::GoalStatus::STATUS_ABORTED;
       error="Recovery action reported success but current measured support/clearance is not verified";
     }
-    ++surface_goal_epoch_;++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+    ++surface_goal_epoch_;++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
     surface_goal_cache_.clear();surface_goal_requests_.clear(); surface_goal_options_.clear(); surface_goal_exclusions_.clear();surface_goal_references_.clear();surface_goal_queue_.clear();
     surface_retry_anchor_.reset();
     random_policy_.last_attempt=get_clock()->now().seconds();

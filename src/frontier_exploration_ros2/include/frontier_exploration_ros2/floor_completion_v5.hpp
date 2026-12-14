@@ -166,7 +166,7 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
      report.boundary_x.size()!=report.boundary_y.size())return false;
   const bool needs_current_ingress=report.transition_area>0. || !terminated;
   const auto inspected=measured_ingress || !needs_current_ingress?FloorIngress{}:
-    inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
+    inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline,stair_hint);
   const auto & ingress=measured_ingress?*measured_ingress:inspected;
   if(needs_current_ingress && (!ingress.bounded_complete ||
      (!terminated && hasInaccessibleResiduals(report) && !ingress.complete)))return false;
@@ -259,9 +259,13 @@ inline bool floorAuthorizationCurrent(const msg::FloorCompletion & report,const 
   const std::function<bool(int)> & terminated={},bool verified_spatial_start=false)
 {
   const auto model=floorIngressModel(body);
-  const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline);
-  return completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress,terminated) &&
-    physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress,terminated,verified_spatial_start);
+  const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline,stair_hint);
+  if(!completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress,terminated))return false;
+  const auto excluded=[&](int cell) {
+    return (terminated && terminated(cell)) ||
+      (report.transition_area>0. && stair_hint && verifiedStairColumn(*pair.floor,*stair_hint,ingress,cell));
+  };
+  return physicalFloorInventoryCurrent(report,pair,body,deadline,&ingress,excluded,verified_spatial_start);
 }
 
 inline std::optional<VerifiedFloorCompletion> verifyFloorCompletion(const msg::FloorCompletion & m)

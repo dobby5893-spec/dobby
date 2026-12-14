@@ -3,6 +3,7 @@
 
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/floor_termination.hpp"
+#include "frontier_exploration_ros2/floor_inventory.hpp"
 #include "frontier_exploration_ros2/floor_completion_v5.hpp"
 
 namespace frontier_exploration_ros2
@@ -595,5 +596,54 @@ TEST(FloorIngress, WidenedEntranceRestoresSchedulingAndInvalidatesReportWitness)
   EXPECT_TRUE(book.next(180));
   EXPECT_FALSE(book.audit(180,fixture.start,fixture.model).handoff());
 }
+TEST(FloorTermination, StableWitnessWaitDoesNotScanOrAuthorize)
+{
+  ObservedEntrance fixture;
+  auto layout=fixture.classified();
+  ASSERT_EQ(layout.work.size(),1u);
+  auto & work=layout.work.front();
+  work.region.state="awaiting_ingress";
+  ActiveResidualBook book;
+  book.sync(layout,fixture.pair(),{},0.,.5);
+  EXPECT_FALSE(book.next(180.));
+  EXPECT_TRUE(book.waitingForEvidence(180.));
+  EXPECT_FALSE(book.audit(180.,fixture.start,fixture.model).handoff());
+  fixture.open(12);
+  book.sync(fixture.classified(),fixture.pair(),{},0.,.5);
+  EXPECT_TRUE(book.next(180.));
+}
+
+TEST(FloorIngress, RemoteJitterReusesOnlyUnchangedRefinementSeeds)
+{
+  ObservedEntrance fixture;
+  auto pair=fixture.pair();
+  FloorInventory inv;
+  inv.layout=fixture.classified();
+  inv.refinements.emplace(1,true);
+  inv.origin={.061,.86};
+  EXPECT_TRUE(inventoryOriginCurrent(inv,pair,fixture.model,{.093,.86}));
+  EXPECT_FALSE(inventoryOriginCurrent(inv,pair,fixture.model,{.112,.86}));
+  inv.origin={.811,.86};
+  EXPECT_FALSE(inventoryOriginCurrent(inv,pair,fixture.model,{.84,.86}));
+}
+
+TEST(FloorIngress, UpperProjectionCannotHideOrdinaryBypass)
+{
+  auto floor=nav_msgs::msg::OccupancyGrid{};
+  floor.data={-1,-1,100};
+  auto hint=floor;hint.data={100,100,100};
+  FloorIngress ingress;
+  ingress.complete=ingress.bounded_complete=true;
+  ingress.possible={1,1,1};
+  ingress.nominal_possible={0,0,0};
+  ingress.ordinary_possible={1,0,0};
+  EXPECT_FALSE(verifiedTransitionCell(floor,hint,ingress,0));
+  EXPECT_TRUE(verifiedTransitionCell(floor,hint,ingress,1));
+  EXPECT_FALSE(verifiedTransitionCell(floor,hint,ingress,2));
+  EXPECT_TRUE(verifiedStairColumn(floor,hint,ingress,2));
+  ingress.nominal_possible[2]=1;
+  EXPECT_FALSE(verifiedStairColumn(floor,hint,ingress,2));
+}
+
 }  // namespace
 }  // namespace frontier_exploration_ros2

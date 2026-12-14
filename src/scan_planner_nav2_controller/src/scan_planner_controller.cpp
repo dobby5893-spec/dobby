@@ -102,6 +102,20 @@ void ScanPlannerController::configure(
     surface_config_.continuous_floor_region = go2_surface_3d_planner::getOrDeclareParameter<std::vector<double>>(node_, "continuous_floor_region", {});
     stair_mode_sub_=node_->create_subscription<std_msgs::msg::Bool>("/multifloor/stair_mode",rclcpp::QoS(1).reliable().transient_local(),
       [this](std_msgs::msg::Bool::SharedPtr msg){stair_mode_.store(msg->data);});
+    // An updated stair detection only affects a floor command if the
+    // actual forward sweep enters a newly reserved support surface.
+    reservations_sub_=node_->create_subscription<std_msgs::msg::Float64MultiArray>(
+      "/multifloor/stair_regions",rclcpp::QoS(1).reliable().transient_local(),
+      [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr msg) {
+        if(msg->layout.dim.empty() || msg->layout.dim.front().label!=planner_frame_)return;
+        try {
+          auto value=go2_surface_3d_planner::decodeSurfaceRegions(msg->data);
+          std::lock_guard<std::mutex> lock(surface_mutex_);
+          reservations_=std::move(value);
+        }catch(const std::invalid_argument & e) {
+          RCLCPP_WARN(node_->get_logger(),"Ignored invalid stair reservations: %s",e.what());
+        }
+      });
     surface_config_.snap_radius = 0.0;
     surface_config_.snap_vertical_range = 0.20;
     surface_config_.max_step_height = go2_surface_3d_planner::getOrDeclareParameter<double>(node_,plugin_name_ + ".max_step_height", 0.12);
@@ -136,7 +150,8 @@ void ScanPlannerController::configure(
 void ScanPlannerController::cleanup()
 {
   surface_sub_.reset();
-  {std::lock_guard<std::mutex> lock(surface_mutex_); surface_map_.reset();}
+  reservations_sub_.reset();
+  {std::lock_guard<std::mutex> lock(surface_mutex_); surface_map_.reset();reservations_.clear();}
   path_pub_.reset();
   replan_pub_.reset();failed_turn_pub_.reset();unsupported_pub_.reset();
   command_sub_.reset();
@@ -338,6 +353,10 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     checker->setBodyReferenceHeight(height_offset);
   }
   auto collision_config = surface_config_;
+  if(flat_motion) {
+    std::lock_guard<std::mutex> lock(surface_mutex_);
+    collision_config.excluded_regions=reservations_;
+  }
   collision_config.flat_support_requires_prior=stair_mode_.load() || stair_path_.load();
   // The controller needs hard collision clearance only, not the A* soft-cost band.
   collision_config.preferred_clearance = collision_config.clearance_margin;

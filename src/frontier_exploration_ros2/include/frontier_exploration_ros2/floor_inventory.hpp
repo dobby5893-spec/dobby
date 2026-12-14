@@ -27,6 +27,9 @@ struct FloorInventory
   ResidualLayout layout;
   uint64_t key{0};
   uint64_t epoch{0};
+  std::pair<double,double> origin{};
+  MapVersion source;
+  double stamp{0.};
   FloorInventoryRefinements refinements;
 };
 
@@ -48,6 +51,36 @@ inline ResidualLayout extractFloorInventory(const PairedFloorMap & pair,
     work.frontier.clear();
   }
   return layout;
+}
+
+// A seed outside a refinement crop cannot affect its answer. Reuse
+// across pose jitter only when every potentially read seed is unchanged.
+inline bool inventoryOriginCurrent(const FloorInventory & result,const PairedFloorMap & pair,
+  const FloorIngressModel & model,std::pair<double,double> start)
+{
+  const auto & info=pair.floor->info;
+  const double res=info.resolution;
+  const auto locate=[&](const std::pair<double,double> & p) {
+    return std::make_pair(int(std::floor(4*(p.first-info.origin.position.x)/res)),
+      int(std::floor(4*(p.second-info.origin.position.y)/res)));
+  };
+  const auto a=locate(result.origin),b=locate(start);
+  if(a==b)return true;
+  if(a.first/4!=b.first/4 || a.second/4!=b.second/4)return false;
+  if(result.refinements.empty())return true;
+  const int pad=std::ceil((2*(model.radius+std::abs(model.offset))+pair.tree->getResolution())/res);
+  for(const auto & w:result.layout.work) {
+    if(w.stair || w.proof || w.projection_only)continue;
+    int left=info.width,bottom=info.height,right=-1,top=-1;
+    for(int cell:w.region.cells) {
+      const int x=cell%info.width,y=cell/info.width;
+      left=std::min(left,x);right=std::max(right,x);
+      bottom=std::min(bottom,y);top=std::max(top,y);
+    }
+    if(b.first/4>=left-pad && b.first/4<=right+pad &&
+       b.second/4>=bottom-pad && b.second/4<=top+pad)return false;
+  }
+  return true;
 }
 
 inline uint64_t floorRefinementKey(const PairedFloorMap & pair,const FloorIngressModel & model,
@@ -74,7 +107,24 @@ inline uint64_t floorRefinementKey(const PairedFloorMap & pair,const FloorIngres
   mapHashMix(hash,floorSchemaDigest(*pair.floor));
   mapHashDouble(hash,voxel);
   mapHashDouble(hash,ingress.low_feet);mapHashDouble(hash,ingress.high_feet);
-  mapHashMix(hash,std::floor(2*(start.first-x)/res));mapHashMix(hash,std::floor(2*(start.second-y)/res));
+  // Outside the crop every edge already seeds the optimistic search.
+  // A different remote pose cannot change this certificate.
+  const double left=x+std::max(0,int(min_x)-int(std::ceil((2*reach+voxel)/res)))*res;
+  const double bottom=y+std::max(0,int(min_y)-int(std::ceil((2*reach+voxel)/res)))*res;
+  const double right=x+std::min(double(width),max_x+1.+std::ceil((2*reach+voxel)/res))*res;
+  const double top=y+std::min(double(info.height),max_y+1.+std::ceil((2*reach+voxel)/res))*res;
+  const bool inside=start.first>=left && start.first<right && start.second>=bottom && start.second<top;
+  mapHashMix(hash,inside);
+  if(inside){
+    mapHashMix(hash,std::floor(4*(start.first-left)/res));
+    mapHashMix(hash,std::floor(4*(start.second-bottom)/res));
+  }
+  // Connectivity of a raised entry can change beyond the crop.
+  for(const auto & p:ingress.raised) {
+    const double d=reach+res+p.half;
+    if(p.x+d<left || p.x-d>right || p.y+d<bottom || p.y-d>top)continue;
+    for(double v:{p.x,p.y,p.top,p.half})mapHashDouble(hash,v);
+  }
   std::apply([&](auto... value){(mapHashDouble(hash,value),...);},model.values());
   for(auto it=pair.tree->begin_leafs_bbx(lo,hi),end=pair.tree->end_leafs_bbx();it!=end;++it) {
     const auto & key=it.getKey();
@@ -108,16 +158,19 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   RCLCPP_INFO(logger,"Floor inventory ingress start generation=%lu",pair.version.octomap_generation);
   const OccupancyGrid2d grid(pair.floor);
   const auto model=floorIngressModel(config);
-  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass);
+  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition);
   report("ingress",begin,5000.);
   FloorInventory result;
+  result.origin=start;
+  result.source=pair.version;
+  result.stamp=pair.source_stamp;
   const auto extracted=Clock::now();
   RCLCPP_INFO(logger,"Floor inventory region extraction start generation=%lu",pair.version.octomap_generation);
   auto & layout=result.layout;
   layout=extractFloorInventory(pair,start,boundary,margin,transition,proofs,ingress,
     verified_spatial_start,complete_pass);
   report("region extraction",extracted,1000.);
-  if(!layout.complete)return result;
+  if(!layout.complete || !ingress.complete){layout.complete=false;return result;}
   const auto refine_started=Clock::now();
   auto next_slice=refine_started+refinement_slice;
   FloorIngressRefinementTiming refinement;
@@ -144,8 +197,13 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   report("refinement",refine_started,std::chrono::duration<double,std::milli>(refinement_slice).count());
   const auto projection_started=Clock::now();
   RCLCPP_INFO(logger,"Floor inventory projection start generation=%lu",pair.version.octomap_generation);
+  // The Manager reconstructs the same mask only for a nonzero transition
+  // area. A known projection never contributes area or establishes a stair.
+  const bool bound=transition && std::any_of(layout.work.begin(),layout.work.end(),
+    [](const auto & w){return w.stair;});
   layout.projection_complete=appendProjectionObservationTasks(layout,pair,ingress,config,boundary,margin,
-    complete_pass,[&](int cell){return proofs[cell]!=0;});
+    complete_pass,[&](int cell){return proofs[cell]!=0 ||
+      (bound && verifiedStairColumn(*pair.floor,*transition,ingress,cell));});
   report("projection",projection_started,1000.);
   RCLCPP_INFO(logger,"Floor inventory worker complete generation=%lu elapsed_ms=%.2f tasks=%zu complete=%d refinements_reused=%zu",
     pair.version.octomap_generation,std::chrono::duration<double,std::milli>(Clock::now()-begin).count(),

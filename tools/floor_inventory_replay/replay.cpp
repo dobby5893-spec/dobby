@@ -1,3 +1,4 @@
+#include "go2_multifloor_exploration/transition_footprint.hpp"
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/floor_inventory.hpp"
 #include "go2_multifloor_exploration/floor_slice.hpp"
@@ -7,7 +8,8 @@
 
 int main(int argc,char **argv)
 {
-  if(argc!=5 && argc!=6)return 2;
+  // map.ot x y floor_z [expected_tasks] or map.ot x y floor_z feet_z yaw
+  if(argc!=5 && argc!=6 && argc!=7)return 2;
   using namespace frontier_exploration_ros2;
   using Clock=std::chrono::steady_clock;
   std::shared_ptr<octomap::AbstractOcTree> raw(octomap::AbstractOcTree::read(argv[1]));
@@ -35,6 +37,20 @@ int main(int argc,char **argv)
   int sx=0,sy=0;
   if(!grid.worldToMapNoThrow(start.first,start.second,sx,sy))return 4;
   std::cout<<"tree_nodes="<<tree->size()<<" robot_start_cell="<<int(grid.getCost(sx,sy))<<"\n";
+  std::optional<nav_msgs::msg::OccupancyGrid> hint;
+  if(argc==7) {
+    using namespace go2_multifloor_exploration;
+    auto detection=config;
+    detection.search_deadline=Clock::time_point::max();
+    detection.clearance_margin=.01;detection.snap_radius=.15;detection.infer_flat_support=true;
+    const SurfacePoint feet{start.first,start.second,std::stod(argv[5]),std::stod(argv[6])};
+    const auto scan=detectStairs(*tree,detection,feet,StairOptions{});
+    const auto mask=transitionFootprint(*tree,scan.candidates,data.width,data.height,
+      data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max());
+    if(scan.timed_out || !mask.complete)return 6;
+    hint=*floor;hint->data=mask.cells;
+    std::cout<<"stairs="<<scan.candidates.size()<<" marked="<<mask.marked<<"\n";
+  }
   rclcpp::init(0,nullptr);
   auto node=std::make_shared<rclcpp::Node>("floor_inventory_replay");
   rclcpp::executors::SingleThreadedExecutor executor;
@@ -49,7 +65,7 @@ int main(int argc,char **argv)
     last=now;
   });
   auto future=std::async(std::launch::async,[&] {
-    return buildFloorInventory(pair,start,config,boundary,.15,nullptr,
+    return buildFloorInventory(pair,start,config,boundary,.15,hint?&*hint:nullptr,
       std::vector<int>(floor->data.size()),false,node->get_logger(),std::chrono::milliseconds(100));
   });
   while(future.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) {
@@ -60,6 +76,44 @@ int main(int argc,char **argv)
   std::cout<<"tasks="<<inventory.layout.work.size()<<" complete="<<inventory.layout.complete
     <<" projection_complete="<<inventory.layout.projection_complete<<" heartbeat_ticks="<<ticks
     <<" max_gap_ms="<<maximum_gap_ms<<"\n";
+  if(hint) {
+    // A single frozen source has neither independent generations nor
+    // post-arrival review scans. Do not manufacture durable certificates.
+    auto layout=inventory.layout;
+    unsigned waiting=0,waiting_cells=0,other=0,other_cells=0,marked=0;
+    for(auto & w:layout.work) {
+      if(w.projection_only)continue;
+      for(int cell:w.region.cells)marked+=hint->data.at(cell)==100;
+      if(w.stair)continue;
+      if(!w.proof && w.region.state=="verified_inaccessible") {
+        ++waiting;waiting_cells+=w.region.cells.size();
+        w.region.state="awaiting_ingress";
+      }else {
+        ++other;other_cells+=w.region.cells.size();
+      }
+      int cell=w.region.cells.front();
+      const auto xy=grid.mapToWorld(cell%data.width,cell/data.width);
+      std::cout<<"first_cell="<<xy.first<<","<<xy.second<<" n="<<w.region.cells.size()
+        <<" state="<<(w.region.state.empty()?"open":w.region.state)<<"\n";
+    }
+    ActiveResidualBook book;
+    book.sync(layout,pair,boundary,.15,.6);
+    auto audit=book.audit(180.,start,model);
+    audit.complete=layout.complete && layout.projection_complete;
+    if(audit.transition>0.)audit.transition_hash=floorDigest(*hint);
+    auto count=std::count_if(audit.regions.begin(),audit.regions.end(),
+      [](const auto & r){return r.state=="unverified";});
+    for(const auto & r:audit.regions)if(r.state!="unverified" && r.state!="transition") {
+      const auto xy=grid.mapToWorld(r.cells.front()%data.width,r.cells.front()/data.width);
+      std::cout<<"audit_exception="<<xy.first<<","<<xy.second<<" state="<<r.state
+        <<" cells="<<r.cells.size()<<"\n";
+    }
+    std::cout<<"raw_area="<<audit.remaining<<" masked_unknown="<<marked
+      <<" transition_area="<<audit.transition<<" pending_area="<<audit.pending
+      <<" unverified="<<count<<" pending_witness="<<waiting<<" witness_cells="<<waiting_cells
+      <<" other="<<other<<" other_cells="<<other_cells<<" projection="<<audit.projection_pending
+      <<" audit_handoff="<<audit.handoff()<<"\n";
+  }
   if(std::getenv("REPLAY_STANCES")) {
     // Fixed synthetic mount for comparable scheduling benchmarks, not a live TF.
     VisibilitySensor sensor;sensor.z=.35;
@@ -85,14 +139,14 @@ int main(int argc,char **argv)
     std::cout<<"batches="<<batches<<" selected="<<selected<<" rejected="<<rejected
       <<" elapsed="<<std::chrono::duration<double>(Clock::now()-begin).count()<<std::endl;
   }
-  const bool match=argc==5 || inventory.layout.work.size()==std::stoul(argv[5]);
+  const bool match=argc!=6 || inventory.layout.work.size()==std::stoul(argv[5]);
   auto next=pair;
   ++next.version.octomap_generation;
   auto updated=std::make_shared<octomap::OcTree>(*tree);
   updated->updateNode(octomap::point3d(floor->info.origin.position.x-2.,start.second,z+.3),true);
   next.tree=updated;
   const bool unchanged_geometry=floorInventoryGeometry(pair,model)==floorInventoryGeometry(next,model);
-  const auto cached=buildFloorInventory(next,start,config,boundary,.15,nullptr,
+  const auto cached=buildFloorInventory(next,start,config,boundary,.15,hint?&*hint:nullptr,
     std::vector<int>(floor->data.size()),false,node->get_logger(),std::chrono::seconds(5),inventory.refinements);
   auto identities=[](const ResidualLayout & layout) {
     std::vector<uint64_t> regions;

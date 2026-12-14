@@ -41,8 +41,11 @@ inline TransitionFootprint transitionFootprint(
  double max_step,std::chrono::steady_clock::time_point deadline) {
  TransitionFootprint result;result.cells.assign(width*height,0);
  if(stairs.empty()){result.complete=true;return result;}
- const double nan=std::numeric_limits<double>::quiet_NaN();
- std::vector<double> tops(width*height,nan);
+ // Keep separate return heights. A ceiling above a low tread must not
+ // erase that tread. The measured chain, not an absolute Z cutoff, seeds
+ // the search; one cell cannot accumulate a stack of fictitious steps.
+ struct Level {double z;int group{-1};};
+ std::vector<std::vector<Level>> tops(width*height);
  const double r=tree.getResolution();
  auto expired=[&](){return std::chrono::steady_clock::now()>=deadline;};
  if(expired())return result;
@@ -50,7 +53,7 @@ inline TransitionFootprint transitionFootprint(
   if(expired())return result;
   if(!tree.isNodeOccupied(*it))continue;
   double top=it.getZ()+it.getSize()*.5;
-  if(top<floor+.10 || top>floor+1.60)continue;
+  if(top<floor+.10)continue;
   int xmin=std::max(0,int(std::floor((it.getX()-it.getSize()*.5-ox)/resolution)));
   int xmax=std::min(width-1,int(std::floor((it.getX()+it.getSize()*.5-ox-1e-7)/resolution)));
   int ymin=std::max(0,int(std::floor((it.getY()-it.getSize()*.5-oy)/resolution)));
@@ -68,29 +71,163 @@ inline TransitionFootprint transitionFootprint(
     if(n && tree.isNodeOccupied(n))vertical=true;
    }
    if(vertical)continue;
-   auto & z=tops[y*width+x];if(!std::isfinite(z) || top>z)z=top;
+   auto & column=tops[y*width+x];
+   if(std::none_of(column.begin(),column.end(),[&](const Level & l){
+      return std::abs(l.z-top)<r*.5;
+   }))column.push_back({top});
   }
  }
- std::vector<int> queue;
+ struct Node {int cell;double z;int group;};
+ std::vector<Node> queue;
+ std::vector<int> parent;
+ auto root=[&](int g){while(parent[g]!=g)g=parent[g];return g;};
+ auto visit=[&](int cell,double z,double tolerance,int group) {
+  for(auto & level:tops[cell]) {
+   if(std::abs(level.z-z)>tolerance+1e-6)continue;
+   if(level.group>=0){parent[root(level.group)]=root(group);continue;}
+   level.group=group;
+   queue.push_back({cell,level.z,group});
+   if(!result.cells[cell]){result.cells[cell]=100;++result.marked;}
+  }
+ };
  for(const auto & stair:stairs)for(const auto & p:stair.chain) {
-  int x=std::floor((p.x-ox)/resolution),y=std::floor((p.y-oy)/resolution);
-  if(x<0 || y<0 || x>=width || y>=height)continue;
-  int i=y*width+x;
-  if(std::isfinite(tops[i]) && std::abs(tops[i]-p.z)<=r+.01 && !result.cells[i]){
-   result.cells[i]=100;queue.push_back(i);
+  const int x=std::floor((p.x-ox)/resolution),y=std::floor((p.y-oy)/resolution);
+  if(x>=0 && y>=0 && x<width && y<height) {
+   const int group=parent.size();
+   parent.push_back(group);
+   visit(y*width+x,p.z,r+.01,group);
   }
  }
  for(size_t head=0;head<queue.size();++head) {
   if(expired())return result;
-  int i=queue[head],x=i%width,y=i/width;
+  const auto [i,z,group]=queue[head];
+  const int x=i%width,y=i/width;
   for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
    if(dx==0 && dy==0)continue;
-   int nx=x+dx,ny=y+dy,j=ny*width+nx;
-   if(nx<0 || ny<0 || nx>=width || ny>=height || result.cells[j] || !std::isfinite(tops[j]))continue;
-   if(std::abs(tops[j]-tops[i])>max_step+1e-6)continue;
-   result.cells[j]=100;queue.push_back(j);
+   const int nx=x+dx,ny=y+dy;
+   if(nx<0 || ny<0 || nx>=width || ny>=height)continue;
+   visit(ny*width+nx,z,max_step,group);
+   // A single missing return may interrupt the measured rim. The two
+   // real endpoints must still be within ONE step of each other.
+   if((dx==0 || dy==0) && 2*resolution<=StairOptions{}.maximum_run && tops[ny*width+nx].empty() &&
+      nx+dx>=0 && ny+dy>=0 && nx+dx<width && ny+dy<height)
+     visit((ny+dy)*width+nx+dx,z,max_step,group);
   }
  }
- result.complete=true;result.marked=queue.size();return result;
+ // On a switchback, the middle of the landing can be shadowed.
+ // Require a measured far rim at the landing elevation AND a sequence
+ // of real ascending returns in the reverse direction before joining it.
+ // No interpolated return is ever used to establish the next rise.
+ const StairOptions opt;
+ // Distances are between cell centres. Include the two projected half-cells.
+ const double span=2*opt.landing_radius+opt.maximum_run+resolution;
+ const auto first_count=queue.size();
+ for(const auto & stair:stairs) {
+  if(stair.chain.size()<size_t(opt.minimum_steps))continue;
+  const double ux=std::cos(stair.region.yaw),uy=std::sin(stair.region.yaw);
+  const auto & start=stair.chain.front();
+  auto project=[&](int i) {
+   const double dx=ox+(i%width+.5)*resolution-start.x;
+   const double dy=oy+(i/width+.5)*resolution-start.y;
+   return std::make_pair(ux*dx+uy*dy,ux*dy-uy*dx);
+  };
+  auto offset=[&](int i,double along,double across) {
+   const int x=i%width+std::lround((along*ux-across*uy)/resolution);
+   const int y=i/width+std::lround((along*uy+across*ux)/resolution);
+   return x>=0 && x<width && y>=0 && y<height?y*width+x:-1;
+  };
+  const size_t follow=queue.size();
+  double extent=0.;
+  for(size_t k=0;k<first_count;++k)
+   extent=std::max(extent,project(queue[k].cell).first);
+  for(size_t k=0;k<first_count;++k) {
+   if(expired())return result;
+   const auto node=queue[k];
+   if(node.z<stair.chain.back().z+opt.minimum_chain_rise)continue;
+   const auto [run,side]=project(node.cell);
+   if(run<opt.maximum_run || std::abs(side)>span)continue;
+   for(int sign:{-1,1})for(int step=1;step*resolution<=span;step++) {
+    if(step*resolution<opt.minimum_width)continue;
+    // Opposite rim returns may be staggered by one projected cell.
+    for(int stagger:{0,-1,1}) {
+     const int end=offset(node.cell,stagger*resolution,sign*step*resolution);
+     if(end<0 || result.cells[end])continue;
+     for(const auto & rim:tops[end]) {
+      if(rim.group>=0 || std::abs(rim.z-node.z)>max_step+1e-6)continue;
+      double z=rim.z,last=0.;
+      std::vector<std::pair<int,double>> rises;
+      for(int n=1;n*resolution<=run && n*resolution-last<=opt.maximum_run+1e-6;++n) {
+       const int i=offset(end,-n*resolution,0.);
+       if(i<0)break;
+       double next=z;
+       for(const auto & l:tops[i])if(l.z>=z+opt.minimum_rise && l.z<=z+max_step+1e-6)
+         next=std::max(next,l.z);
+       if(next==z)continue;
+       rises.emplace_back(i,next);z=next;last=n*resolution;
+       if(rises.size()>=size_t(opt.minimum_steps) && z-rim.z>=opt.minimum_chain_rise) {
+        visit(end,rim.z,r*.5,node.group);
+        for(auto [cell,top]:rises)visit(cell,top,r*.5,node.group);
+        break;
+       }
+      }
+     }
+    }
+   }
+  }
+  for(size_t k=follow;k<queue.size();++k) {
+   if(expired())return result;
+   const auto node=queue[k];
+   for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+    if(!dx && !dy)continue;
+    const int x=node.cell%width+dx,y=node.cell/width+dy;
+    if(x<0 || y<0 || x>=width || y>=height)continue;
+    const int i=y*width+x;
+    auto [run,side]=project(i);
+    if(run<0. || run>extent+opt.landing_radius || std::abs(side)>2*span)continue;
+    visit(i,node.z,max_step,node.group);
+    if((dx==0 || dy==0) && tops[i].empty() && 2*resolution<=opt.maximum_run &&
+       x+dx>=0 && y+dy>=0 && x+dx<width && y+dy<height) {
+      const int next=(y+dy)*width+x+dx;
+      auto [along,across]=project(next);
+      if(along>=0. && along<=extent+opt.landing_radius && std::abs(across)<=2*span)
+        visit(next,node.z,max_step,node.group);
+    }
+   }
+  }
+ }
+ // Only interpolate a missing projection between measured returns of
+ // this same connected surface. Interpolated cells never seed the flood
+ // or reserve a footstep. The lower-floor ingress check is independent.
+ for(const auto & node:queue) {
+  if(expired())return result;
+  const int x=node.cell%width,y=node.cell/width;
+  for(int stride:{1,width}) {
+   const int limit=stride==1?width-x:height-y;
+   for(int k=1;k<limit && (k-1)*resolution<=span;++k) {
+    const int end=node.cell+k*stride;
+    if(result.cells[end]!=100)continue;
+    if(std::any_of(tops[end].begin(),tops[end].end(),[&](const Level & l){
+       return l.group>=0 && root(l.group)==root(node.group) && std::abs(l.z-node.z)<=max_step+1e-6;
+    }))for(int j=1;j<k;++j) {
+      auto & mark=result.cells[node.cell+j*stride];
+      if(!mark)mark=50;
+    }
+    break;
+   }
+  }
+ }
+ for(size_t i=0;i<result.cells.size();++i) {
+  auto & mark=result.cells[i];
+  if(!mark)continue;
+  // Never suppress a distinct raised surface below the projection.
+  const bool alternative=std::any_of(tops[i].begin(),tops[i].end(),[&](const Level & l) {
+    return l.group<0 && l.z>floor+2*max_step;
+  });
+  if(alternative) {
+    if(mark==100)--result.marked;
+    mark=0;
+  }else if(mark==50){mark=100;++result.marked;}
+ }
+ result.complete=!expired();return result;
 }
 }
