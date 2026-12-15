@@ -85,6 +85,46 @@ TEST(ActiveResidual, NoGainKeepsOtherValidSpatialOptionsEligible) {
  a.cell=2;a.pose.x=1;a.outcome=SpatialOutcome::Ready;r.attempts[2]=a;
  EXPECT_EQ(b.next(180),id);EXPECT_EQ(b.best(id)->cell,2);EXPECT_EQ(b.audit(180,{.5,1.5}).status(),CompletionStatus::INCOMPLETE);
 }
+TEST(ActiveResidual, LocalWorkerSurvivesAnOuterGeometryChangeButRechecksAfterPass)
+{
+ auto p=scene(180);
+ auto l=layout(*p);
+ ActiveResidualBook book;
+ book.sync(l,*p,{},0,.5);
+ auto & r=book.regions.begin()->second;
+ const auto hash=r.dependency_hash;
+ const int cell=r.region.cells.front();
+ auto xy=OccupancyGrid2d(p->floor).mapToWorld(cell%180,cell/180);
+ auto t=std::make_shared<octomap::OcTree>(*p->tree);
+ t->updateNode(octomap::point3d(xy.first+2.,xy.second,.3),true);
+ p->tree=t;++p->version.octomap_generation;
+ r.cursor=12;r.scan_remaining=3;
+ book.sync(l,*p,{},0,.5);
+ EXPECT_EQ(hash,r.dependency_hash);
+ EXPECT_EQ(3,r.scan_remaining);
+ r.enumerated=true;r.stance_exhausted=true;
+ book.sync(l,*p,{},0,.5);
+ EXPECT_TRUE(book.next(180.));
+}
+
+TEST(ActiveResidual, ExhaustedStancesWaitUntilNewEvidence)
+{
+ auto p=scene(180);
+ auto l=layout(*p);
+ ActiveResidualBook book;
+ book.sync(l,*p,{},0,.5);
+ auto & region=book.regions.begin()->second;
+ region.stance_exhausted=true;
+ region.enumerated=true;
+ region.route_origin=std::make_pair(.2,.2);
+ ++p->version.octomap_generation;
+ book.sync(l,*p,{},0,.5);
+ EXPECT_FALSE(book.next(180.));
+ EXPECT_FALSE(book.audit(180.,{.2,.2}).handoff());
+ EXPECT_TRUE(book.changedOrigin(1.,.2,180.));
+ EXPECT_TRUE(book.next(180.));
+}
+
 TEST(ActiveResidual, ExhaustedSameMapDoesNotRescheduleSameTimeoutForever) {
  auto p=scene();ActiveResidualBook b;b.sync(layout(*p),*p,{},0,.5);auto & r=b.regions.begin()->second;r.enumerated=true;
  SpatialAttempt a;a.cell=1;a.outcome=SpatialOutcome::Timeout;a.retries=r.retry_limit;r.attempts[1]=a;

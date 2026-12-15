@@ -98,6 +98,29 @@ TEST(TransitionFootprint, TreadReservationLeavesRoomUnderSuspendedFlight)
  EXPECT_FALSE(go2_surface_3d_planner::SurfaceGraph(tree,config).isWalkableSurface(stair.chain.front()));
 }
 
+TEST(TransitionFootprint, MapFrameHistoryAndLowSectionRoundTrip)
+{
+ octomap::OcTree tree(.05);
+ StairCandidate stair;
+ for(int x=0;x<4;++x) {
+   const double z=-.25+.1*x;
+   stair.chain.push_back({-.975+x*.1,.025,z,0.});
+   tree.updateNode(octomap::point3d(-.975+x*.1,.025,z-.025),true);
+ }
+ stair.first_tread=stair.chain.front();stair.target=stair.chain.back();
+ stair.region={-.8,0.,0.,.3,.4,-.5,.3};
+ auto history=stairHistory({stair});
+ auto restore=restoredStairs(history);
+ ASSERT_EQ(restore.size(),1u);
+ EXPECT_EQ(history,stairHistory(restore));
+ EXPECT_TRUE(restoredStairs(history+" corrupt").empty());
+ auto m=transitionFootprint(tree,restore,40,20,float(.1),-2.,-1.,-.35,.12,
+   std::chrono::steady_clock::now()+std::chrono::seconds(2));
+ ASSERT_TRUE(m.complete);
+ EXPECT_EQ(m.cells[10*40+11],90);
+ EXPECT_EQ(m.cells[9*40+11],0);
+}
+
 TEST(TransitionFootprint, MissingStairEvidenceAndTimeoutNeverFillSpace) {
  octomap::OcTree tree(.05);
  auto empty=transitionFootprint(tree,{},10,10,.1,0,0,0,.12,std::chrono::steady_clock::now());

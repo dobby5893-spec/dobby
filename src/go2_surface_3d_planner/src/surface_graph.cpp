@@ -740,7 +740,10 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
     const SurfacePoint point{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
       a.z + t * (b.z - a.z), a.yaw + t * turn};
     if(!details) {
-      if(!hasSupport(point) || !hasClearance(point))return false;
+      if(!hasSupport(point) || !hasClearance(point)){
+        if(i>0 && i<steps)++rejected_sweeps_;
+        return false;
+      }
       continue;
     }
     const bool support=hasSupport(point);

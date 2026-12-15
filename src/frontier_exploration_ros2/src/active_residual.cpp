@@ -322,15 +322,21 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      out.region.route_height_band=heights;
      const auto route_started=Clock::now();
      try {
-      auto path=SurfaceGraph(*pair.tree,route_config).plan(origin,*stance);
+      const auto search=[&]{
+        SurfaceGraph planner(*pair.tree,route_config);
+        auto path=planner.plan(origin,*stance);
+        out.rejection.sweeps+=planner.rejectedSweeps();
+        return path;
+      };
+      auto path=search();
       // Preserve v4's existing coarse-to-fine route verification, including
       // its full body/swept-motion checks and the same bounded route deadline.
       if(path.empty() && route_config.xy_resolution>pair.tree->getResolution()*.5) {
        route_config.xy_resolution=pair.tree->getResolution()*.5;
-       path=SurfaceGraph(*pair.tree,route_config).plan(origin,*stance);
+       path=search();
       }
       out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
-      if(path.empty()){route_rejected=true;continue;}
+      if(path.empty()){++out.rejection.no_path;route_rejected=true;continue;}
       for(size_t i=1;i<path.size();++i)
        option.route_length+=std::hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
       std::set<int> novel_entrances(option.visible_cells.begin(),option.visible_cells.end());
@@ -344,6 +350,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       option.outcome=SpatialOutcome::Ready;
      }catch(const SurfaceSearchTimeout &){
       out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
+      ++out.rejection.route_timeout;
       option.outcome=SpatialOutcome::Timeout;
      }
      option.visible_count=option.visible_cells.size();option.coverage_hash=mapHashSeed();
@@ -420,13 +427,13 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     }
     const auto & order=*out.region.order;
     const int count=static_cast<int>(order.size());
-    if(out.region.scan_remaining<0)out.region.scan_remaining=count;
+    if(out.region.scan_remaining<0 || out.region.scan_remaining>count)out.region.scan_remaining=count;
     const auto slice=Clock::now()+std::chrono::milliseconds(100);
     while(out.region.scan_remaining>0) {
      // Yield after expensive route checks. Amortize cheap rejections without delaying a
      // selected goal. Review jobs retain their explicit sample budget.
-     if(tested && (Clock::now()>=slice || out.route_ms>0.) && !out.region.ingress_review && !out.selected)break;
-     if(tested>=batch && (out.selected || out.region.ingress_review))break;
+     if(tested && (Clock::now()>=slice || out.route_ms>0.) && !out.selected)break;
+     if(tested>=batch && out.selected)break;
      budgetCheck(deadline);const int cell=order[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
      auto xy=grid.mapToWorld(cell%width,cell/width);
@@ -443,6 +450,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      try{evaluate(cell,1);}catch(const SurfaceSearchTimeout &){SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
     }
     out.region.enumerated=out.region.scan_remaining==0;
+    out.region.stance_exhausted=out.region.enumerated && !out.selected &&
+      out.region.attempts.empty() && out.region.retry_visited_at==0;
    }
   }
  }catch(const SurfaceSearchTimeout &){out.complete_input=false;}

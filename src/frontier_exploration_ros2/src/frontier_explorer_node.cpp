@@ -720,7 +720,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   callbacks.request_residual_observation=[this]() {
     if(!params_.floor_cleanup_enabled || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_ ||
        random_future_.valid() || symmetry_future_.valid())return false;
-    bool work=active_layout_digest_==0 || active_plan_future_.valid() || residual_phase_!=ResidualPhase::Idle;
+    bool work=active_layout_digest_==0 || pending_residual_plan_ || active_plan_future_.valid() || residual_phase_!=ResidualPhase::Idle;
     {std::lock_guard<std::mutex> lock(surface_map_mutex_);
      work|=paired_floor_map_ && (paired_floor_map_->version.octomap_generation!=active_sync_octomap_ || paired_floor_map_->version.floor_map_generation!=active_sync_floor_);
     }
@@ -1604,6 +1604,7 @@ void FrontierExplorerNode::stopCompletionPollCallback()
 {
   // Drain cancelled-context work without blocking the executor or retaining
   // completed region buffers/source snapshots until the next exploration run.
+  if(pending_residual_plan_){pending_residual_plan_.reset();ingress_review_worker_=0;}
   if(active_plan_future_.valid() && active_plan_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
     ingress_review_worker_=0;
     try{(void)active_plan_future_.get();}catch(const std::exception & e){RCLCPP_DEBUG(get_logger(),"Stopped residual worker: %s",e.what());}
@@ -2222,7 +2223,7 @@ void FrontierExplorerNode::considerResidualCompletion(const ResidualAudit & resu
  const auto hint=pair.floor;
   if(ingress_record_fault_ || !core_ || core_->goal_in_progress || !core_->pending_frontier_sequence.empty() ||
      residual_phase_!=ResidualPhase::Idle || residual_compute_handle_ ||
-     active_plan_future_.valid() || residual_audit_future_.valid() ||
+     pending_residual_plan_ || active_plan_future_.valid() || residual_audit_future_.valid() ||
      random_future_.valid() || symmetry_future_.valid() || surface_goal_future_.valid() ||
      (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending())) {
     residual_audit_stability_.reset();

@@ -4,6 +4,7 @@
 #include "go2_surface_3d_planner/surface_graph.hpp"
 #include <array>
 #include <tuple>
+#include <set>
 #include <map>
 #include <vector>
 
@@ -45,6 +46,7 @@ struct FloorIngress
   // independently reconstructed stair mask.
   std::vector<uint8_t> ordinary_possible;
   std::vector<uint8_t> behind_stairs;
+  bool has_stair_section{false};
 
   bool excludes(const std::vector<int> & cells) const
   {
@@ -78,7 +80,9 @@ inline bool verifiedTransitionCell(const nav_msgs::msg::OccupancyGrid & floor,
   const nav_msgs::msg::OccupancyGrid & stair_hint,const FloorIngress & ingress,int cell)
 {
   if(cell<0 || size_t(cell)>=floor.data.size() || floor.data[cell]>=0)return false;
-  if(verifiedStairColumn(floor,stair_hint,ingress,cell))return true;
+  // A projected wall or isolated cavity is not evidence of an upper
+  // entrance. With a measured section require a robot-side path as well.
+  if(!ingress.has_stair_section && verifiedStairColumn(floor,stair_hint,ingress,cell))return true;
   return verifiedTransitionBand(stair_hint,ingress) && ingress.behind_stairs.size()==floor.data.size() &&
     ingress.behind_stairs[cell];
 }
@@ -329,6 +333,9 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   if(width<=0 || height<=0 || start<0 || start>=n || !ingress.complete || !ingress.bounded_complete ||
      ingress.possible.size()!=size_t(n) || ingress.nominal_possible.size()!=size_t(n) ||
      ingress.ordinary_possible.size()!=size_t(n) || measured.size()!=size_t(n))return {};
+  // Value 2 is a directly measured entrance section. Values 0/1
+  // retain the independent underneath/bypass check for upper projections.
+  const bool section=std::find(measured.begin(),measured.end(),2)!=measured.end();
   const auto exclusive=[&](int i){
     return ingress.possible[i] && !ingress.nominal_possible[i] && !ingress.ordinary_possible[i];
   };
@@ -338,7 +345,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
     auto seed=[&](int x,int y) {
       if(x<0 || y<0 || x>=width || y>=height)return;
       int i=y*width+x;
-      if(!ingress.possible[i] || reached[i] || (cut && measured[i] && exclusive(i)))return;
+      if(!ingress.possible[i] || reached[i] || (cut && (measured[i]==2 || (measured[i] && exclusive(i)))))return;
       reached[i]=1;queue.push_back(i);
     };
     seed(start%width,start/width);
@@ -352,10 +359,10 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
     }
     return reached;
   };
-  if(exclusive(start))return {};
+  if(exclusive(start) || measured[start]==2)return {};
   auto from_robot=flood(false);
   const auto bypass=flood(true);
-  for(int i=0;i<n;++i)from_robot[i]=from_robot[i] && !bypass[i] && exclusive(i);
+  for(int i=0;i<n;++i)from_robot[i]=from_robot[i] && !bypass[i] && (section || exclusive(i));
   return from_robot;
 }
 
@@ -377,28 +384,42 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   if(!extended)result=std::move(nominal);
   if(!result.bounded_complete)return {};
   result.complete=true;
-  if(extended && stair_hint && floorSchemaDigest(*stair_hint)==floorSchemaDigest(*pair.floor) &&
+  if(stair_hint && floorSchemaDigest(*stair_hint)==floorSchemaDigest(*pair.floor) &&
      stair_hint->data.size()==pair.floor->data.size()) {
-    // Exclude only the measured ascending supports carried by the stair
-    // chain. Never remove the nominal interval, even below a high flight.
+    // Do not change physical ingress.possible. Only the stair topology
+    // may cut an observed entrance out of the nominal flat-floor flood.
     const OccupancyGrid2d grid(pair.floor);
     std::vector<RaisedSupport> ordinary;
     std::vector<uint8_t> measured(stair_hint->data.size());
     for(const auto & p:supports) {
       int x,y;
       if(p.top<=band.high || !grid.worldToMapNoThrow(p.x,p.y,x,y) ||
-         stair_hint->data[y*grid.getSizeX()+x]!=100)ordinary.push_back(p);
+         stair_hint->data[y*grid.getSizeX()+x]<90)ordinary.push_back(p);
       else measured[y*grid.getSizeX()+x]=1;
     }
-    if(ordinary.empty())result.ordinary_possible=nominal.possible;
-    else if(ordinary.size()!=supports.size()) {
+    for(size_t i=0;i<measured.size();++i)if(stair_hint->data[i]==90)measured[i]=2;
+    if(!extended)result.ordinary_possible=result.possible;
+    else if(ordinary.size()==supports.size())result.ordinary_possible=result.possible;
+    else if(ordinary.empty())result.ordinary_possible=nominal.possible;
+    else {
       auto lower=detail::inspectFloorIngressBand(pair,robot,body,expanded,deadline,false,1,ordinary);
       if(!lower.bounded_complete)return {};
       result.ordinary_possible=std::move(lower.possible);
     }
     int x,y;
     if(!result.ordinary_possible.empty() && grid.worldToMapNoThrow(robot.first,robot.second,x,y)) {
-      result.nominal_possible=std::move(nominal.possible);
+      result.nominal_possible=extended?std::move(nominal.possible):result.possible;
+      // A suspended tread is not an entrance cut. Only a connected
+      // low measured section may sever a nominal path. Test all other
+      // columns against the graph with non-stair raised supports retained.
+      result.has_stair_section=std::find(measured.begin(),measured.end(),2)!=measured.end();
+      if(result.has_stair_section) {
+        for(size_t i=0;i<measured.size();++i) {
+          // Remove elevated supports, never an independent lower route.
+          if(stair_hint->data[i]==100 && !result.nominal_possible[i] &&
+             !result.ordinary_possible[i])measured[i]=1;
+        }
+      }
       result.behind_stairs=stairCut(result,grid.getSizeX(),grid.getSizeY(),y*grid.getSizeX()+x,measured);
       if(std::chrono::steady_clock::now()>=deadline)return {};
     }
@@ -415,6 +436,62 @@ struct FloorIngressRefinementTiming
   double grid_ms{0.},orientation_ms{0.};
   unsigned grids{0},orientations{0};
 };
+
+// Every position in this rectangle shares the same inscribed body
+// core for all headings. A union of observed occupied height intervals
+// must cover the entire possible feet interval, including raised supports.
+inline bool solidIngressSection(const octomap::OcTree & tree,const FloorIngressModel & m,
+  double x,double y,double hx,double hy,double low,double high)
+{
+  if(!m.valid() || !(low<=high))return false;
+  const double core=std::sqrt(m.radius*m.radius-m.offset*m.offset)-1e-6;
+  const octomap::point3d lo(x-core,y-core,low+m.bottom);
+  const octomap::point3d hi(x+core,y+core,high+m.height);
+  std::vector<std::pair<double,double>> ranges;
+  for(auto it=tree.begin_leafs_bbx(lo,hi);it!=tree.end_leafs_bbx();++it) {
+    if(!tree.isNodeOccupied(*it))continue;
+    const double half=.5*it.getSize();
+    if(std::hypot(std::max(0.,std::abs(x-it.getX())+hx-half),
+                  std::max(0.,std::abs(y-it.getY())+hy-half))>=core)continue;
+    ranges.emplace_back(it.getZ()-half-m.height+1e-7,it.getZ()+half-m.bottom-1e-7);
+  }
+  std::sort(ranges.begin(),ranges.end());
+  for(const auto & range:ranges) {
+    if(range.first>low)return false;
+    if(range.second>=high)return true;
+    low=std::max(low,range.second);
+  }
+  return false;
+}
+
+inline bool closedIngressRing(const PairedFloorMap & pair,std::pair<double,double> start,
+  const FloorIngressModel & m,const FloorIngress & g,const std::vector<int> & cells,
+  std::chrono::steady_clock::time_point deadline)
+{
+  if(!g.complete || cells.empty() || !pair.tree || !pair.floor)return false;
+  const OccupancyGrid2d grid(pair.floor);
+  const int w=grid.getSizeX(),h=grid.getSizeY();
+  int sx,sy;
+  if(!grid.worldToMapNoThrow(start.first,start.second,sx,sy))return false;
+  const std::set<int> inside(cells.begin(),cells.end());
+  if(inside.count(sy*w+sx))return false;
+  const double r=.5*pair.floor->info.resolution;
+  for(int cell:cells) {
+    if(cell<0 || cell>=w*h || std::chrono::steady_clock::now()>=deadline)return false;
+    const int x=cell%w,y=cell/w;
+    if(!x || !y || x+1>=w || y+1>=h)return false;
+    const auto p=grid.mapToWorld(x,y);
+    for(auto [dx,dy]:std::array<std::pair<int,int>,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
+      const int other=cell+dx+dy*w;
+      if(inside.count(other))continue;
+      if(pair.floor->data[other]<=0)return false;
+      // Include corners; a boundary or an unknown neighbour is never a wall.
+      if(!solidIngressSection(*pair.tree,m,p.first+r*dx,p.second+r*dy,
+          dy?r:0.,dx?r:0.,g.low_feet,g.high_feet))return false;
+    }
+  }
+  return true;
+}
 
 // Refine only a residual that the floor pass left open. Every edge of the
 // crop is an optimistic entry, so routes around the crop cannot be excluded.
@@ -434,6 +511,7 @@ inline bool refinedFloorIngressExcludes(const PairedFloorMap & pair,
     min_x=std::min(min_x,cell%width);max_x=std::max(max_x,cell%width);
     min_y=std::min(min_y,cell/width);max_y=std::max(max_y,cell/width);
   }
+  if(closedIngressRing(pair,robot,body,floor_ingress,cells,deadline))return true;
   const int padding=std::ceil((2*(body.radius+std::abs(body.offset))+
     pair.tree->getResolution())/info.resolution);
   min_x=std::max(0,min_x-padding);min_y=std::max(0,min_y-padding);

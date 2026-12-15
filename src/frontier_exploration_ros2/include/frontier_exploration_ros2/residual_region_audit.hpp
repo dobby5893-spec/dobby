@@ -233,7 +233,20 @@ inline bool appendProjectionObservationTasks(ResidualLayout & layout,const Paire
       unknown|=!sample;
       solid|=sample && pair.tree->isNodeOccupied(sample);
      }
-     if(unknown && !solid){needs_view[i]=true;break;}
+     if(unknown && !solid) {
+       // A ray gap at the edge of a wall is not a second landing when
+       // every XY and yaw on this observed support collides. Never use
+       // failed viewpoint sampling or absence of data as this proof.
+       const double half=.5*grid.map().info.resolution;
+       octomap::OcTreeKey key;
+       if(ingress.complete && data[i]>0 &&
+          pair.tree->coordToKeyChecked(xy.first+dx,xy.second+dy,z,key)) {
+         const double top=pair.tree->keyToCoord(key).z()+.5*voxel;
+         if(solidIngressSection(*pair.tree,floorIngressModel(model),xy.first,xy.second,
+                                half,half,top-.5*voxel,top+.5*voxel))continue;
+       }
+       needs_view[i]=true;break;
+     }
     }
     if(needs_view[i])break;
    }

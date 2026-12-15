@@ -119,6 +119,8 @@ public:
   termination_dir_=declare_parameter<std::string>("floor_termination_dir","");
   termination_resume_dir_=declare_parameter<std::string>("floor_termination_resume_dir","");
   if(resume_ && !resume_task.empty())session_.task_id=resume_task;
+  const auto history=declare_parameter<std::string>("resume_stair_history","");
+  if(resume_)entries_=restoredStairs(history);
   resume_z_=declare_parameter<double>("resume_floor_z",0.0);
   resume_phase_=declare_parameter<int>("resume_phase",1);
   has_residuals_=declare_parameter<bool>("resume_has_residuals",false);
@@ -552,14 +554,16 @@ private:
   regions_pub_->publish(m);
  }
  void remember(const StairScan & scan) {
-  if(mergeStairEntries(entries_,scan.candidates))ingress_check_.reset();
+  if(mergeStairEntries(entries_,scan.candidates)){ingress_check_.reset();checkpoint_mask_.clear();}
   publishRegions();
  }
  void publishState() {
-  std::ostringstream s;s<<"{\"phase\":"<<static_cast<int>(state_)<<",\"active_floor_z\":"<<active_floor_<<",\"visited_floors\":[";
+  std::ostringstream s;s<<std::setprecision(17)<<"{\"phase\":"<<static_cast<int>(state_)<<",\"active_floor_z\":"<<active_floor_<<",\"visited_floors\":[";
   for(std::size_t i=0;i<visited_.size();++i) {if(i)s<<",";s<<visited_[i];}
   s<<"],\"stair_segments\":"<<segments_<<",\"stair_mode\":"<<(stair_mode_?"true":"false")<<",\"has_residuals\":"<<(has_residuals_?"true":"false")<<",\"residual_report\":"<<std::quoted(residual_report_)<<",\"task_id\":"<<std::quoted(session_.task_id)
-   <<",\"floor_session_id\":"<<std::quoted(session_.floor_session_id)<<"}";
+   <<",\"floor_session_id\":"<<std::quoted(session_.floor_session_id)
+   <<",\"stair_history\":"<<std::quoted(stairHistory(entries_))
+   <<",\"transition_mask\":"<<std::quoted(checkpoint_mask_)<<"}";
   std_msgs::msg::String m;m.data=s.str();checkpoint_->publish(m);
  }
  uint64_t begin(State state) {state_=state;rpc_pending_=true;rpc_deadline_=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(rpc_timeout_));return ++epoch_;}
@@ -949,6 +953,7 @@ private:
   remember(result.scan);
   if(result.slice && result.footprint.complete && std::abs(result.slice->info.origin.position.z-active_floor_)<.15) {
     auto mask=*result.slice;mask.header.stamp=now();mask.data=result.footprint.cells;
+    checkpoint_mask_=stairRaster(mask);
     transition_mask_pub_->publish(mask);
   }
   if(result.handoff_check && state_==State::EXPLORE_FLOOR) {
@@ -990,6 +995,7 @@ private:
   const double new_height=r.feet.z;
   gait(false,[this,new_height](bool ok) {
    if(!ok) {fail("flat gait restoration not acknowledged");return;}
+   entries_.clear();checkpoint_mask_.clear();ingress_check_.reset();
    active_floor_=new_height;visited_.push_back(new_height);ascent_started_=false;selected_.reset();
    observation_points_.clear();observation_attempts_=0;
    landing_ready_=true;state_=State::STARTING_NEXT_FLOOR;
@@ -1161,6 +1167,7 @@ private:
  uint64_t epoch_{0};State state_{State::WAIT_INITIAL_MAP};Motion motion_{Motion::APPROACH};
  SurfaceSearchConfig cfg_;StairOptions options_;SurfacePoint motion_target_,stable_pose_;
  std::vector<std::pair<SurfacePoint,double>> suppressed_;
+ std::string checkpoint_mask_;
  std::vector<double> visited_;std::vector<SurfacePoint> observation_points_;std::vector<StairCandidate> entries_;
  std::optional<SurfacePoint> progress_pose_;std::optional<StairCandidate> selected_;std::future<SearchResult> search_;
  std::shared_ptr<const octomap::OcTree> map_;rclcpp::Time map_stamp_{0,0,RCL_ROS_TIME},last_segment_map_{0,0,RCL_ROS_TIME};

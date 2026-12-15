@@ -24,6 +24,7 @@ def launch_setup(context):
         state = json.loads(Path(resume_path).read_text())['floor']
         manager_resume = dict(resume_enabled=True, resume_task_id=str(state.get('task_id', '')), resume_floor_z=float(state['active_floor_z']),
                               resume_visited_floors=[float(x) for x in state['visited_floors']],
+                              resume_stair_history=str(state.get('stair_history', '')),
                               resume_phase=int(state['phase']),
                               resume_has_residuals=bool(state.get('has_residuals', False)))
         slice_resume = dict(initial_floor_z=float(state['active_floor_z']))

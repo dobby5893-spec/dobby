@@ -13,7 +13,7 @@ void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
  const auto & task=pair.version.scope.task;
  const auto schema=floorSchemaDigest(*pair.floor);
  if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
- review_wait_.clear();
+ review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_geometry_=0;
  ingress_review_requested_=false;
  floor_termination_.reset(task,schema,pair.floor->data.size());
  if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
@@ -447,6 +447,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   if(active_clock_>now)active_residual_.clear();
   else active_residual_.refreshContext(); // sync() still fences a changed map scope.
   residual_waiting_evidence_=residual_localization_missing_=false;
+  if(pending_residual_plan_){pending_residual_plan_.reset();ingress_review_worker_=0;}
   inventory_retry_after_={};inventory_audit_requested_=false;inventory_geometry_source_.reset();
   active_layout_digest_=0;active_sync_octomap_=active_sync_floor_=0;residual_audit_stability_.reset();
  }
@@ -492,20 +493,15 @@ void FrontierExplorerNode::serviceActiveResidual() {
  }
  if(!pair || !hint || floorDigest(*hint)!=pair->version.floor_digest ||
     now-rclcpp::Time(pair->floor->header.stamp).seconds()>1.5 || now-rclcpp::Time(pair->floor->header.stamp).seconds()<-.1) {
-  if(active_plan_future_.valid() && active_plan_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
-   const int review_worker=std::exchange(ingress_review_worker_,0);
-   try {
-    auto dropped=active_plan_future_.get();
-    auto region=active_residual_.regions.find(dropped.region.region.id);
-    if(!review_worker && region!=active_residual_.regions.end())region->second.spent+=dropped.elapsed;
-    if(review_worker) {
-     auto & reviews=floor_termination_.reviews();
-     auto it=reviews.find(review_worker);
-     if(it!=reviews.end() && it->second.attempts){--it->second.attempts;saveIngressReviewProgress();}
-    }
-    RCLCPP_INFO(get_logger(),"Residual worker discarded region=%lu reason=source_pair_temporarily_unavailable",dropped.region.region.id);
+  // Release the completed worker even if the sensor stays offline. Keep at
+  // most one compact result, fenced by the usual epoch and evidence checks.
+  if(active_plan_future_.valid() &&
+     active_plan_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+   try{pending_residual_plan_=active_plan_future_.get();}
+   catch(const std::exception & e){
+    ingress_review_worker_=0;
+    RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());
    }
-   catch(const std::exception &){}
   }
   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),5000,"Active residual waiting for fresh source-paired map; uncertainty retained");return;
  }
@@ -688,7 +684,9 @@ void FrontierExplorerNode::serviceActiveResidual() {
  if(!inventory_geometry_source_ || inventory_seed_x_!=robot_x || inventory_seed_y_!=robot_y ||
     inventory_geometry_source_->version.floor_digest!=pair->version.floor_digest ||
     inventory_geometry_source_->version.source_digest!=pair->version.source_digest) {
-  inventory_geometry_=floorInventoryGeometry(*pair,ingress_model);
+  // The paired message already carries the full source digest. Do not
+  // traverse every 3D column again on the executor for the exact key.
+  inventory_geometry_=pair->version.source_digest;
   inventory_local_geometry_=runtimeInventoryGeometry(*pair,start,ingress_model,
     params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
   inventory_seed_x_=robot_x;inventory_seed_y_=robot_y;
@@ -722,35 +720,19 @@ void FrontierExplorerNode::serviceActiveResidual() {
   try {
    auto result=floor_inventory_future_.get();
    if(result.epoch==residual_context_) {
-    // Coalesce changes while the cheap live layout still has useful work.
-    // A stale inventory never authorizes a review or a floor handoff.
     const auto completed=use(result);
-    const bool stale=completed!=InventoryUse::Exact;
+    const bool stale=completed==InventoryUse::Miss;
     // The worker examined a real, immutable source. It may contribute
     // a historical sample, never a current witness or a handoff. Preserve
     // the original three generations / ten seconds / gap checks.
     const bool sampled=result.layout.complete && result.layout.projection_complete &&
       monotonicallyCompatible(result.source,pair->version) && result.stamp<=pair->source_stamp;
-    bool settling=false;
-    if(sampled && stale) {
-      std::set<uint64_t> observed;
-      for(const auto & w:result.layout.work) {
-        if(w.proof || w.stair || w.region.state!="verified_inaccessible")continue;
-        if(!std::all_of(w.region.cells.begin(),w.region.cells.end(),[&](int c){
-          return c>=0 && size_t(c)<pair->floor->data.size() && pair->floor->data[c]<0;
-        }))continue;
-        observed.insert(w.region.id);
-        floor_termination_.observe(w.region.id,result.source.octomap_generation,result.stamp);
-        settling=true;
-      }
-      floor_termination_.retainObservations(observed);
-    }
-    inventory_retry_after_=completed==InventoryUse::Miss && !settling && floor_termination_.reviews().empty()?
-      std::chrono::steady_clock::now()+std::chrono::seconds(20):std::chrono::steady_clock::time_point{};
-    RCLCPP_INFO(get_logger(),"Inventory result stale=%d built=%lu current=%lu floor=%lu geometry=%lu",
-      int(stale),result.key,layout_key,pair->version.floor_digest,inventory_geometry_);
+    inventory_retry_after_=std::chrono::steady_clock::now()+
+      (stale?std::chrono::seconds(1):std::chrono::seconds(3));
+    RCLCPP_INFO(get_logger(),"Inventory result stale=%d built=%lu current=%lu floor=%lu geometry=%lu local_reuse=%d",
+      int(stale),result.key,layout_key,pair->version.floor_digest,inventory_geometry_,int(completed==InventoryUse::Runtime));
     // Never overwrite a stronger current binding with a late worker.
-    if(sampled && completed>=use(floor_inventory_))
+    if(sampled && !stale && completed>=use(floor_inventory_))
       floor_inventory_=std::move(result);
    }
   }catch(const std::exception & e) {
@@ -770,10 +752,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
  if(verified_inventory)inventory_audit_requested_=false;
  else {
   residual_audit_stability_.reset();
-  const bool useful_work=std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),
-    [&](const auto & item){return item.second.schedulable(params_.floor_cleanup_budget_s);});
   if(!floor_inventory_future_.valid() && (!have_inventory || inventory_audit_requested_) &&
-     ((!useful_work && !have_inventory) || std::chrono::steady_clock::now()>=inventory_retry_after_)) {
+      std::chrono::steady_clock::now()>=inventory_retry_after_) {
    inventory_audit_requested_=false;
    const auto boundary=params_.exploration_boundary_polygon;
    const auto margin=params_.exploration_boundary_margin_m;
@@ -786,65 +766,47 @@ void FrontierExplorerNode::serviceActiveResidual() {
       verified_spatial_start,logger,layout_key,local_key,epoch] {
        auto result=buildFloorInventory(*pair,start,config,boundary,margin,transition.get(),proofs,
          verified_spatial_start,logger,std::chrono::seconds(5),refinements);
-       result.key=layout_key;result.epoch=epoch;
+       result.witness=pair;result.key=layout_key;result.epoch=epoch;
        result.runtime_key=local_key;result.runtime_version=result.source;
        return result;
      });
   }
  }
- // While live geometry changes, current observations may still generate work.
- // Only a complete matching inventory can produce new proof or finish a floor.
- // Coalesce pending events with the same task/entrance geometry. Route
- // dependencies are still synchronized below even when the layout is reused.
- auto active_key=verified_inventory?layout_key:local_key;
+ // A partial layout cannot establish projection or stair membership.
+ // Consume the newest pending pair only after the active worker returns.
+ if(!have_inventory) {
+  log_schedule("floor_inventory_pending");
+  return;
+ }
+ auto active_key=local_key;
  mapHashMix(active_key,static_cast<uint64_t>(binding));
+ const bool settling=std::any_of(floor_inventory_.layout.work.begin(),floor_inventory_.layout.work.end(),
+   [](const auto & w){return !w.proof && w.region.state=="verified_inaccessible";});
  const bool layout_changed=active_layout_digest_!=active_key ||
-   (verified_inventory && active_sync_octomap_!=pair->version.octomap_generation);
+   (settling && active_sync_octomap_!=pair->version.octomap_generation);
  if(layout_changed) {
-  if(have_inventory) {
-   active_layout_=floor_inventory_.layout;
-   // A locally reused negative answer may park work, never mint a witness.
-   if(!verified_inventory)for(auto & work:active_layout_.work)
-     if(!work.proof && work.region.state=="verified_inaccessible")work.region.state="awaiting_ingress";
-  }
-  else {
-   const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
-   const auto & boundary=params_.exploration_boundary_polygon;
-   const auto margin=params_.exploration_boundary_margin_m;
-   auto current=extractFloorInventory(*pair,start,boundary,margin,nullptr,proofs,{},verified_spatial_start,deadline);
-   if(!current.complete){log_schedule("entrance_layout_unavailable");return;}
-   if(!appendProjectionObservationTasks(current,*pair,{},surface_goal_config_,boundary,margin,
-       deadline,[&](int cell){return proofs[cell]!=0;})) {
-    log_schedule("floor_inventory_pending");return;
-   }
-   // Keep a previously closed component off the ordinary scan queue
-   // only while its replacement check runs. Never carry its certificate.
-   if(floor_inventory_future_.valid())for(auto & task:current.work) {
-    auto old=active_residual_.regions.find(task.region.id);
-    if(!task.proof && !task.projection_only && old!=active_residual_.regions.end() &&
-       old->second.region.state=="awaiting_ingress" && old->second.region.cells==task.region.cells) {
-      task.region.state="awaiting_ingress";
-      task.frontier.clear();
-    }
-   }
-   active_layout_=std::move(current);
-   log_schedule("floor_inventory_pending_candidates");
-  }
-  if(verified_inventory && !floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
+  active_layout_=floor_inventory_.layout;
+  if(!floor_termination_dir_.empty() && terminationTaskId(pair->version.scope.task)) {
    std::set<uint64_t> observed;
    for(auto & work:active_layout_.work) {
     if(work.proof!=0 || work.region.state!="verified_inaccessible")continue;
-    observed.insert(work.region.id);
+    auto witness_key=work.region.id;
+    mapHashMix(witness_key,local_key);
+    observed.insert(witness_key);
     work.region.state="awaiting_ingress";
-    if(!floor_termination_.observe(work.region.id,pair->version.octomap_generation,pair->source_stamp) ||
+    if(!floor_termination_.observe(witness_key,pair->version.octomap_generation,pair->source_stamp) ||
        !live || !pairedSourceCaughtUp(*pair,live.get()))continue;
+    // A runtime binding may only nominate the original, fully examined
+    // source as provisional evidence. Final proof replays the current pair.
+    const auto & source=verified_inventory?pair:floor_inventory_.witness;
+    if(!source)continue;
     ProvisionalIngress review;
     review.cells=work.region.cells;
     review.entrances=ingressReviewEntrances(grid,review.cells);
-    review.source_digest=pair->version.source_digest;
-    review.source_generation=pair->version.octomap_generation;
+    review.source_digest=source->version.source_digest;
+    review.source_generation=source->version.octomap_generation;
     if(review.entrances.empty())continue;
-    const FloorTerminationRecord witness{pair,ingress_model,start,review.cells,review.entrances,
+    const FloorTerminationRecord witness{source,ingress_model,floor_inventory_.origin,review.cells,review.entrances,
       review.source_digest,0};
     review.witness=terminationRecordName(witness);
     try {
@@ -867,6 +829,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
    }
    floor_termination_.retainObservations(observed);
   }
+  // A missing persistence destination must not turn a candidate proof
+  // directly into a final certificate.
+  for(auto & w:active_layout_.work)if(!w.proof && w.region.state=="verified_inaccessible")
+    w.region.state="awaiting_ingress";
   active_layout_digest_=active_key;
  }
  double sensor_offset=0,sensor_height=0;
@@ -886,22 +852,41 @@ void FrontierExplorerNode::serviceActiveResidual() {
   active_sync_octomap_=pair->version.octomap_generation;active_sync_floor_=pair->version.floor_map_generation;
   publishFloorSpaceExclusions(active_layout_,active_residual_.regions,pair->floor->data.size());
  }
- if(active_plan_future_.valid()) {
-  if(active_plan_future_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){log_schedule("residual_worker_running");return;}
+ if(pending_residual_plan_ || active_plan_future_.valid()) {
+  if(!pending_residual_plan_ && active_plan_future_.wait_for(std::chrono::seconds(0))!=std::future_status::ready){log_schedule("residual_worker_running");return;}
   SpatialPlan result;
   const int review_worker=std::exchange(ingress_review_worker_,0);
-  try{result=active_plan_future_.get();}catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
+  try{
+   if(pending_residual_plan_){
+    result=std::move(*pending_residual_plan_);
+    pending_residual_plan_.reset();
+   }else result=active_plan_future_.get();
+  }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);
    if(review==floor_termination_.reviews().end())return;
    // A changed map while planning a review is not a failed observation.
    // The next dispatch must still pass the current route and stance checks.
-   if(!verified_inventory || result.epoch!=random_epoch_ || spatialVersionFailure(result.evidence,*pair)) {
+   if(result.epoch!=random_epoch_ || spatialVersionFailure(result.evidence,*pair) ||
+       review_geometry_!=reviewGeometry(*pair,review->second,ingress_model)) {
      if(review->second.attempts)--review->second.attempts;
      saveIngressReviewProgress();
      return;
    }
+   if(result.region.order && !result.selected) {
+     review_cursors_[review_worker]=result.region.cursor;
+     // Each sample batch advances within the same finite lattice. Do
+     // not spend a physical approach merely for yielding after a batch.
+     if(!result.region.enumerated && result.complete_input && result.region.scan_remaining>0 &&
+        result.region.cursor!=review_start_cursor_ && review->second.attempts) {
+       --review->second.attempts;
+       review_remaining_[review_worker]=result.region.scan_remaining;
+       saveIngressReviewProgress();
+       return;
+     }
+   }
    if(result.selected) {
+    review_cursors_.erase(review_worker);
     const auto & option=*result.selected;
     const double yaw=residualYaw(pose->orientation);
     const bool at_view=std::hypot(pose->position.x-option.pose.x,pose->position.y-option.pose.y)<=.08 &&
@@ -967,12 +952,23 @@ void FrontierExplorerNode::serviceActiveResidual() {
   residual_audit_budget_=timed?std::min(60.,residual_audit_budget_*2):5.;
   const auto & rejected=result.rejection;
   RCLCPP_INFO(get_logger(),
-    "Residual entrance worker region=%lu entrances=%zu state=%s selected=%d seconds=%.3f stance_ms=%.2f route_ms=%.2f footprint=%zu support=%zu collision=%zu clearance=%zu height=%zu stance=%zu origin_support=%zu",
+    "Residual entrance worker region=%lu entrances=%zu state=%s selected=%d seconds=%.3f stance_ms=%.2f route_ms=%.2f footprint=%zu support=%zu collision=%zu clearance=%zu height=%zu stance=%zu origin_support=%zu sweep_edges=%zu no_path=%zu route_timeout=%zu exhausted=%d",
     id,result.region.frontier.size(),result.region.classification(params_.floor_cleanup_budget_s).c_str(),
     int(selected.has_value()),result.elapsed,result.stance_ms,result.route_ms,rejected.footprint,rejected.support,rejected.collision,rejected.clearance,
-    rejected.height,rejected.stance,rejected.origin_support);
+    rejected.height,rejected.stance,rejected.origin_support,rejected.sweeps,rejected.no_path,rejected.route_timeout,
+    int(result.region.stance_exhausted));
   const auto current=active_residual_.regions.find(id);
   if(current==active_residual_.regions.end())return;
+  // A route-only change may advance the revision while an unfinished
+  // local pass is running. Keep stance progress, discard route decisions.
+  if(!selected && current->second.dependency_hash!=result.region.dependency_hash &&
+     current->second.input_hash==result.region.input_hash &&
+     current->second.frontier==result.region.frontier && result.region.order &&
+     !current->second.resolved() && !current->second.enumerated) {
+    ActiveResidualBook::invalidateRoutes(result.region);
+    result.region.dependency_hash=current->second.dependency_hash;
+    route_changed=false;
+  }
   const bool unchanged=current->second.dependency_hash==result.region.dependency_hash;
   RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),10000,
     "Residual progress region=%lu next=%d remaining=%d rejected=%zu attempts=%zu applied=%d",
@@ -1000,6 +996,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
  }
  const bool eligible=std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),
    [&](const auto & entry){return entry.second.schedulable(params_.floor_cleanup_budget_s);});
+ // One review batch per idle slot, alternating with ordinary candidates.
+ if(reviewSlot(!floor_termination_.reviews().empty(),eligible && entrance_search_requested_,review_yield_)) {
+  ingress_review_requested_=true;
+  if(serviceIngressReview(pair,live,*pose)){review_yield_=true;return;}
+ }
+ review_yield_=false;
  if(eligible && !entrance_search_requested_) {
   residual_audit_stability_.reset();
   log_schedule("awaiting_frontier_fallback");
@@ -1033,20 +1035,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
   });return;
  }
  if(!verified_inventory) {
-  // Coalesce to the latest pair only at a real audit boundary. An exhausted
-  // ordinary task cannot authorize the floor by repeatedly rerunning inventory.
-  if(have_inventory && !floor_inventory_future_.valid()) {
-   const bool witness=std::any_of(active_layout_.work.begin(),active_layout_.work.end(),
-     [](const auto & w){return w.region.state=="awaiting_ingress";});
-   inventory_audit_requested_=witness || !floor_termination_.reviews().empty() ||
-     active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model).handoff();
-  }
+  if(!floor_inventory_future_.valid())
+    inventory_audit_requested_=active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model).handoff();
   log_schedule("awaiting_current_inventory");return;
  }
- // A verified inventory with no more executable work can advance
- // pending reviews even when a different entrance awaits new evidence.
- if(!floor_termination_.reviews().empty())ingress_review_requested_=true;
- if(serviceIngressReview(pair,live,*pose))return;
+
  log_schedule("no_eligible_observation_audit");
  auto result=active_residual_.audit(params_.floor_cleanup_budget_s,start,ingress_model);
  result.complete&=active_layout_.projection_complete;
@@ -1107,11 +1100,8 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  const std::shared_ptr<const octomap::OcTree> & live,const geometry_msgs::msg::Pose & pose)
 {
  if(!ingress_review_requested_ || !active_layout_.projection_complete ||
-     !core_->pending_frontier_sequence.empty() || surface_goal_future_.valid() ||
-     (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending()) ||
-     std::any_of(active_residual_.regions.begin(),active_residual_.regions.end(),[&](const auto & entry) {
-       return entry.second.schedulable(params_.floor_cleanup_budget_s);
-     }))return false;
+      core_->goal_in_progress || !core_->pending_frontier_sequence.empty() || surface_goal_future_.valid() ||
+      (core_->callbacks.frontier_goal_validation_pending && core_->callbacks.frontier_goal_validation_pending()))return false;
  auto & reviews=floor_termination_.reviews();
  if(reviews.empty())return false;
  const OccupancyGrid2d grid(pair->floor);
@@ -1122,6 +1112,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
   if(std::none_of(it->second.cells.begin(),it->second.cells.end(),[&](int cell) {
      return pair->floor->data[cell]<0;
    })) {
+   review_cursors_.erase(it->first);
    floor_termination_.release(it->first);
    saveIngressReviewProgress();
    active_layout_digest_=0;
@@ -1136,11 +1127,13 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
       return !cells.empty() && floor_termination_.reviewOf(cells.front())==it->first;
      });
    if(region==active_residual_.regions.end())continue;
-   const auto digest=region->second.input_hash;
+   auto digest=reviewGeometry(*pair,it->second,floorIngressModel(surface_goal_config_));
+   mapHashMix(digest,region->second.input_hash);
    auto [entry,first]=review_wait_.try_emplace(it->first,digest,start);
    const auto & old=entry->second;
    if(first || (old.first==digest && std::hypot(start.first-old.second.first,start.second-old.second.second)<=.35))continue;
    review_wait_.erase(entry);
+   review_cursors_.erase(it->first);review_remaining_.erase(it->first);
    it->second.blocked=false;
    it->second.attempts=0;
    it->second.tried.clear();
@@ -1149,20 +1142,25 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
   for(int cell:it->second.entrances) {
    const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
    const double next=std::hypot(x-start.first,y-start.second);
-   if(next<distance){distance=next;selected=it;}
+   if(selected==reviews.end() || (it->second.covered() && !selected->second.covered()) ||
+      (it->second.covered()==selected->second.covered() &&
+       std::make_tuple(review_batches_[it->first],it->second.attempts,next)<
+       std::make_tuple(review_batches_[selected->first],selected->second.attempts,distance))) {
+     distance=next;selected=it;
+   }
   }
  }
  if(selected==reviews.end()) {
   residual_waiting_evidence_=true;
   RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),30000,"Floor handoff blocked: unresolved ingress reviews");
-  return true;
+  return false;
  }
  const int id=selected->first;
  auto & review=selected->second;
  std::vector<int> unknown;
  for(int cell:review.cells)if(pair->floor->data[cell]<0)unknown.push_back(cell);
  if(review.covered()) {
-  if(!live || !pairedSourceCaughtUp(*pair,live.get()))return true;
+  if(!live || !pairedSourceCaughtUp(*pair,live.get()))return false;
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
   const auto model=floorIngressModel(surface_goal_config_);
   const auto ingress=inspectFloorIngress(*pair,start,model,deadline);
@@ -1198,6 +1196,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
    RCLCPP_INFO(get_logger(),"Ingress review %d reopened for normal path verification",id);
   }
   floor_termination_.release(id);
+  review_cursors_.erase(id);
   saveIngressReviewProgress();
   active_layout_digest_=0;
   residual_audit_stability_.reset();
@@ -1232,6 +1231,9 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  task.region=region->second.region;
  task.region.state="unverified";
  task.ingress_review=id;
+ task.cursor=review_start_cursor_=review_cursors_[id];
+ if(review_remaining_.count(id))task.scan_remaining=review_remaining_.at(id);
+ review_remaining_.erase(id);
  std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),
    review.observed.end(),std::back_inserter(task.frontier));
  auto excluded=floor_termination_.cells();
@@ -1241,8 +1243,10 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  const auto boundary=params_.exploration_boundary_polygon;
  const double margin=params_.exploration_boundary_margin_m;
  const auto epoch=random_epoch_;
+ ++review_batches_[id];
  ++review.attempts;
  if(!saveIngressReviewProgress())return true;
+ review_geometry_=reviewGeometry(*pair,review,floorIngressModel(surface_goal_config_));
  ingress_review_worker_=id;
  active_plan_future_=std::async(std::launch::async,[pair,task,body,config,sensor,boundary,margin,epoch,excluded] {
    return planSpatialRegion(*pair,task,body,config,sensor,boundary,margin,5.,4,1,epoch,{},0.,{},excluded);

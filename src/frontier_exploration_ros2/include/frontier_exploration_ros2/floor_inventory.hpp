@@ -34,7 +34,8 @@ inline uint64_t runtimeInventoryGeometry(const PairedFloorMap & pair,
   const auto evidence=beginMapEvidence(pair,start.first,start.second,boundary,margin);
   const auto reach=auditReachability(grid,evidence);
   uint64_t key=evidence.schema;
-  mapHashMix(key,evidence.unknowns);mapHashDouble(key,v);
+  mapHashMix(key,evidence.unknowns);mapHashMix(key,pair.version.floor_digest);
+  mapHashDouble(key,v);
   for(double a:{model.radius,model.offset,model.bottom,model.height,model.step,model.support_probe,margin})
     mapHashDouble(key,a);
   const int pad=std::ceil((model.radius+std::abs(model.offset)+2*v)/r);
@@ -61,6 +62,11 @@ inline uint64_t runtimeInventoryGeometry(const PairedFloorMap & pair,
   }
   for(auto it=pair.tree->begin_leafs();it!=pair.tree->end_leafs();++it) {
     const double half=.5*it.getSize();
+    // Runtime cares about support, body clearance and visibility at this
+    // floor. Upper-storey changes still invalidate the exact audit binding.
+    const double z=it.getZ()-f.info.origin.position.z;
+    if(z-half>std::max(1.2,model.height+2*model.step+2*v) ||
+       z+half< -std::max(.6,model.support_probe+2*model.step+2*v))continue;
     const double x=it.getX()-f.info.origin.position.x,y=it.getY()-f.info.origin.position.y;
     if(!count(std::floor((x-half)/r),std::floor((y-half)/r),
               std::ceil((x+half)/r),std::ceil((y+half)/r)))continue;
@@ -83,6 +89,7 @@ struct FloorInventory
   MapVersion runtime_version;
   double stamp{0.};
   FloorInventoryRefinements refinements;
+  std::shared_ptr<const PairedFloorMap> witness;
 };
 
 inline ResidualLayout extractFloorInventory(const PairedFloorMap & pair,
@@ -143,7 +150,9 @@ inline InventoryUse inventoryUse(const FloorInventory & cached,const PairedFloor
   if(cached.epoch!=epoch || !cached.layout.complete || !cached.layout.projection_complete ||
      !monotonicallyCompatible(cached.source,pair.version) || cached.stamp>pair.source_stamp ||
      !monotonicallyCompatible(cached.runtime_version,pair.version))return InventoryUse::Miss;
-  if(cached.key==exact_key && inventoryOriginCurrent(cached,pair,model,start))return InventoryUse::Exact;
+  if(cached.source.source_digest==pair.version.source_digest &&
+      cached.source.floor_digest==pair.version.floor_digest &&
+      cached.key==exact_key && inventoryOriginCurrent(cached,pair,model,start))return InventoryUse::Exact;
   if(local_key && cached.runtime_key==local_key &&
      std::hypot(start.first-cached.origin.first,start.second-cached.origin.second)<=pair.floor->info.resolution)
     return InventoryUse::Runtime;

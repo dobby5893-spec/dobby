@@ -111,6 +111,8 @@ struct SpatialRegion {
   return count;
  }
  int ingress_review{0};
+ bool stance_exhausted{false};
+ uint64_t view_geometry{0};
  bool projection_only{false},transition{false},enumerated{false},verified_enclosed{false};
  // Immutable XY order only. A cache hit never certifies support or motion.
  std::shared_ptr<const std::vector<int>> order;
@@ -129,6 +131,7 @@ struct SpatialRegion {
  bool schedulable(double budget)const {
   if(resolved() || region.state=="provisional_inaccessible" || region.state=="awaiting_ingress" || verified_enclosed || region.observation_proof ||
      (!verified_partitions.empty() && verifiedPartitionCells()==region.cells.size()) || spent>=budget)return false;
+  if(stance_exhausted && attempts.empty())return false;
   if(!enumerated)return true;
   for(const auto & a:attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.needsRetry(retry_limit))return true;
   return false;
@@ -179,6 +182,7 @@ struct SpatialRegion {
 };
 struct SpatialPlan {
  struct Rejections {
+  size_t sweeps{0},no_path{0},route_timeout{0};
   size_t footprint{0}, support{0}, collision{0}, clearance{0}, height{0}, stance{0}, origin_support{0};
  } rejection;
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
@@ -238,9 +242,17 @@ public:
   std::vector<uint8_t> membership(grid.getSizeX()*grid.getSizeY(),0);
   for(int cell:layout.reachable)membership[cell]=1;
   for(const auto & w:layout.work) {
-   auto d=dependency(w.region,grid,padding);auto h=regionalFloorDigest(grid,d,membership);
+   const auto d=dependency(w.region,grid,padding);
+   // Stance enumeration covers a four-metre viewing annulus. Only
+   // changes at the target/entrance can invalidate its cursor mid-pass.
+   // Changes in the outer view area request a second pass after exhaustion.
+   const auto local=dependency(w.region,grid,padding,0.);
+   auto h=regionalFloorDigest(grid,local,membership);
    const double floor_z=pair.floor->info.origin.position.z;
-   mapHashMix(h,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));mapHashMix(h,w.stair);
+   mapHashMix(h,observedVolumeDigest(*pair.tree,local,floor_z+bottom_offset,floor_z+top_offset));
+   mapHashMix(h,w.stair);
+   auto views=regionalFloorDigest(grid,d,membership);
+   mapHashMix(views,observedVolumeDigest(*pair.tree,d,floor_z+bottom_offset,floor_z+top_offset));
    mapHashMix(h,w.region.state=="verified_inaccessible");mapHashMix(h,w.projection_only);
    mapHashMix(h,w.region.state=="provisional_inaccessible");
    mapHashMix(h,w.region.state=="awaiting_ingress");
@@ -250,6 +262,15 @@ public:
      it->second.region.observation_proof || !it->second.verified_partitions.empty());
    const bool proof_current=checked && it->second.proof_geometry_digest &&
      it->second.proof_geometry_digest==proofRegionMapDigest(pair,w.region,it->second.proof_model,it->second.proof_max_step);
+   if(it!=regions.end() && it->second.input_hash==h && !checked &&
+      it->second.view_geometry!=views && !it->second.resolved() &&
+      it->second.region.state!="provisional_inaccessible" && !w.frontier.empty() &&
+      (it->second.enumerated || it->second.cooldown_until>0)) {
+     auto & r=it->second;
+     r.view_geometry=views;
+     restartEvidence(r);
+     mapHashMix(r.dependency_hash,++revision);
+   }
    bool route_changed=false;
    if(it!=regions.end() && !it->second.resolved() &&
       it->second.route_dependency && it->second.route_height_band) {
@@ -287,7 +308,7 @@ public:
     }
     // Fence asynchronous results computed under the previous route geometry.
     mapHashMix(r.dependency_hash,revision+1);
-    r.input_hash=h;
+    r.input_hash=h;r.view_geometry=views;
     if(r.frontier.empty() && !r.transition && r.region.state!="verified_inaccessible") {
      r.enumerated=true;
      r.rejected.emplace_back(-1,SpatialOutcome::MapInsufficient);
@@ -328,13 +349,14 @@ public:
     a.outcome=SpatialOutcome::NoRoute;a.retries=0;
    }
   }
+  r.stance_exhausted=false;
   r.route_dependency.reset();r.route_height_band.reset();
   r.spent=0;r.cooldown_until=0;r.round_progress=0;
  }
- static MapDependency dependency(const ResidualRegion & r,const OccupancyGrid2d & grid,double padding) {
+ static MapDependency dependency(const ResidualRegion & r,const OccupancyGrid2d & grid,double padding,double view_range=4.) {
   MapDependency d;d.region=r.id;d.min_x=d.min_y=INFINITY;d.max_x=d.max_y=-INFINITY;
   for(int i:r.cells){auto p=grid.mapToWorld(i%grid.getSizeX(),i/grid.getSizeX());d.min_x=std::min(d.min_x,p.first);d.max_x=std::max(d.max_x,p.first);d.min_y=std::min(d.min_y,p.second);d.max_y=std::max(d.max_y,p.second);}
-  d.min_x-=4.+padding;d.min_y-=4.+padding;d.max_x+=4.+padding;d.max_y+=4.+padding;return d;
+  d.min_x-=view_range+padding;d.min_y-=view_range+padding;d.max_x+=view_range+padding;d.max_y+=view_range+padding;return d;
  }
  void recoverBudgets(double now,double budget,double cooldown) {
   for(auto & item:regions) {
@@ -358,7 +380,7 @@ public:
    const auto origin=std::make_pair(int64_t(std::floor(x/.35)),int64_t(std::floor(y/.35)));
    if(r.evaluated_origins.size()>=128 || !r.evaluated_origins.insert(origin).second)continue;
    invalidateRoutes(r);
-   r.scan_remaining=-1;r.enumerated=false;
+   r.scan_remaining=-1;r.enumerated=false;r.stance_exhausted=false;
    for(auto it=r.attempts.begin();it!=r.attempts.end();) {
     if(!it->second.arrived && it->second.outcome==SpatialOutcome::NoRoute)it=r.attempts.erase(it);
     else ++it;
@@ -446,7 +468,7 @@ public:
 private:
  static void restartEvidence(SpatialRegion & region) {
   region.round_progress=0;region.spent=0.;region.cooldown_until=0.;
-  region.scan_remaining=-1;region.enumerated=false;region.rejected.clear();
+  region.scan_remaining=-1;region.enumerated=false;region.stance_exhausted=false;region.rejected.clear();
   for(auto it=region.attempts.begin();it!=region.attempts.end();) {
    if(!it->second.arrived)it=region.attempts.erase(it);else ++it;
   }

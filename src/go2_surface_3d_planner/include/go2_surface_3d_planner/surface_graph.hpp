@@ -179,6 +179,7 @@ public:
     const SurfacePoint & start, double required_margin, double max_distance,
     bool allow_partial = false) const;
   bool isMotionValid(const SurfacePoint & start, const SurfacePoint & end) const;
+  size_t rejectedSweeps() const {return rejected_sweeps_;}
   MotionCheck inspectMotion(const SurfacePoint & start, const SurfacePoint & end) const;
   std::vector<SurfacePoint> plan(
     const SurfacePoint & requested_start,
@@ -219,6 +220,7 @@ private:
 
   const octomap::OcTree & tree_;
   SurfaceSearchConfig config_;
+  mutable size_t rejected_sweeps_{0};
   mutable std::unordered_map<Key, bool, KeyHash> walkability_cache_;
   mutable std::unordered_map<Key, double, KeyHash> clearance_cache_;
 };

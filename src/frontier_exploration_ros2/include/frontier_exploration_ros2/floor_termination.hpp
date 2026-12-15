@@ -11,6 +11,7 @@
 #include <rclcpp/serialized_message.hpp>
 
 #include "frontier_exploration_ros2/floor_ingress.hpp"
+#include "frontier_exploration_ros2/floor_space_evidence.hpp"
 #include "frontier_exploration_ros2/msg/floor_map_snapshot.hpp"
 
 namespace frontier_exploration_ros2
@@ -244,6 +245,30 @@ struct ProvisionalIngress
       observed.insert(cell);
   }
 };
+
+inline bool reviewSlot(bool pending,bool ordinary_ready,bool yield)
+{
+  return pending && !(ordinary_ready && yield);
+}
+
+inline uint64_t reviewGeometry(const PairedFloorMap & pair,const ProvisionalIngress & r,
+                               const FloorIngressModel & model)
+{
+  OccupancyGrid2d grid(pair.floor);
+  const double pad=model.radius+std::abs(model.offset)+pair.floor->info.resolution;
+  MapDependency box{0,INFINITY,INFINITY,-INFINITY,-INFINITY,0,0};
+  auto h=floorSchemaDigest(*pair.floor);
+  for(int i:r.entrances) {
+    const auto [x,y]=grid.mapToWorld(i%grid.getSizeX(),i/grid.getSizeX());
+    box.min_x=std::min(x-pad,box.min_x);box.min_y=std::min(y-pad,box.min_y);
+    box.max_x=std::max(x+pad,box.max_x);box.max_y=std::max(y+pad,box.max_y);
+    mapHashMix(h,pair.floor->data[i]);
+  }
+  const double z=pair.floor->info.origin.position.z;
+  if(!r.entrances.empty())mapHashMix(h,observedVolumeDigest(*pair.tree,box,
+    z-2*model.step-model.support_probe,z+2*model.step+model.height));
+  return h;
+}
 
 inline std::vector<int> ingressReviewEntrances(const OccupancyGrid2d & grid,
   const std::vector<int> & cells)

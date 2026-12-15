@@ -747,6 +747,80 @@ TEST(FloorIngress, UnmarkedUpperLandingRequiresEveryEntranceToCrossMeasuredStair
   g.possible[18]=1;g.complete=false;EXPECT_FALSE(landing());
 }
 
+TEST(FloorIngress, LowMeasuredSectionSeparatesLandingButNotFlatSidePassage)
+{
+  FloorIngress g;
+  g.complete=g.bounded_complete=true;
+  g.possible.resize(63);
+  for(int i=28;i<=34;++i)g.possible[i]=1;
+  g.nominal_possible=g.ordinary_possible=g.possible;
+  std::vector<uint8_t> mask(63);
+  mask[31]=2;
+  const auto cut=[&](){return stairCut(g,9,7,28,mask);};
+  EXPECT_TRUE(cut()[34]);
+  EXPECT_FALSE(cut()[29]);
+  g.possible[22]=1;
+  EXPECT_FALSE(cut()[34]);
+  g.possible[22]=0;
+  mask[31]=1;
+  EXPECT_FALSE(cut()[34]);
+}
+
+TEST(FloorIngress, ZeroFrontierRingRequiresContinuousThreeDimensionalBarrier)
+{
+  ObservedEntrance f;
+  const auto pair=f.pair();
+  FloorIngress g;g.complete=true;g.low_feet=-.24;g.high_feet=.24;
+  std::vector<int> cells;
+  for(int y=10;y<26;++y)for(int x=21;x<40;++x)cells.push_back(y*f.width+x);
+  auto closed=[&]{return closedIngressRing(pair,f.start,f.model,g,cells,Clock::time_point::max());};
+  EXPECT_TRUE(closed());
+  EXPECT_FALSE(closedIngressRing(pair,{1.5,.8},f.model,g,cells,Clock::time_point::max()));
+  for(int y=11;y<25;++y)f.wall(20,y,false);
+  EXPECT_FALSE(closed());
+}
+
+TEST(FloorIngress, ProjectionClosesOnlyWithObservedCollisionAcrossWholeCell)
+{
+ ObservedEntrance f;
+ f.tree->clear();
+ std::fill(f.floor->data.begin(),f.floor->data.end(),0);
+ f.floor->data[18*f.width+20]=100;
+ for(float z:{-.025f,.025f})f.tree->setNodeValue(octomap::point3d(1.025,.925,z),z<0?3.f:-2.f);
+ auto count=[&]{
+   const auto pair=f.pair();
+   auto deadline=Clock::now()+std::chrono::seconds(2);
+   auto layout=extractResidualLayout(OccupancyGrid2d(pair.floor),f.start,{},0.,deadline);
+   FloorIngress ingress;ingress.complete=true;ingress.possible.assign(f.floor->data.size(),1);
+   go2_surface_3d_planner::SurfaceSearchConfig cfg;
+   cfg.collision_radius=f.model.radius;cfg.cylinder_offset=f.model.offset;
+   EXPECT_TRUE(appendProjectionObservationTasks(layout,pair,ingress,cfg,{},0.,deadline));
+   return layout.work.size();
+ };
+ EXPECT_EQ(count(),1u);
+ f.tree->updateNode(octomap::point3d(1.075,.925,.325),true);
+ EXPECT_EQ(count(),0u);
+}
+
+TEST(FloorInventory, UpperStoreyNoiseReusesSchedulingOnly)
+{
+  ObservedEntrance f;
+  auto p=f.pair();
+  auto local=[&]{return runtimeInventoryGeometry(p,f.start,f.model,{},0.);};
+  FloorInventory inv;
+  inv.source=inv.runtime_version=p.version;
+  inv.key=floorInventoryGeometry(p,f.model);
+  inv.runtime_key=local();inv.origin=f.start;
+  f.tree->updateNode(octomap::point3d(1.025,.925,4.),true);
+  ++p.version.source_digest;++p.version.octomap_generation;
+  EXPECT_EQ(inv.runtime_key,local());
+  EXPECT_EQ(InventoryUse::Runtime,inventoryUse(inv,p,f.model,f.start,0,inv.key,local()));
+  EXPECT_FALSE(reviewSlot(false,false,false));
+  EXPECT_TRUE(reviewSlot(true,true,false));
+  EXPECT_FALSE(reviewSlot(true,true,true));
+  EXPECT_TRUE(reviewSlot(true,false,true));
+}
+
 TEST(FloorIngress, UpperProjectionCannotHideOrdinaryBypass)
 {
   auto floor=nav_msgs::msg::OccupancyGrid{};

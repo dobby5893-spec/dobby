@@ -172,6 +172,7 @@ private:
   ActiveResidualBook active_residual_;
   RegionObservationTask active_observation_window_;
   std::future<SpatialPlan> active_plan_future_;
+  std::optional<SpatialPlan> pending_residual_plan_;
   enum class ResidualPhase {Idle,CheckingPath,Navigating,AwaitBaseline,Observing};
   ResidualPhase residual_phase_{ResidualPhase::Idle};
   std::optional<SpatialAttempt> residual_option_;
@@ -206,6 +207,11 @@ private:
   bool ingress_review_requested_{false}, ingress_record_fault_{false};
   bool saveIngressReviewProgress();
   int ingress_review_worker_{0};
+  bool review_yield_{false};
+  uint64_t review_geometry_{0};
+  std::map<int,uint64_t> review_batches_;
+  int review_start_cursor_{0};
+  std::map<int,int> review_cursors_,review_remaining_;
   std::map<int,std::pair<uint64_t,std::pair<double,double>>> review_wait_;
   std::map<int64_t,std::vector<int>> ingress_review_scans_;
   bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,
