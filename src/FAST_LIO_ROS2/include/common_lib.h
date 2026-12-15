@@ -29,7 +29,12 @@ using namespace Eigen;
 #define CONSTRAIN(v,min,max)     ((v>min)?((v<max)?v:max):min)
 #define ARRAY_FROM_EIGEN(mat)    mat.data(), mat.data() + mat.rows() * mat.cols()
 #define STD_VEC_FROM_EIGEN(mat)  vector<decltype(mat)::Scalar> (mat.data(), mat.data() + mat.rows() * mat.cols())
-#define DEBUG_FILE_DIR(name)     (string(string(ROOT_DIR) + "Log/"+ name))
+#include <cstdlib>
+inline std::string mappingLogPath(const char * name) {
+    const char * override_dir=std::getenv("FASTLIO_LOG_DIR");
+    return (override_dir ? std::string(override_dir)+"/" : std::string(ROOT_DIR)+"Log/")+name;
+}
+#define DEBUG_FILE_DIR(name) mappingLogPath(name)
 
 typedef fast_lio::msg::Pose6D Pose6D;
 typedef pcl::PointXYZINormal PointType;

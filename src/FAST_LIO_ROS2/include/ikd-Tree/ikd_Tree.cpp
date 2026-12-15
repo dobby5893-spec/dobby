@@ -198,6 +198,7 @@ void KD_TREE<PointType>::start_thread()
     pthread_mutex_init(&points_deleted_rebuild_mutex_lock, NULL);
     pthread_mutex_init(&working_flag_mutex, NULL);
     pthread_mutex_init(&search_flag_mutex, NULL);
+    pthread_cond_init(&search_changed, nullptr);
     pthread_create(&rebuild_thread, NULL, multi_thread_ptr, (void *)this);
     printf("Multi thread started \n");
 }
@@ -208,6 +209,10 @@ void KD_TREE<PointType>::stop_thread()
     pthread_mutex_lock(&termination_flag_mutex_lock);
     termination_flag = true;
     pthread_mutex_unlock(&termination_flag_mutex_lock);
+    pthread_mutex_lock(&search_flag_mutex);
+    stop_search_wait = true;
+    pthread_cond_broadcast(&search_changed);
+    pthread_mutex_unlock(&search_flag_mutex);
     if (rebuild_thread)
         pthread_join(rebuild_thread, NULL);
     pthread_mutex_destroy(&termination_flag_mutex_lock);
@@ -215,6 +220,7 @@ void KD_TREE<PointType>::stop_thread()
     pthread_mutex_destroy(&rebuild_ptr_mutex_lock);
     pthread_mutex_destroy(&points_deleted_rebuild_mutex_lock);
     pthread_mutex_destroy(&working_flag_mutex);
+    pthread_cond_destroy(&search_changed);
     pthread_mutex_destroy(&search_flag_mutex);
 }
 
@@ -234,6 +240,17 @@ void KD_TREE<PointType>::multi_thread_rebuild()
     pthread_mutex_lock(&termination_flag_mutex_lock);
     terminated = termination_flag;
     pthread_mutex_unlock(&termination_flag_mutex_lock);
+    // Once the executor has drained its readers, shutdown can abandon
+    // a pending replacement without ever exposing a half-built tree.
+    auto acquire_writer = [this]() {
+        pthread_mutex_lock(&search_flag_mutex);
+        while (search_mutex_counter != 0 && !stop_search_wait)
+            pthread_cond_wait(&search_changed, &search_flag_mutex);
+        const bool acquired = !stop_search_wait;
+        if (acquired) search_mutex_counter = -1;
+        pthread_mutex_unlock(&search_flag_mutex);
+        return acquired;
+    };
     while (!terminated)
     {
         pthread_mutex_lock(&rebuild_ptr_mutex_lock);
@@ -256,16 +273,11 @@ void KD_TREE<PointType>::multi_thread_rebuild()
             KD_TREE_NODE *old_root_node = (*Rebuild_Ptr);
             father_ptr = (*Rebuild_Ptr)->father_ptr;
             PointVector().swap(Rebuild_PCL_Storage);
-            // Lock Search
-            pthread_mutex_lock(&search_flag_mutex);
-            while (search_mutex_counter != 0)
-            {
-                pthread_mutex_unlock(&search_flag_mutex);
-                usleep(1);
-                pthread_mutex_lock(&search_flag_mutex);
+            if (!acquire_writer()) {
+                pthread_mutex_unlock(&working_flag_mutex);
+                pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
+                break;
             }
-            search_mutex_counter = -1;
-            pthread_mutex_unlock(&search_flag_mutex);
             // Lock deleted points cache
             pthread_mutex_lock(&points_deleted_rebuild_mutex_lock);
             flatten(*Rebuild_Ptr, Rebuild_PCL_Storage, MULTI_THREAD_REC);
@@ -274,6 +286,7 @@ void KD_TREE<PointType>::multi_thread_rebuild()
             // Unlock Search
             pthread_mutex_lock(&search_flag_mutex);
             search_mutex_counter = 0;
+            if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
             pthread_mutex_unlock(&search_flag_mutex);
             pthread_mutex_unlock(&working_flag_mutex);
             /* Rebuild and update missed operations*/
@@ -302,17 +315,30 @@ void KD_TREE<PointType>::multi_thread_rebuild()
                 }
                 pthread_mutex_unlock(&rebuild_logger_mutex_lock);
             }
-            /* Replace to original tree*/
-            // pthread_mutex_lock(&working_flag_mutex);
-            pthread_mutex_lock(&search_flag_mutex);
-            while (search_mutex_counter != 0)
-            {
-                pthread_mutex_unlock(&search_flag_mutex);
-                usleep(1);
-                pthread_mutex_lock(&search_flag_mutex);
+            else {
+                // A fully deleted subtree has no replacement. Reacquire
+                // ownership; preserve any concurrent additions on the old
+                // subtree and let the next balanced update retry the rebuild.
+                pthread_mutex_lock(&working_flag_mutex);
+                if (!Rebuild_Logger.empty()) {
+                    Rebuild_Logger.clear();
+                    Rebuild_Ptr = nullptr;
+                    rebuild_flag = false;
+                    pthread_mutex_unlock(&working_flag_mutex);
+                    pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
+                    pthread_mutex_lock(&termination_flag_mutex_lock);
+                    terminated = termination_flag;
+                    pthread_mutex_unlock(&termination_flag_mutex_lock);
+                    continue;
+                }
             }
-            search_mutex_counter = -1;
-            pthread_mutex_unlock(&search_flag_mutex);
+            /* Replace to original tree*/
+            if (!acquire_writer()) {
+                pthread_mutex_unlock(&working_flag_mutex);
+                pthread_mutex_unlock(&rebuild_ptr_mutex_lock);
+                delete_tree_nodes(&new_root_node);
+                break;
+            }
             if (father_ptr->left_son_ptr == *Rebuild_Ptr)
             {
                 father_ptr->left_son_ptr = new_root_node;
@@ -328,14 +354,14 @@ void KD_TREE<PointType>::multi_thread_rebuild()
             if (new_root_node != nullptr)
                 new_root_node->father_ptr = father_ptr;
             (*Rebuild_Ptr) = new_root_node;
-            int valid_old = old_root_node->TreeSize - old_root_node->invalid_point_num;
-            int valid_new = new_root_node->TreeSize - new_root_node->invalid_point_num;
+
             if (father_ptr == STATIC_ROOT_NODE)
                 Root_Node = STATIC_ROOT_NODE->left_son_ptr;
-            KD_TREE_NODE *update_root = *Rebuild_Ptr;
-            while (update_root != nullptr && update_root != Root_Node)
+            KD_TREE_NODE *update_root = new_root_node ? new_root_node : father_ptr;
+            while (update_root != nullptr && update_root != Root_Node && update_root != STATIC_ROOT_NODE)
             {
                 update_root = update_root->father_ptr;
+                if (!update_root || update_root == STATIC_ROOT_NODE || !update_root->father_ptr) break;
                 if (update_root->working_flag)
                     break;
                 if (update_root == update_root->father_ptr->left_son_ptr && update_root->father_ptr->need_push_down_to_left)
@@ -346,6 +372,7 @@ void KD_TREE<PointType>::multi_thread_rebuild()
             }
             pthread_mutex_lock(&search_flag_mutex);
             search_mutex_counter = 0;
+            if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
             pthread_mutex_unlock(&search_flag_mutex);
             Rebuild_Ptr = nullptr;
             pthread_mutex_unlock(&working_flag_mutex);
@@ -436,16 +463,13 @@ void KD_TREE<PointType>::Nearest_Search(PointType point, int k_nearest, PointVec
     {
         pthread_mutex_lock(&search_flag_mutex);
         while (search_mutex_counter == -1)
-        {
-            pthread_mutex_unlock(&search_flag_mutex);
-            usleep(1);
-            pthread_mutex_lock(&search_flag_mutex);
-        }
+            pthread_cond_wait(&search_changed, &search_flag_mutex);
         search_mutex_counter += 1;
         pthread_mutex_unlock(&search_flag_mutex);
         Search(Root_Node, k_nearest, point, q, max_dist);
         pthread_mutex_lock(&search_flag_mutex);
         search_mutex_counter -= 1;
+        if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
         pthread_mutex_unlock(&search_flag_mutex);
     }
     int k_found = min(k_nearest, int(q.size()));
@@ -1108,16 +1132,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
             {
                 pthread_mutex_lock(&search_flag_mutex);
                 while (search_mutex_counter == -1)
-                {
-                    pthread_mutex_unlock(&search_flag_mutex);
-                    usleep(1);
-                    pthread_mutex_lock(&search_flag_mutex);
-                }
+                    pthread_cond_wait(&search_changed, &search_flag_mutex);
                 search_mutex_counter += 1;
                 pthread_mutex_unlock(&search_flag_mutex);
                 Search(root->left_son_ptr, k_nearest, point, q, max_dist);
                 pthread_mutex_lock(&search_flag_mutex);
                 search_mutex_counter -= 1;
+                if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                 pthread_mutex_unlock(&search_flag_mutex);
             }
             if (q.size() < k_nearest || dist_right_node < q.top().dist)
@@ -1130,16 +1151,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
                 {
                     pthread_mutex_lock(&search_flag_mutex);
                     while (search_mutex_counter == -1)
-                    {
-                        pthread_mutex_unlock(&search_flag_mutex);
-                        usleep(1);
-                        pthread_mutex_lock(&search_flag_mutex);
-                    }
+                        pthread_cond_wait(&search_changed, &search_flag_mutex);
                     search_mutex_counter += 1;
                     pthread_mutex_unlock(&search_flag_mutex);
                     Search(root->right_son_ptr, k_nearest, point, q, max_dist);
                     pthread_mutex_lock(&search_flag_mutex);
                     search_mutex_counter -= 1;
+                    if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                     pthread_mutex_unlock(&search_flag_mutex);
                 }
             }
@@ -1154,16 +1172,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
             {
                 pthread_mutex_lock(&search_flag_mutex);
                 while (search_mutex_counter == -1)
-                {
-                    pthread_mutex_unlock(&search_flag_mutex);
-                    usleep(1);
-                    pthread_mutex_lock(&search_flag_mutex);
-                }
+                    pthread_cond_wait(&search_changed, &search_flag_mutex);
                 search_mutex_counter += 1;
                 pthread_mutex_unlock(&search_flag_mutex);
                 Search(root->right_son_ptr, k_nearest, point, q, max_dist);
                 pthread_mutex_lock(&search_flag_mutex);
                 search_mutex_counter -= 1;
+                if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                 pthread_mutex_unlock(&search_flag_mutex);
             }
             if (q.size() < k_nearest || dist_left_node < q.top().dist)
@@ -1176,16 +1191,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
                 {
                     pthread_mutex_lock(&search_flag_mutex);
                     while (search_mutex_counter == -1)
-                    {
-                        pthread_mutex_unlock(&search_flag_mutex);
-                        usleep(1);
-                        pthread_mutex_lock(&search_flag_mutex);
-                    }
+                        pthread_cond_wait(&search_changed, &search_flag_mutex);
                     search_mutex_counter += 1;
                     pthread_mutex_unlock(&search_flag_mutex);
                     Search(root->left_son_ptr, k_nearest, point, q, max_dist);
                     pthread_mutex_lock(&search_flag_mutex);
                     search_mutex_counter -= 1;
+                    if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                     pthread_mutex_unlock(&search_flag_mutex);
                 }
             }
@@ -1203,16 +1215,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
             {
                 pthread_mutex_lock(&search_flag_mutex);
                 while (search_mutex_counter == -1)
-                {
-                    pthread_mutex_unlock(&search_flag_mutex);
-                    usleep(1);
-                    pthread_mutex_lock(&search_flag_mutex);
-                }
+                    pthread_cond_wait(&search_changed, &search_flag_mutex);
                 search_mutex_counter += 1;
                 pthread_mutex_unlock(&search_flag_mutex);
                 Search(root->left_son_ptr, k_nearest, point, q, max_dist);
                 pthread_mutex_lock(&search_flag_mutex);
                 search_mutex_counter -= 1;
+                if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                 pthread_mutex_unlock(&search_flag_mutex);
             }
         }
@@ -1226,16 +1235,13 @@ void KD_TREE<PointType>::Search(KD_TREE_NODE *root, int k_nearest, PointType poi
             {
                 pthread_mutex_lock(&search_flag_mutex);
                 while (search_mutex_counter == -1)
-                {
-                    pthread_mutex_unlock(&search_flag_mutex);
-                    usleep(1);
-                    pthread_mutex_lock(&search_flag_mutex);
-                }
+                    pthread_cond_wait(&search_changed, &search_flag_mutex);
                 search_mutex_counter += 1;
                 pthread_mutex_unlock(&search_flag_mutex);
                 Search(root->right_son_ptr, k_nearest, point, q, max_dist);
                 pthread_mutex_lock(&search_flag_mutex);
                 search_mutex_counter -= 1;
+                if (search_mutex_counter == 0) pthread_cond_broadcast(&search_changed);
                 pthread_mutex_unlock(&search_flag_mutex);
             }
         }

@@ -265,6 +265,8 @@ private:
     MANUAL_Q Rebuild_Logger;
     PointVector Rebuild_PCL_Storage;
     KD_TREE_NODE **Rebuild_Ptr = nullptr;
+    pthread_cond_t search_changed;
+    bool stop_search_wait = false;  // protected by search_flag_mutex
     int search_mutex_counter = 0;
     static void *multi_thread_ptr(void *arg);
     void multi_thread_rebuild();

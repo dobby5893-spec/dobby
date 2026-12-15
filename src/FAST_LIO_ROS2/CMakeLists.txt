@@ -130,6 +130,13 @@ if(BUILD_TESTING)
   add_executable(test_bounded_voxel_map test/test_bounded_voxel_map.cpp)
   target_include_directories(test_bounded_voxel_map PRIVATE include)
   add_test(NAME bounded_voxel_map COMMAND test_bounded_voxel_map)
+  add_executable(test_mapping_runtime test/test_mapping_runtime.cpp)
+  target_include_directories(test_mapping_runtime PRIVATE include)
+  add_test(NAME mapping_queue_and_wrap COMMAND test_mapping_runtime)
+  add_test(NAME mapping_blackbox COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/test/test_lio_blackbox.py)
+  add_test(NAME mapping_signal_shutdown COMMAND python3
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_mapping_shutdown.py
+    $<TARGET_FILE:fastlio_mapping> ${CMAKE_CURRENT_SOURCE_DIR}/config/mid360.yaml)
 endif()
 
 ament_package()

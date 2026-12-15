@@ -237,6 +237,9 @@ def launch_setup(context):
         parameters=[{"use_sim_time": use_sim_time}],
         condition=IfCondition(mapping_rviz),
     )
+    blackbox = ExecuteProcess(
+        cmd=['python3', str(Path(recorder).with_name('lio_blackbox.py'))],
+        output='both', condition=IfCondition(LaunchConfiguration('lio_blackbox')))
     trial_recorder = ExecuteProcess(
         cmd=["python3", recorder, "--ros-args", "-p", ["use_sim_time:=", use_sim_time]],
         output="screen",
@@ -271,7 +274,7 @@ def launch_setup(context):
         ])]
 
     actions = [RegisterEventHandler(OnProcessExit(on_exit=physics_process_exited)),
-               gazebo, TimerAction(period=5., actions=[mapping])]
+               gazebo, TimerAction(period=5., actions=[mapping, blackbox])]
     if needs_fresh_ground_alignment(world_path, state, ground_enabled):
         with tempfile.NamedTemporaryFile(prefix='go2_ground_alignment_', suffix='.json', delete=False) as stream:
             alignment_path = stream.name
@@ -301,6 +304,7 @@ def generate_launch_description():
         DeclareLaunchArgument('navigation_rviz', default_value='true'),
         DeclareLaunchArgument('mapping_rviz', default_value='true'),
         DeclareLaunchArgument('record_trial', default_value='true'),
+        DeclareLaunchArgument('lio_blackbox', default_value='true'),
         DeclareLaunchArgument('start_exploration', default_value='true'),
         DeclareLaunchArgument('continuous_ground_floor', default_value='false'),
         DeclareLaunchArgument('resume', default_value='auto'),
