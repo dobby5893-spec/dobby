@@ -85,7 +85,10 @@ struct FloorInventory
   uint64_t epoch{0};
   std::pair<double,double> origin{};
   MapVersion source;
+  // Scope only. A local match can never promote a worker to Exact.
   uint64_t runtime_key{0};
+  std::map<uint64_t,uint64_t> regional_keys;
+  uint64_t discovery_key{0};
   MapVersion runtime_version;
   double stamp{0.};
   FloorInventoryRefinements refinements;
@@ -154,9 +157,88 @@ inline InventoryUse inventoryUse(const FloorInventory & cached,const PairedFloor
       cached.source.floor_digest==pair.version.floor_digest &&
       cached.key==exact_key && inventoryOriginCurrent(cached,pair,model,start))return InventoryUse::Exact;
   if(local_key && cached.runtime_key==local_key &&
-     std::hypot(start.first-cached.origin.first,start.second-cached.origin.second)<=pair.floor->info.resolution)
+     (!cached.regional_keys.empty() ||
+      std::hypot(start.first-cached.origin.first,start.second-cached.origin.second)<=pair.floor->info.resolution))
     return InventoryUse::Runtime;
   return InventoryUse::Miss;
+}
+
+// Only the ingress of this component and its approach membership are
+// dependencies of its scheduling row. Do not bind it to other components.
+inline std::map<uint64_t,uint64_t> inventoryRegionKeys(const ResidualLayout & layout,
+  const PairedFloorMap & pair,const FloorIngressModel & model,const std::vector<uint8_t> & reach,
+  const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs)
+{
+  std::map<uint64_t,uint64_t> keys;
+  const auto & info=pair.floor->info;
+  const int width=info.width,height=info.height;
+  const double r=info.resolution,v=pair.tree->getResolution(),z=info.origin.position.z;
+  const int pad=std::ceil((model.radius+std::abs(model.offset)+2*v)/r);
+  const auto & o=info.origin.position;
+  auto base=floorSchemaDigest(*pair.floor);
+  mapHashDouble(base,v);
+  std::apply([&](auto... value){(mapHashDouble(base,value),...);},model.values());
+  for(const auto & work:layout.work) {
+    const auto & region=work.region;
+    if(region.cells.empty())continue;
+    int l=width,b=height,u=0,t=0;
+    auto key=base;
+    for(int i:region.cells) {
+      mapHashMix(key,i);
+      l=std::min(l,i%width);u=std::max(u,i%width);
+      b=std::min(b,i/width);t=std::max(t,i/width);
+    }
+    l=std::max(0,l-pad);u=std::min(width-1,u+pad);
+    b=std::max(0,b-pad);t=std::min(height-1,t+pad);
+    for(int y=b;y<=t;++y)for(int x=l;x<=u;++x) {
+      const int i=y*width+x;
+      mapHashMix(key,uint8_t(pair.floor->data[i]));mapHashMix(key,reach[i]);
+      mapHashMix(key,proofs[i]);mapHashMix(key,transition?transition->data[i]:0);
+    }
+    const MapDependency box{region.id,o.x+l*r,o.y+b*r,o.x+(u+1)*r,o.y+(t+1)*r};
+    const auto volume=observedVolumeDigest(*pair.tree,box,
+      z-std::max(.6,model.support_probe+2*model.step+2*v),
+      z+std::max(1.2,model.height+2*model.step+2*v));
+    if(!volume)continue;
+    mapHashMix(key,volume);
+    keys.emplace(region.id,key);
+  }
+  return keys;
+}
+
+struct InventorySelection
+{
+  ResidualLayout layout;
+  size_t pending{0};
+  uint64_t digest{mapHashSeed()};
+};
+
+inline InventorySelection selectInventoryRegions(const FloorInventory & source,
+  const PairedFloorMap & pair,const FloorIngressModel & model,std::pair<double,double> start,
+  const ExplorationBoundaryPolygon & boundary,double margin,
+  const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs)
+{
+  InventorySelection out;
+  const auto reach=auditReachability(OccupancyGrid2d(pair.floor),
+    beginMapEvidence(pair,start.first,start.second,boundary,margin));
+  const auto keys=inventoryRegionKeys(source.layout,pair,model,reach,transition,proofs);
+  for(size_t i=0;i<reach.size();++i)if(reach[i])out.layout.reachable.push_back(i);
+  for(const auto & work:source.layout.work) {
+    const auto id=work.region.id;
+    const auto found=keys.find(id),old=source.regional_keys.find(id);
+    if(old==source.regional_keys.end() || found==keys.end() || old->second!=found->second) {
+      ++out.pending;
+      continue;
+    }
+    mapHashMix(out.digest,id);mapHashMix(out.digest,found->second);
+    out.layout.work.push_back(work);
+  }
+  // Projection enumeration finished on the source, but this filtered view
+  // is never a complete audit even if every scheduling row was reusable.
+  out.layout.complete=false;
+  out.layout.projection_complete=source.layout.projection_complete;
+  out.layout.remaining=source.layout.remaining;
+  return out;
 }
 
 inline uint64_t floorRefinementKey(const PairedFloorMap & pair,const FloorIngressModel & model,
@@ -281,6 +363,11 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
     complete_pass,[&](int cell){return proofs[cell]!=0 ||
       (bound && verifiedStairColumn(*pair.floor,*transition,ingress,cell));});
   report("projection",projection_started,1000.);
+  if(layout.projection_complete) {
+    std::vector<uint8_t> reach(pair.floor->data.size());
+    for(int i:layout.reachable)reach[i]=1;
+    result.regional_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs);
+  }
   RCLCPP_INFO(logger,"Floor inventory worker complete generation=%lu elapsed_ms=%.2f tasks=%zu complete=%d refinements_reused=%zu",
     pair.version.octomap_generation,std::chrono::duration<double,std::milli>(Clock::now()-begin).count(),
     layout.work.size(),int(layout.projection_complete),reused);

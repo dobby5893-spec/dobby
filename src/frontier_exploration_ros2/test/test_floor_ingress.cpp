@@ -693,6 +693,47 @@ TEST(FloorInventory, RuntimeRebindCannotCertifyAuditOrHideAnEntranceChange)
   fixture.wall(20,18,false);
   EXPECT_EQ(check(),InventoryUse::Miss);
 }
+TEST(FloorInventory, OneChangedEntranceLeavesOtherSearchAndReviewRunnableOnly)
+{
+  ObservedEntrance f;
+  f.floor->data.assign(f.width*f.height,0);
+  f.tree->clear();
+  FloorInventory item;
+  std::vector<int> proofs(f.floor->data.size());
+  for(int x:{4,24,44}) {
+    const int i=f.width*18+x;
+    f.floor->data[i]=-1;
+    proofs[i]=x==44?7:0;
+    item.layout.work.push_back({{uint64_t(i),.0025,proofs[i]?"provisional_inaccessible":"unverified",{i}},
+      {i-1},false,proofs[i]});
+  }
+  auto p=f.pair();
+  auto reach=auditReachability(OccupancyGrid2d(p.floor),beginMapEvidence(p,f.start.first,f.start.second));
+  item.regional_keys=inventoryRegionKeys(item.layout,p,f.model,reach,nullptr,proofs);
+  item.origin=f.start;item.source=item.runtime_version=p.version;
+  item.key=11;item.runtime_key=5;
+  auto select=[&](){return selectInventoryRegions(item,p,f.model,f.start,{},0.,nullptr,proofs);};
+  f.wall(2,2,true);
+  ++p.version.source_digest;++p.version.octomap_generation;
+  EXPECT_EQ(select().layout.work.size(),3u);
+  f.wall(5,18,true);
+  ++p.version.source_digest;++p.version.octomap_generation;
+  auto view=select();
+  EXPECT_EQ(view.pending,1u);
+  ASSERT_EQ(view.layout.work.size(),2u);
+  EXPECT_EQ(view.layout.work.back().proof,7);
+  ActiveResidualBook book;
+  book.sync(view.layout,p,{},0.,.4);
+  EXPECT_EQ(book.next(5.),std::optional<uint64_t>(18*f.width+24));
+  EXPECT_TRUE(reviewSlot(true,true,false));
+  EXPECT_FALSE(view.layout.complete);
+  EXPECT_EQ(inventoryUse(item,p,f.model,f.start,0,11,5),InventoryUse::Runtime);
+  EXPECT_EQ(inventoryUse(item,p,f.model,f.start,0,11,0),InventoryUse::Miss);
+  f.floor->data[18*f.width+25]=100;
+  EXPECT_EQ(select().pending,2u);
+  EXPECT_EQ(item.layout.work.size(),3u);
+}
+
 TEST(FloorInventory, RemoteOpeningAndNewProjectionInvalidateLocalBinding)
 {
   ObservedEntrance f;
