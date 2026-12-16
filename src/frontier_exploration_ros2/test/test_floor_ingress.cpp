@@ -718,6 +718,9 @@ TEST(FloorInventory, OneChangedEntranceLeavesOtherSearchAndReviewRunnableOnly)
   EXPECT_EQ(select().layout.work.size(),3u);
   f.wall(5,18,true);
   ++p.version.source_digest;++p.version.octomap_generation;
+  EXPECT_EQ(select().layout.work.size(),3u);  // 3D alone cannot revoke scheduling
+  f.floor->data[18*f.width+5]=100;  // actual change of ingress topology
+  ++p.version.floor_map_generation;p.version.floor_digest=floorDigest(*f.floor);
   auto view=select();
   EXPECT_EQ(view.pending,1u);
   ASSERT_EQ(view.layout.work.size(),2u);
@@ -933,5 +936,34 @@ TEST(FloorIngress, OverheadProjectionAdmitsFlatTransitButNotDiscontinuousRaisedE
   EXPECT_GT(high.high_feet,.40);
   EXPECT_FALSE(high.blocked[5*21+14]);
   EXPECT_FALSE(high.possible[5*21+14]);
+}
+}
+
+namespace frontier_exploration_ros2 {
+TEST(FloorInventory, PeripheralRayAndTreeDepthDoNotCertifyOrStarveReview)
+{
+  ObservedEntrance f;
+  auto p=f.pair();
+  const int i=18*f.width+21;
+  std::vector<int> proofs(p.floor->data.size());proofs[i]=7;
+  FloorInventory item;
+  item.layout.work.push_back({{uint64_t(i),.0025,"provisional_inaccessible",{i}},{i-1},false,7});
+  auto reach=auditReachability(OccupancyGrid2d(p.floor),beginMapEvidence(p,f.start.first,f.start.second));
+  item.regional_keys=inventoryRegionKeys(item.layout,p,f.model,reach,nullptr,proofs);
+  item.origin=f.start;item.source=item.runtime_version=p.version;
+  item.key=11;item.runtime_key=5;
+  auto select=[&](){return selectInventoryRegions(item,p,f.model,f.start,{},0.,nullptr,proofs);};
+  f.wall(18,17,false);f.tree->expand();
+  ++p.version.octomap_generation;++p.version.source_digest;
+  EXPECT_EQ(select().pending,0u);
+  f.wall(18,17,true);f.tree->prune();
+  ++p.version.octomap_generation;++p.version.source_digest;
+  auto view=select();
+  ASSERT_EQ(view.layout.work.size(),1u);
+  EXPECT_EQ(view.layout.work.front().proof,7);
+  EXPECT_FALSE(view.layout.complete);
+  EXPECT_EQ(inventoryUse(item,p,f.model,f.start,0,11,5),InventoryUse::Runtime);
+  proofs[i]=0;EXPECT_EQ(select().pending,1u);
+  proofs[i]=7;f.floor->data[i-1]=0;EXPECT_EQ(select().pending,1u);
 }
 }

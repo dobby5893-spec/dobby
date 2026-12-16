@@ -819,8 +819,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
    for(auto & work:active_layout_.work) {
     if(work.proof!=0 || work.region.state!="verified_inaccessible")continue;
     auto witness_key=work.region.id;
-    const auto geometry=floor_inventory_.regional_keys.find(work.region.id);
-    if(geometry==floor_inventory_.regional_keys.end())continue;
+    const auto geometry=floor_inventory_.witness_keys.find(work.region.id);
+    if(geometry==floor_inventory_.witness_keys.end())continue;
     mapHashMix(witness_key,geometry->second);
     observed.insert(witness_key);
     work.region.state="awaiting_ingress";

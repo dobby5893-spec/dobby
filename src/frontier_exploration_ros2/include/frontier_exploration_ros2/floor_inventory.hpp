@@ -1,6 +1,7 @@
 #pragma once
 
 #include "frontier_exploration_ros2/residual_region_audit.hpp"
+#include "frontier_exploration_ros2/floor_termination.hpp"
 
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
@@ -87,7 +88,8 @@ struct FloorInventory
   MapVersion source;
   // Scope only. A local match can never promote a worker to Exact.
   uint64_t runtime_key{0};
-  std::map<uint64_t,uint64_t> regional_keys;
+  std::map<uint64_t,uint64_t> regional_keys; // scheduling only
+  std::map<uint64_t,uint64_t> witness_keys;  // measured geometry for provisional evidence
   uint64_t discovery_key{0};
   MapVersion runtime_version;
   double stamp{0.};
@@ -167,7 +169,8 @@ inline InventoryUse inventoryUse(const FloorInventory & cached,const PairedFloor
 // dependencies of its scheduling row. Do not bind it to other components.
 inline std::map<uint64_t,uint64_t> inventoryRegionKeys(const ResidualLayout & layout,
   const PairedFloorMap & pair,const FloorIngressModel & model,const std::vector<uint8_t> & reach,
-  const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs)
+  const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs,
+  bool evidence=false)
 {
   std::map<uint64_t,uint64_t> keys;
   const auto & info=pair.floor->info;
@@ -187,6 +190,23 @@ inline std::map<uint64_t,uint64_t> inventoryRegionKeys(const ResidualLayout & la
       mapHashMix(key,i);
       l=std::min(l,i%width);u=std::max(u,i%width);
       b=std::min(b,i/width);t=std::max(t,i/width);
+    }
+    // A queued row carries no permission to move or certify obstruction.
+    // Bind the core and all incident faces, not perpendicular lidar rays
+    // or the storage depth of an OctoMap leaf in the padded rectangle.
+    if(!evidence) {
+      mapHashMix(key,region.id);
+      mapHashMix(key,work.proof);
+      const auto mix=[&](int i) {
+        mapHashMix(key,i);mapHashMix(key,uint8_t(pair.floor->data[i]));
+        mapHashMix(key,reach[i]);mapHashMix(key,proofs[i]);
+        mapHashMix(key,transition?transition->data[i]:0);
+      };
+      for(int i:region.cells)mix(i);
+      for(int i:ingressReviewEntrances(OccupancyGrid2d(pair.floor),region.cells))mix(i);
+      for(int i:work.frontier)mix(i);
+      keys.emplace(region.id,key);
+      continue;
     }
     l=std::max(0,l-pad);u=std::min(width-1,u+pad);
     b=std::max(0,b-pad);t=std::min(height-1,t+pad);
@@ -223,6 +243,10 @@ inline InventorySelection selectInventoryRegions(const FloorInventory & source,
   const auto reach=auditReachability(OccupancyGrid2d(pair.floor),
     beginMapEvidence(pair,start.first,start.second,boundary,margin));
   const auto keys=inventoryRegionKeys(source.layout,pair,model,reach,transition,proofs);
+  ResidualLayout provisional;
+  for(const auto & row:source.layout.work)
+    if(!row.proof && row.region.state=="verified_inaccessible")provisional.work.push_back(row);
+  const auto witnesses=inventoryRegionKeys(provisional,pair,model,reach,transition,proofs,true);
   for(size_t i=0;i<reach.size();++i)if(reach[i])out.layout.reachable.push_back(i);
   for(const auto & work:source.layout.work) {
     const auto id=work.region.id;
@@ -233,6 +257,11 @@ inline InventorySelection selectInventoryRegions(const FloorInventory & source,
         found==keys.end()?"current_key_missing":"local_key_changed";
       ++out.pending;
       continue;
+    }
+    if(!work.proof && work.region.state=="verified_inaccessible") {
+      const auto prior=source.witness_keys.find(id),current=witnesses.find(id);
+      if(prior==source.witness_keys.end() || current==witnesses.end() ||
+         prior->second!=current->second) {++out.pending;continue;}
     }
     mapHashMix(out.digest,id);mapHashMix(out.digest,found->second);
     out.layout.work.push_back(work);
@@ -371,6 +400,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
     std::vector<uint8_t> reach(pair.floor->data.size());
     for(int i:layout.reachable)reach[i]=1;
     result.regional_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs);
+    result.witness_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs,true);
   }
   RCLCPP_INFO(logger,"Floor inventory worker complete generation=%lu elapsed_ms=%.2f tasks=%zu complete=%d refinements_reused=%zu",
     pair.version.octomap_generation,std::chrono::duration<double,std::milli>(Clock::now()-begin).count(),
