@@ -178,6 +178,16 @@ TEST(SurfaceGraph, ExplorationDoesNotAcceptAnEndpointBehindAnImpassableWall)
   }
   tree.updateInnerOccupancy();
   auto cfg=config(); cfg.max_iterations=10000;
+  // addSupport extends beyond the original wall end by a voxel. Keep
+  // that detour as a positive case, then close both ends for the negative.
+  const auto around=SurfaceGraph(tree,cfg).plan({0,0,.16,0},{1.3,0,0,0});
+  ASSERT_FALSE(around.empty());
+  EXPECT_TRUE(std::any_of(around.begin(),around.end(),[](const auto & p){
+    return std::abs(p.y)>1.0;
+  }));
+  for(int y=-13;y<=13;++y)for(int z=0;z<6;++z)
+    tree.updateNode(octomap::point3d(.45,.1*y+.05,.1*z+.05),true);
+  tree.updateInnerOccupancy();
   EXPECT_FALSE(go2_surface_3d_planner::selectExplorationGoal(
     tree,cfg,{0.0,0.0,0.16,0.0},{1.3,0.0,0.0,0.0},0.2));
 }
@@ -1114,4 +1124,41 @@ TEST(SurfaceGraph, FallbackKeepsRejectedNominalSweepAndSnapFailures)
   EXPECT_TRUE(blocked.plan({.065,.005,0,0},{.30,0,0,0}).empty());
   EXPECT_EQ(blocked.diagnostics().start_snap,3u);
   EXPECT_EQ(blocked.diagnostics().sample,0);
+}
+
+TEST(SurfaceGraph, ExpandsPastPaddingForSupportedDetour)
+{
+  octomap::OcTree tree(.10);
+  addFloor(tree,2.,2.4);
+  for(int y=-23;y<=16;++y)for(int z=1;z<5;++z)
+    tree.updateNode(octomap::point3d(1.05,.1*y+.05,.1*z+.05),true);
+  tree.updateInnerOccupancy();
+  auto c=config();c.search_padding_xy=1.5;c.clearance_margin=.04;
+  SurfaceGraph planner(tree,c);
+  const auto path=planner.plan({0,0,0,0},{2,0,0,0});
+  ASSERT_FALSE(path.empty())<<planner.diagnostics().summary();
+  EXPECT_GT(planner.diagnostics().enlargements,0u);
+  EXPECT_TRUE(std::any_of(path.begin(),path.end(),[](const auto & p){return p.y>1.5;}));
+  for(size_t i=1;i<path.size();++i)EXPECT_TRUE(planner.isMotionValid(path[i-1],path[i]));
+}
+
+TEST(SurfaceGraph, NarrowPrefixReservesPoseSearchTime)
+{
+  octomap::OcTree tree(.05);addFloor(tree,1.,2.);
+  for(int i=-12;i<30;++i)tree.updateNode(octomap::point3d(.05*i+.025,.125,.225),true);
+  tree.updateInnerOccupancy();
+  auto c=config();c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+  c.search_padding_xy=1.5;
+  for(int repeat=0;repeat<3;++repeat) {
+    c.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(350);
+    SurfaceGraph planner(tree,c);
+    const auto path=planner.plan({0,0,0,0},{.9,0,0,0});
+    const auto & d=planner.diagnostics();
+    ASSERT_FALSE(path.empty())<<d.summary();
+    EXPECT_LT(std::chrono::steady_clock::now(),c.search_deadline);
+    EXPECT_EQ(d.passes,3u);EXPECT_GE(d.start_snap,2u);
+    EXPECT_GT(d.guide_reached+d.guide_limited,0u);
+    EXPECT_GT(d.forward_nodes,0u);
+    EXPECT_EQ(d.timeouts,0u);
+  }
 }

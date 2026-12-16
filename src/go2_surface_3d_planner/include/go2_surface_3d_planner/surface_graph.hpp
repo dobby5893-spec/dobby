@@ -109,6 +109,7 @@ const char * motionFailureName(MotionFailure failure);
 struct SearchDiagnostics {
   size_t passes{}, start_snap{}, goal_snap{}, sweeps{}, collision{}, support{},
     clearance{}, unknown{}, timeouts{}, guide{}, no_path{};
+  size_t enlargements{}, guide_nodes{}, guide_reached{}, guide_limited{}, forward_nodes{};
   const char * first{nullptr};
   int sample{-1};
   double start_gap{std::numeric_limits<double>::quiet_NaN()};

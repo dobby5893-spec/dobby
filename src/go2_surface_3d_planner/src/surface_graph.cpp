@@ -1002,6 +1002,9 @@ void SearchDiagnostics::merge(const SearchDiagnostics & o)
   sweeps+=o.sweeps;collision+=o.collision;support+=o.support;
   clearance+=o.clearance;unknown+=o.unknown;timeouts+=o.timeouts;
   guide+=o.guide;no_path+=o.no_path;
+  enlargements+=o.enlargements;guide_nodes+=o.guide_nodes;
+  guide_reached+=o.guide_reached;guide_limited+=o.guide_limited;
+  forward_nodes+=o.forward_nodes;
 }
 
 std::string SearchDiagnostics::summary() const
@@ -1012,7 +1015,9 @@ std::string SearchDiagnostics::summary() const
    <<" edge_collision="<<collision<<" edge_support="<<support
    <<" edge_clearance="<<clearance<<" edge_unknown="<<unknown
    <<" sweeps="<<sweeps<<" guide_failed="<<guide<<" disconnected="<<no_path
-   <<" pass_timeout="<<timeouts;
+   <<" pass_timeout="<<timeouts<<" enlarged="<<enlargements
+   <<" reverse="<<guide_nodes<<" guide_reached="<<guide_reached
+   <<" guide_limited="<<guide_limited<<" forward="<<forward_nodes;
   return s.str();
 }
 
@@ -1097,15 +1102,26 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     !isMotionValid(keyToPoint(goal),*snapped_goal)) {return {};}
   const int pad_xy = static_cast<int>(std::ceil(config_.search_padding_xy / config_.xy_resolution));
   const int pad_z = static_cast<int>(std::ceil(config_.search_padding_z / config_.z_resolution));
-  const Key min_key{
+  Key min_key{
     std::min(start.x, goal.x) - pad_xy,
     std::min(start.y, goal.y) - pad_xy,
     std::min(start.z, goal.z) - pad_z};
-  const Key max_key{
+  Key max_key{
     std::max(start.x, goal.x) + pad_xy,
     std::max(start.y, goal.y) + pad_xy,
     std::max(start.z, goal.z) + pad_z};
 
+  // Grow on contact, retaining both queues. An artificial XY edge must not
+  // discard successors. Physical exclusions and vertical limits are unchanged.
+  const int growth=std::max(1,pad_xy);
+  auto extend=[&](const Key & k) {
+    if(k.x>min_key.x && k.x<max_key.x && k.y>min_key.y && k.y<max_key.y)return;
+    if(k.x<=min_key.x)min_key.x-=growth;
+    if(k.x>=max_key.x)max_key.x+=growth;
+    if(k.y<=min_key.y)min_key.y-=growth;
+    if(k.y>=max_key.y)max_key.y+=growth;
+    ++diagnostics_.enlargements;
+  };
   // Orientation-free distance around walls guides the full pose search.
   // The central disk is contained inside every orientation of the two-cylinder
   // body. This relaxation only supplies a heuristic; full body/support sweeps
@@ -1124,19 +1140,41 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     const double gap=!hasSurface(p)?-1.0:(disk_contained?relaxed.bodyClearance(p):config_.preferred_clearance+config_.clearance_margin);
     relaxed_gap.emplace(k,gap);return gap>=config_.clearance_margin-1e-9;
   };
-  struct DistanceEntry {double distance;Key key;};
-  struct DistanceGreater {bool operator()(const DistanceEntry & a,const DistanceEntry & b) const {return a.distance>b.distance;}};
+  using Clock=std::chrono::steady_clock;
+  const auto began=Clock::now();
+  const auto guide_until=config_.search_deadline==Clock::time_point::max()?
+    config_.search_deadline:began+(config_.search_deadline-began)*2/5;
+  Key distance_start=start;distance_start.yaw=0;
+  const auto toward_start=[&](const Key & key) {
+    return config_.xy_resolution*std::hypot(key.x-start.x,key.y-start.y)+
+      config_.vertical_cost_weight*config_.z_resolution*std::abs(key.z-start.z);
+  };
+  struct DistanceEntry {double distance;Key key;double priority;};
+  struct DistanceGreater {bool operator()(const DistanceEntry & a,const DistanceEntry & b) const {return a.priority>b.priority;}};
   std::priority_queue<DistanceEntry,std::vector<DistanceEntry>,DistanceGreater> distances_open;
   std::unordered_map<Key,double,KeyHash> distances;
   Key distance_goal=goal;distance_goal.yaw=0;
   if(!traversable(distance_goal)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
-  distances[distance_goal]=0;distances_open.push({0,distance_goal});
+  distances[distance_goal]=0;distances_open.push({0,distance_goal,toward_start(distance_goal)});
   const int vertical_steps=static_cast<int>(std::floor(config_.max_step_height/config_.z_resolution+1e-9));
   int distance_iterations=0;
+  int extra=-1;
+  bool incomplete=false;
   while(!distances_open.empty() && distance_iterations++<config_.max_iterations) {
     checkSearchBudget();
+    if(Clock::now()>=guide_until) {
+      incomplete=true;++diagnostics_.guide_limited;break;
+    }
     const auto current=distances_open.top();distances_open.pop();
     if(current.distance>distances.at(current.key)+1e-9) {continue;}
+    ++diagnostics_.guide_nodes;
+    if(current.key==distance_start) {
+      ++diagnostics_.guide_reached;
+      extra=32;  // retain adjacent detour hints, not the entire floor
+    }
+    if(extra==0)break;
+    if(extra>0)--extra;
+    extend(current.key);
     const auto from=keyToPoint(current.key);
     for(int dx=-1;dx<=1;++dx)for(int dy=-1;dy<=1;++dy) {
       if(dx==0 && dy==0) {continue;}
@@ -1150,12 +1188,11 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
         const double candidate=current.distance+std::hypot(to.x-from.x,to.y-from.y)*(1.0+penalty)+config_.vertical_cost_weight*std::abs(to.z-from.z);
         const auto old=distances.find(next);
         if(old!=distances.end() && old->second<=candidate+1e-9) {continue;}
-        distances[next]=candidate;distances_open.push({candidate,next});
+        distances[next]=candidate;distances_open.push({candidate,next,candidate+toward_start(next)});
       }
     }
   }
-  Key distance_start=start;distance_start.yaw=0;
-  if(distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
+  if(!incomplete && distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
 
   struct QueueEntry
   {
@@ -1211,6 +1248,8 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     if(!expanded.insert(current.key).second) {continue;}
 
 
+    ++diagnostics_.forward_nodes;
+    extend(current.key);
     const auto current_point = keyToPoint(current.key);
     if (current.key == goal) {
       reached = current.key;
