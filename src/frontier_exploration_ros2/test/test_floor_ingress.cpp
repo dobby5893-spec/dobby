@@ -882,3 +882,56 @@ TEST(FloorIngress, UpperProjectionCannotHideOrdinaryBypass)
 
 }  // namespace
 }  // namespace frontier_exploration_ros2
+
+namespace frontier_exploration_ros2 {
+TEST(FloorIngress, AdjacentBandsRequireAnActualStepNotAnXYOrYawShortcut)
+{
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+  detail::HeightDomains cells{{{0,0}},{{.10,.10},{.40,.45}},{{.48,.48}}};
+  auto run=[&](){return detail::floodFeet(cells,3,1,1,0,0.,.12,false,
+    [](int){return true;},deadline);};
+  EXPECT_EQ(run(),(std::vector<uint8_t>{1,1,0}));
+  cells[2]={{.20,.20}};
+  EXPECT_EQ(run(),(std::vector<uint8_t>{1,1,1}));
+  cells={{{0.,0.}},{{.10,.10}},{{.20,.20}},{{.20,.20}}};
+  EXPECT_EQ(detail::floodFeet(cells,2,1,2,0,0.,.12,false,
+    [](int){return true;},deadline),(std::vector<uint8_t>{1,0}));
+}
+
+TEST(FloorIngress, OverheadProjectionAdmitsFlatTransitButNotDiscontinuousRaisedExit)
+{
+  auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>();
+  floor->info.resolution=.05;floor->info.width=21;floor->info.height=11;
+  floor->info.origin.orientation.w=1.;floor->data.assign(231,100);
+  const FloorIngressModel model{.04,0.,.15,.48,.12,.16};
+  auto run=[&](int rise){
+    auto tree=std::make_shared<octomap::OcTree>(.05);
+    auto put=[&](int x,int y,int z,bool occupied){
+      tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),occupied?3.f:-2.f);
+    };
+    for(int y=0;y<11;++y)for(int x=0;x<21;++x) {
+      if(!x || !y || x==20 || y==10){
+        for(int z=0;z<=22;++z)put(x,y,z,true);
+        continue;
+      }
+      if(x<10){put(x,y,-1,true);put(x,y,10,true);}
+      else {
+        const int top=x==17 && rise==9?7:rise;
+        for(int z=0;z<top;++z)put(x,y,z,true);
+        for(int z=top;z<=20;++z)put(x,y,z,false);
+      }
+    }
+    tree->updateInnerOccupancy();
+    PairedFloorMap pair;pair.floor=floor;pair.tree=tree;
+    return inspectFloorIngress(pair,{.175,.275},model,
+      std::chrono::steady_clock::now()+std::chrono::seconds(1));
+  };
+  auto small=run(2),high=run(9);
+  ASSERT_TRUE(small.complete && high.complete);
+  EXPECT_TRUE(small.possible[5*21+14]);
+  EXPECT_TRUE(high.possible[5*21+8]);
+  EXPECT_GT(high.high_feet,.40);
+  EXPECT_FALSE(high.blocked[5*21+14]);
+  EXPECT_FALSE(high.possible[5*21+14]);
+}
+}
