@@ -150,6 +150,7 @@ private:
   void dispatchClearanceRequest(const GoalDispatchRequest & request);
   bool measuredClearanceRestored(bool hard_only=false);
   bool takeClearanceRecoveryRequest();
+  NominalRecoveryProbe nominal_probe_;
   double contact_probe_at_{-1},contact_request_at_{-1};
   void serviceResidualAudit();
   void serviceActiveResidual();

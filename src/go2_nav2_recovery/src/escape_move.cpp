@@ -119,9 +119,21 @@ EscapeMove::SurfaceRecovery EscapeMove::surfaceCommand(
   const auto stance=graph.snapToSupportedSurface({p.x,p.y,feet.transform.translation.z,yaw});
   if(!stance) {return SurfaceRecovery::blocked;}
   current_surface_gap_=graph.bodyClearanceAt(*stance);
-  if(current_surface_gap_>=surface_target_gap_) {return SurfaceRecovery::clear;}
-  const auto end=graph.findClearanceRecovery(*stance,surface_target_gap_,speed_,true);
-  if(!end) {return SurfaceRecovery::blocked;}
+  const double hard=std::max(.01,surface_target_gap_);
+  const double nominal=std::max(.04,hard);
+  const double target=prefer_nominal_?nominal+.005:hard;
+  if(current_surface_gap_>=target)return SurfaceRecovery::clear;
+  // Look ahead farther than a single control period, but keep the velocity
+  // cap. Once above the hard floor, never start a partial lateral excursion.
+  const auto end=graph.findClearanceRecovery(*stance,target,
+    prefer_nominal_?std::max(speed_,.06):speed_,true,recovery_direction_);
+  if(current_surface_gap_>=hard) {
+    const double needed=current_surface_gap_>=nominal?target:nominal;
+    if(!end || graph.bodyClearanceAt(*end)<needed)return SurfaceRecovery::clear;
+  }
+  if(!end)return SurfaceRecovery::blocked;
+  if(prefer_nominal_ && !recovery_direction_)
+    recovery_direction_=std::atan2(end->y-stance->y,end->x-stance->x);
   const double wx=end->x-stance->x,wy=end->y-stance->y;
   command.linear.x=std::cos(yaw)*wx+std::sin(yaw)*wy;
   command.linear.y=-std::sin(yaw)*wx+std::cos(yaw)*wy;
@@ -368,6 +380,8 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
   geometry_msgs::msg::PoseStamped pose;
   surface_mode_=false;
   const bool clearance_only=command->target.z<0.0;
+  prefer_nominal_=clearance_only;
+  recovery_direction_.reset();
   if(stair_mode_.load()) {return Status::FAILED;}
   speed_=std::min(0.06,std::abs(static_cast<double>(command->speed)));
   if(speed_<0.001) {return Status::FAILED;}
@@ -380,7 +394,7 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
       best_surface_gap_=current_surface_gap_;last_progress_time_=clock_->now();
       end_=clock_->now()+rclcpp::Duration::from_seconds(30.0);
       RCLCPP_INFO(logger_,"Starting supported 3D clearance recovery: gap %.4fm, target %.3fm",
-        current_surface_gap_,surface_target_gap_);
+        current_surface_gap_,prefer_nominal_?std::max(.04,surface_target_gap_)+.005:surface_target_gap_);
       return Status::SUCCEEDED;
     }
     if(status==SurfaceRecovery::blocked || status==SurfaceRecovery::unavailable) {

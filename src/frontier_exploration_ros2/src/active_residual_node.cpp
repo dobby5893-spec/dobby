@@ -897,6 +897,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
     pair->version.octomap_generation,result.evidence.start_x,result.evidence.start_y,
     int(bool(result.selected)),result.rejection.no_path,result.rejection.route_timeout,
     result.search.summary().c_str());
+  if(result.epoch==random_epoch_) {
+    if(result.selected)nominal_probe_.failed_at=-1;
+    else if(result.search.failed_narrow_from_start)
+      nominal_probe_.failed(get_clock()->now().seconds(),result.evidence.start_x,result.evidence.start_y);
+  }
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);
    if(review==floor_termination_.reviews().end())return;

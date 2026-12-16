@@ -3,6 +3,7 @@
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include "go2_surface_3d_planner/surface_regions.hpp"
 #pragma once
+#include <optional>
 
 #include <mutex>
 #include <optional>
@@ -39,6 +40,8 @@ private:
   std::shared_ptr<const octomap::OcTree> surface_map_;
   rclcpp::Time surface_stamp_{0,0,RCL_ROS_TIME};
   bool surface_mode_{false};
+  bool prefer_nominal_{false};
+  std::optional<double> recovery_direction_;
   double surface_target_gap_{0.01};
   double best_surface_gap_{0.0};
   double current_surface_gap_{0.0};

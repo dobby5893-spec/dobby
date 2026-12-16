@@ -933,7 +933,7 @@ double SurfaceGraph::bodyClearanceAt(const SurfacePoint & point) const
 
 std::optional<SurfacePoint> SurfaceGraph::findClearanceRecovery(
   const SurfacePoint & start, double required_margin, double max_distance,
-  bool allow_partial) const
+  bool allow_partial, std::optional<double> direction_lock) const
 {
   if (config_.clearance_margin > 1e-9 || !std::isfinite(required_margin) ||
     !std::isfinite(max_distance) || required_margin <= 0 || max_distance <= 0 ||
@@ -948,6 +948,7 @@ std::optional<SurfacePoint> SurfaceGraph::findClearanceRecovery(
   if(steps>240)return std::nullopt;
   for(int direction=0;direction<16;++direction) {
     const double angle=direction*M_PI/8;
+    if(direction_lock && std::abs(std::remainder(angle-*direction_lock,2*M_PI))>1e-6)continue;
     auto previous=start;double previous_gap=initial;
     for(int i=1;i<=steps;++i) {
       const double distance=max_distance*i/steps;
@@ -1002,6 +1003,7 @@ void SearchDiagnostics::merge(const SearchDiagnostics & o)
   sweeps+=o.sweeps;collision+=o.collision;support+=o.support;
   clearance+=o.clearance;unknown+=o.unknown;timeouts+=o.timeouts;
   guide+=o.guide;no_path+=o.no_path;
+  failed_narrow_from_start+=o.failed_narrow_from_start;
   enlargements+=o.enlargements;guide_nodes+=o.guide_nodes;
   guide_reached+=o.guide_reached;guide_limited+=o.guide_limited;
   forward_nodes+=o.forward_nodes;
@@ -1040,6 +1042,7 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     }
   };
   if(!hard)return run(config_);
+  const auto snaps_before=diagnostics_.start_snap;
   auto nominal=config_;
   if(nominal.search_deadline!=std::chrono::steady_clock::time_point::max()) {
     const auto now=std::chrono::steady_clock::now();
@@ -1049,6 +1052,7 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     auto path=run(nominal);
     if(!path.empty()) {return path;}
   } catch(const SurfaceSearchTimeout &) {}
+  const bool rejected_origin=diagnostics_.start_snap>snaps_before;
   auto fine=config_;
   fine.xy_resolution=std::min(fine.xy_resolution,tree_.getResolution()*0.5);
   if(fine.search_deadline!=std::chrono::steady_clock::time_point::max()) {
@@ -1063,7 +1067,14 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
   narrow.clearance_margin=*hard;
   // Search half-cell poses; collisions still use the full original voxels.
   narrow.xy_resolution=std::min(narrow.xy_resolution,tree_.getResolution()*0.5);
-  return run(narrow);
+  try {
+    auto path=run(narrow);
+    if(rejected_origin && path.empty())++diagnostics_.failed_narrow_from_start;
+    return path;
+  } catch(const SurfaceSearchTimeout &) {
+    if(rejected_origin)++diagnostics_.failed_narrow_from_start;
+    throw;
+  }
 }
 
 std::vector<SurfacePoint> SurfaceGraph::planAtMargin(

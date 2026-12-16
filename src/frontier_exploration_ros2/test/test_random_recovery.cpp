@@ -427,3 +427,36 @@ TEST(RecoveryStart, SupportedTwoMillimetreDeficitUsesOnlyMonotoneEscape)
   EXPECT_GT(escape.bodyClearanceAt(*end),.01);
   EXPECT_FALSE(needsImmediateClearance(assessRecoveryStart(tree,narrowConfig(),*end)));
 }
+
+TEST(RecoveryStart, NominalExitRequiresFullMonotoneSupportedRoom)
+{
+  octomap::OcTree tree(.01);narrowFixture(tree);
+  auto c=narrowConfig();
+  EXPECT_TRUE(nominalExitAvailable(tree,c,{0,0,0,0}));
+  c.clearance_margin=0;
+  SurfaceGraph graph(tree,c);
+  const SurfacePoint start{.015,0,0,0};
+  const auto end=graph.findClearanceRecovery(start,.045,.06,true);
+  ASSERT_TRUE(end);
+  EXPECT_GE(graph.bodyClearanceAt(*end),.04);
+  EXPECT_TRUE(graph.isClearanceRecoveryMotionValid(start,*end));
+  EXPECT_FALSE(graph.findClearanceRecovery(start,.045,.06,true,0.));
+  for(int y=-40;y<40;++y)
+    tree.updateNode(octomap::point3d(-.105,(y+.5)*.01,.225),true);
+  tree.updateInnerOccupancy();
+  EXPECT_FALSE(nominalExitAvailable(tree,narrowConfig(),{0,0,0,0}));
+}
+
+TEST(RecoveryStart, StationaryFallbackIsConsumedOnlyOnceUntilRelocation)
+{
+  NominalRecoveryProbe p;
+  EXPECT_FALSE(p.stationary(0,0,0,0));
+  EXPECT_FALSE(p.stationary(2,0,0,0));
+  p.failed(3,0,0);
+  EXPECT_TRUE(p.stationary(4,0,0,0));
+  p.consume();p.failed(18,0,0);
+  EXPECT_FALSE(p.stationary(19,0,0,0));
+  EXPECT_FALSE(p.stationary(20,.2,0,0));
+  p.failed(21,.2,0);
+  EXPECT_TRUE(p.stationary(22,.2,0,0));
+}

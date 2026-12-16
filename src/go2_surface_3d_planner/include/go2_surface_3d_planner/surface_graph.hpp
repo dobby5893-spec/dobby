@@ -109,6 +109,7 @@ const char * motionFailureName(MotionFailure failure);
 struct SearchDiagnostics {
   size_t passes{}, start_snap{}, goal_snap{}, sweeps{}, collision{}, support{},
     clearance{}, unknown{}, timeouts{}, guide{}, no_path{};
+  size_t failed_narrow_from_start{};
   size_t enlargements{}, guide_nodes{}, guide_reached{}, guide_limited{}, forward_nodes{};
   const char * first{nullptr};
   int sample{-1};
@@ -194,7 +195,7 @@ public:
   // introduce no new contact, and retain short improving prefixes.
   std::optional<SurfacePoint> findClearanceRecovery(
     const SurfacePoint & start, double required_margin, double max_distance,
-    bool allow_partial = false) const;
+    bool allow_partial = false, std::optional<double> direction_lock = {}) const;
   bool isMotionValid(const SurfacePoint & start, const SurfacePoint & end) const;
   size_t rejectedSweeps() const {return diagnostics_.sweeps;}
   const SearchDiagnostics & diagnostics() const {return diagnostics_;}

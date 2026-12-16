@@ -126,7 +126,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
   random_stair_sub_=create_subscription<std_msgs::msg::Bool>("/multifloor/stair_mode",
     rclcpp::QoS(1).reliable().transient_local(),[this](std_msgs::msg::Bool::SharedPtr message) {
       if(random_stair_mode_!=message->data) {
-        random_stair_mode_=message->data;++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+        random_stair_mode_=message->data;++random_epoch_;++residual_context_;nominal_probe_={};clearance_request_ready_=false;force_no_goal_recovery_=false;
         random_policy_.last_time=-1;random_avoid_.clear();
       }
     });
@@ -162,7 +162,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
       try {
         auto regions=go2_surface_3d_planner::decodeSurfaceRegions(m->data);
         stair_region_values_=m->data;surface_goal_config_.excluded_regions=std::move(regions);
-        ++surface_goal_epoch_; ++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false;surface_goal_queue_.clear();surface_goal_requests_.clear(); surface_goal_options_.clear(); surface_goal_exclusions_.clear();surface_goal_references_.clear();surface_goal_cache_.clear();
+        ++surface_goal_epoch_; ++random_epoch_;nominal_probe_={};clearance_request_ready_=false;force_no_goal_recovery_=false;surface_goal_queue_.clear();surface_goal_requests_.clear(); surface_goal_options_.clear(); surface_goal_exclusions_.clear();surface_goal_references_.clear();surface_goal_cache_.clear();
       } catch(const std::invalid_argument & e) {RCLCPP_WARN(get_logger(),"%s",e.what());}
     });
   surface_goal_config_.continuous_floor_region = this->declare_parameter<std::vector<double>>(
@@ -610,7 +610,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
         std::abs(start.position.z-surface_retry_anchor_->position.z)>0.15 ||
         std::abs(std::remainder(yaw(start.orientation)-yaw(surface_retry_anchor_->orientation),2*M_PI))>0.50))
       {
-        ++surface_goal_epoch_; ++random_epoch_;clearance_request_ready_=false;force_no_goal_recovery_=false; surface_goal_queue_.clear();
+        ++surface_goal_epoch_; ++random_epoch_;nominal_probe_={};clearance_request_ready_=false;force_no_goal_recovery_=false; surface_goal_queue_.clear();
         surface_goal_requests_.clear(); surface_goal_options_.clear(); surface_goal_exclusions_.clear();surface_goal_references_.clear(); surface_goal_cache_.clear();
         surface_retry_anchor_=start;
       }
@@ -1273,7 +1273,7 @@ void FrontierExplorerNode::requestStopExplorationRuntime(
   const std::string & reason,bool preserve_progress)
 {
   if (floor_session_.phase != msg::FloorSession::CLOSING) revokeFloorCompletion("exploration stopped");
-  ++surface_goal_epoch_; ++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+  ++surface_goal_epoch_; ++random_epoch_;++residual_context_;nominal_probe_={};clearance_request_ready_=false;force_no_goal_recovery_=false;
   if(residual_compute_handle_)residual_compute_client_->async_cancel_goal(residual_compute_handle_);
   if(residual_phase_==ResidualPhase::Navigating)cancelResidualNavigation(SpatialOutcome::StaleMap,"exploration_stop_requested");
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"exploration_stop_requested");
@@ -2404,6 +2404,9 @@ void FrontierExplorerNode::serviceSurfaceValidation()
       result.paired_generation,result.live_digest,result.start.position.x,result.start.position.y,
       result.search.summary().c_str());
     if (result.epoch==surface_goal_epoch_) {
+      if(result.goal)nominal_probe_.failed_at=-1;
+      else if(result.search.failed_narrow_from_start)
+        nominal_probe_.failed(get_clock()->now().seconds(),result.start.position.x,result.start.position.y);
       const double cooldown=surface_goal_queue_.finish(result.key,result.timed_out,now,bool(result.goal));
       const auto & goal=result.requested.pose.position;
       RCLCPP_INFO(get_logger(),
@@ -2962,7 +2965,21 @@ bool FrontierExplorerNode::takeClearanceRecoveryRequest()
     const double yaw=std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));
     const auto state=assessRecoveryStart(*tree,config,
       {current->position.x,current->position.y,current->position.z,yaw});
-    if(!needsImmediateClearance(state))return false;
+    const bool stationary=nominal_probe_.stationary(now,current->position.x,current->position.y,yaw);
+    if(!needsImmediateClearance(state)) {
+      if(!stationary || state.state!=RecoveryStartState::needs_clearance ||
+         state.gap<.01 || state.gap>=.04 || residual_phase_!=ResidualPhase::Idle ||
+         !core_->pending_frontier_sequence.empty())return false;
+      if(!nominalExitAvailable(*tree,config,
+         {current->position.x,current->position.y,current->position.z,yaw})) {
+        nominal_probe_.failed_at=-1;
+        return false;
+      }
+      nominal_probe_.consume();
+      contact_request_at_=now;
+      RCLCPP_INFO(get_logger(),"Stationary clearance recovery after failed fallback gap=%.6fm",state.gap);
+      return true;
+    }
     contact_request_at_=now;
     RCLCPP_WARN(get_logger(),"Immediate clearance recovery reason=%s gap=%.6fm hard=0.010m",
       state.state==RecoveryStartState::contact?"contact":"positive_deficit",state.gap);
@@ -3047,7 +3064,7 @@ void FrontierExplorerNode::dispatchClearanceRequest(const GoalDispatchRequest & 
       status=action_msgs::msg::GoalStatus::STATUS_ABORTED;
       error="Recovery action reported success but current measured support/clearance is not verified";
     }
-    ++surface_goal_epoch_;++random_epoch_;++residual_context_;clearance_request_ready_=false;force_no_goal_recovery_=false;
+    ++surface_goal_epoch_;++random_epoch_;++residual_context_;nominal_probe_.failed_at=-1;clearance_request_ready_=false;force_no_goal_recovery_=false;
     surface_goal_cache_.clear();surface_goal_requests_.clear(); surface_goal_options_.clear(); surface_goal_exclusions_.clear();surface_goal_references_.clear();surface_goal_queue_.clear();
     surface_retry_anchor_.reset();
     random_policy_.last_attempt=get_clock()->now().seconds();
