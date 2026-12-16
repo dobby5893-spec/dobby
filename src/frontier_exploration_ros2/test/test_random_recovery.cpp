@@ -405,3 +405,25 @@ TEST(VisitedOpenReturn, ReentryDoesNotRoundActualStartFartherOutside) {
  auto end=selectVisitedOpenReturn(tree,c,{0,2.43,0,0},{{0,1.4,0,0}},b,.35,true);
  ASSERT_TRUE(end);EXPECT_NEAR(end->y,1.4,1e-9);
 }
+
+TEST(RecoveryStart, SupportedTwoMillimetreDeficitUsesOnlyMonotoneEscape)
+{
+  octomap::OcTree tree(.01);narrowFixture(tree);
+  auto cfg=narrowConfig();cfg.narrow_clearance_margin=.01;
+  const SurfacePoint start{.018,0,0,0};
+  auto state=assessRecoveryStart(tree,cfg,start);
+  EXPECT_NEAR(state.gap,.002,1e-5);
+  ASSERT_TRUE(needsImmediateClearance(state));
+  EXPECT_FALSE(needsImmediateClearance({RecoveryStartState::unsupported,-1}));
+  EXPECT_FALSE(needsImmediateClearance({RecoveryStartState::needs_clearance,.01}));
+  EXPECT_FALSE(needsImmediateClearance({RecoveryStartState::needs_clearance,.025}));
+  EXPECT_TRUE(SurfaceGraph(tree,cfg).plan(start,{-.1,0,0,0}).empty());
+  cfg.clearance_margin=0;cfg.narrow_clearance_margin=0;
+  SurfaceGraph escape(tree,cfg);
+  EXPECT_FALSE(escape.isClearanceRecoveryMotionValid(start,{.019,0,0,0}));
+  const auto end=escape.findClearanceRecovery(start,.01,.02,true);
+  ASSERT_TRUE(end);
+  EXPECT_TRUE(escape.isClearanceRecoveryMotionValid(start,*end));
+  EXPECT_GT(escape.bodyClearanceAt(*end),.01);
+  EXPECT_FALSE(needsImmediateClearance(assessRecoveryStart(tree,narrowConfig(),*end)));
+}

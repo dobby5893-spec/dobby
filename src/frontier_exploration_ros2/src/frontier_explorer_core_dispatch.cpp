@@ -148,12 +148,12 @@ void FrontierExplorerCore::try_send_next_goal()
     return;
   }
 
-  // Contact is an immediate recovery condition, independent of idle planning.
+  // An insufficient hard gap is an immediate recovery condition, independent of idle planning.
   if(callbacks.take_clearance_recovery_request && callbacks.take_clearance_recovery_request()) {
     geometry_msgs::msg::PoseStamped measured;
     measured.header.frame_id=params.global_frame;measured.pose=*current_pose;
     if(send_pose_goal(measured,"clearance_recovery",std::nullopt,{},
-      "Starting immediate supported small-step contact recovery"))return;
+      "Starting immediate supported small-step clearance recovery"))return;
   }
 
   // Evaluate independently of all candidate-selection and validation branches.

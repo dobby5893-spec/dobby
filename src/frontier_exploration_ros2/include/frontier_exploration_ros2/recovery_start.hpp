@@ -7,6 +7,12 @@ struct RecoveryStartAssessment {
   RecoveryStartState state{RecoveryStartState::unsupported};
   double gap{-1};
 };
+// A deficit against the preferred margin alone must not interrupt narrow transit.
+inline bool needsImmediateClearance(const RecoveryStartAssessment & start)
+{
+  return start.state==RecoveryStartState::contact ||
+    (start.state==RecoveryStartState::needs_clearance && start.gap<.01-1e-9);
+}
 inline RecoveryStartAssessment assessRecoveryStart(
   const octomap::OcTree & tree,go2_surface_3d_planner::SurfaceSearchConfig config,
   const go2_surface_3d_planner::SurfacePoint & start)

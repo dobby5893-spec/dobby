@@ -2923,13 +2923,17 @@ bool FrontierExplorerNode::debugOutputsEnabled() const
 
 bool FrontierExplorerNode::takeClearanceRecoveryRequest()
 {
-  if(clearance_request_ready_){clearance_request_ready_=false;return true;}
   if(random_stair_mode_ || runtime_state_!=RuntimeState::RUNNING || !core_ ||
      core_->goal_in_progress || !clearance_client_->action_server_is_ready())return false;
   const double now=get_clock()->now().seconds();
   if(now<contact_probe_at_ || now<contact_request_at_){contact_probe_at_=contact_request_at_=-1;}
-  if(contact_probe_at_>=0 && now-contact_probe_at_<2.)return false;
+  // Both request sources share the cooldown. A pending idle recovery is
+  // rechecked by the action against live support and a monotone escape sweep.
   if(contact_request_at_>=0 && now-contact_request_at_<10.)return false;
+  if(clearance_request_ready_){
+    clearance_request_ready_=false;contact_request_at_=now;return true;
+  }
+  if(contact_probe_at_>=0 && now-contact_probe_at_<2.)return false;
   contact_probe_at_=now;
   auto current=getCurrentPose();if(!current)return false;
   if(!is_inside_exploration_boundary({current->position.x,current->position.y},
@@ -2950,9 +2954,10 @@ bool FrontierExplorerNode::takeClearanceRecoveryRequest()
     const double yaw=std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z));
     const auto state=assessRecoveryStart(*tree,config,
       {current->position.x,current->position.y,current->position.z,yaw});
-    if(state.state!=RecoveryStartState::contact)return false;
+    if(!needsImmediateClearance(state))return false;
     contact_request_at_=now;
-    RCLCPP_WARN(get_logger(),"Measured mapped contact %.4fm: request small-step clearance recovery immediately, without the 300s planning wait",state.gap);
+    RCLCPP_WARN(get_logger(),"Immediate clearance recovery reason=%s gap=%.6fm hard=0.010m",
+      state.state==RecoveryStartState::contact?"contact":"positive_deficit",state.gap);
     return true;
   }catch(const std::exception &){return false;}
 }
@@ -3027,6 +3032,7 @@ void FrontierExplorerNode::dispatchClearanceRequest(const GoalDispatchRequest & 
   };
   options.result_callback=[this,id=request.dispatch_id](const Handle::WrappedResult & result) {
     if(id!=core_->current_dispatch_id)return;
+    contact_request_at_=get_clock()->now().seconds();
     int status=mapResultCodeToGoalStatus(result.code);
     std::string error;
     if(status==action_msgs::msg::GoalStatus::STATUS_SUCCEEDED && !measuredClearanceRestored(true)) {
