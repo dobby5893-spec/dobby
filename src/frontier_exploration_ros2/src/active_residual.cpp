@@ -195,11 +195,12 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
  region_box.min_x+=4.;region_box.min_y+=4.;region_box.max_x-=4.;region_box.max_y-=4.;
  try {
   if(!configureSupportPlane(config,*pair.tree,body)) {
-   ++out.rejection.origin_support;
+   out.search.note("origin_plane",0);++out.rejection.origin_support;
    out.region.rejected.push_back({-1,SpatialOutcome::SupportUnverified});out.region.enumerated=true;out.complete_input=false;
    for(auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.outcome==SpatialOutcome::Timeout)a.second.outcome=SpatialOutcome::SupportUnverified;
   } else {
    const ResidualPose origin{body.x,body.y,body.z-config.support_reference_height,body.yaw};
+   out.search.start_gap=SurfaceGraph(*pair.tree,config).bodyClearanceAt(origin);
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
     budgetCheck(deadline);
@@ -226,7 +227,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      const double yaw=(k==0 && attempt==1)?preferred:bin*2*M_PI/config.yaw_bins;
      option.pose={xy.first+dx,xy.second+dy,floor_z,yaw};
      if(!is_inside_exploration_boundary({option.pose.x,option.pose.y},boundary,margin) ||
-        !bodyFootprintInsideFloor(grid,option.pose,config,boundary)){++out.rejection.footprint;continue;}
+        !bodyFootprintInsideFloor(grid,option.pose,config,boundary)){out.search.note("footprint");++out.rejection.footprint;continue;}
      const bool spatial_stance=projected || !knownFreeBodyFootprint(grid,option.pose,config,boundary);
      auto stance_config=config;stance_config.snap_radius=0;
      if(spatial_stance) {
@@ -241,7 +242,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       // Explain one failed admissible heading per XY. These diagnostic
       // probes cannot accept endpoints rejected by the ordinary check.
       if(!stance_diagnosed) {
-       stance_diagnosed=true;
+       out.search.note("stance_snap");stance_diagnosed=true;
        const auto supported_pose=graph.snapToSupportedSurface(option.pose);
        if(!supported_pose)++out.rejection.support;
        else if(std::abs(supported_pose->z-option.pose.z)>config.max_step_height)++out.rejection.height;
@@ -324,9 +325,15 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      try {
       const auto search=[&]{
         SurfaceGraph planner(*pair.tree,route_config);
-        auto path=planner.plan(origin,*stance);
-        out.rejection.sweeps+=planner.rejectedSweeps();
-        return path;
+        auto collect=[&]{
+          out.rejection.sweeps+=planner.rejectedSweeps();
+          out.search.merge(planner.diagnostics());
+        };
+        try {
+          auto path=planner.plan(origin,*stance);
+          collect();
+          return path;
+        }catch(const SurfaceSearchTimeout &){collect();throw;}
       };
       auto path=search();
       // Preserve v4's existing coarse-to-fine route verification, including

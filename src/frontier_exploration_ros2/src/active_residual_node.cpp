@@ -744,6 +744,21 @@ void FrontierExplorerNode::serviceActiveResidual() {
    inventory_selection_=selectInventoryRegions(floor_inventory_,*pair,ingress_model,start,
      params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,transition.get(),proofs);
    inventory_selection_key_=layout_key;
+   // One compact row per new binding, never per cell or timer tick.
+   if(!floor_termination_.reviews().empty()) {
+     std::string ids;
+     for(const auto & entry:floor_termination_.reviews()){
+       const auto id=entry.first;
+       const auto & accepted=inventory_selection_.layout.work;
+       const auto reason=inventory_selection_.pending_reviews.find(id);
+       const bool present=std::any_of(accepted.begin(),accepted.end(),
+         [id](const auto & row){return row.proof==id;});
+       ids+=" "+std::to_string(id)+"="+(present?"eligible":
+         reason!=inventory_selection_.pending_reviews.end()?reason->second:"row_missing");
+     }
+     RCLCPP_INFO(get_logger(),"Review binding gen=%lu source=%lu%s",
+       pair->version.octomap_generation,floor_inventory_.source.octomap_generation,ids.c_str());
+   }
  }
  const auto & rows=verified_inventory?floor_inventory_.layout:inventory_selection_.layout;
  const bool refresh=binding==InventoryUse::Runtime &&
@@ -877,13 +892,22 @@ void FrontierExplorerNode::serviceActiveResidual() {
     pending_residual_plan_.reset();
    }else result=active_plan_future_.get();
   }catch(const std::exception & e){RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
+  RCLCPP_INFO(get_logger(),"Search source=residual review=%d region=%lu gen=%lu current=%lu x=%.4f y=%.4f selected=%d empty=%zu timeout=%zu %s",
+    review_worker,result.region.region.id,result.evidence.version.octomap_generation,
+    pair->version.octomap_generation,result.evidence.start_x,result.evidence.start_y,
+    int(bool(result.selected)),result.rejection.no_path,result.rejection.route_timeout,
+    result.search.summary().c_str());
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);
    if(review==floor_termination_.reviews().end())return;
    // A changed map while planning a review is not a failed observation.
    // The next dispatch must still pass the current route and stance checks.
-   if(result.epoch!=random_epoch_ || spatialVersionFailure(result.evidence,*pair) ||
-       review_geometry_!=reviewGeometry(*pair,review->second,ingress_model)) {
+   const char * reason=result.epoch!=random_epoch_?"epoch_changed":spatialVersionFailure(result.evidence,*pair);
+   if(!reason && review_geometry_!=reviewGeometry(*pair,review->second,ingress_model))
+     reason="review_geometry_changed";
+   if(reason) {
+     RCLCPP_INFO(get_logger(),"Review returned id=%d gen=%lu reason=%s",review_worker,
+       pair->version.octomap_generation,reason);
      if(review->second.attempts)--review->second.attempts;
      saveIngressReviewProgress();
      return;
@@ -894,6 +918,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
      // not spend a physical approach merely for yielding after a batch.
      if(!result.region.enumerated && result.complete_input && result.region.scan_remaining>0 &&
         result.region.cursor!=review_start_cursor_ && review->second.attempts) {
+       RCLCPP_INFO(get_logger(),"Review yielded id=%d cursor=%d remaining=%d",review_worker,
+         result.region.cursor,result.region.scan_remaining);
        --review->second.attempts;
        review_remaining_[review_worker]=result.region.scan_remaining;
        saveIngressReviewProgress();
@@ -1230,7 +1256,10 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  auto region=std::find_if(active_residual_.regions.begin(),active_residual_.regions.end(),[&](const auto & entry) {
    return !entry.second.region.cells.empty() && floor_termination_.reviewOf(entry.second.region.cells.front())==id;
  });
- if(region==active_residual_.regions.end())return true;
+ if(region==active_residual_.regions.end()){
+   RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),2000,"Review id=%d reason=region_missing",id);
+   return true;
+ }
  auto config=surface_goal_config_;
  VisibilitySensor sensor;
  try {
@@ -1269,8 +1298,8 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  active_plan_future_=std::async(std::launch::async,[pair,task,body,config,sensor,boundary,margin,epoch,excluded] {
    return planSpatialRegion(*pair,task,body,config,sensor,boundary,margin,5.,4,1,epoch,{},0.,{},excluded);
  });
- RCLCPP_INFO(get_logger(),"Starting ingress review %d attempt=%u remaining_entrances=%zu",
-   id,review.attempts,task.frontier.size());
+ RCLCPP_INFO(get_logger(),"Starting ingress review %d attempt=%u remaining_entrances=%zu gen=%lu",
+   id,review.attempts,task.frontier.size(),pair->version.octomap_generation);
  return true;
 }
 } // namespace frontier_exploration_ros2

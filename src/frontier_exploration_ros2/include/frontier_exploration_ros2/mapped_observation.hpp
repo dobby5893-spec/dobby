@@ -147,27 +147,42 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectMappedObservati
   const go2_surface_3d_planner::SurfacePoint & requested,const ObservationGrid & grid,
   const std::vector<std::pair<double,double>> & excluded_observations = {},
   double minimum_advance = .5, double maximum_advance = 5., bool * timed_out = nullptr,
-  const ExplorationBoundaryPolygon & boundary = {},double boundary_margin = 0.)
+  const ExplorationBoundaryPolygon & boundary = {},double boundary_margin = 0.,
+  go2_surface_3d_planner::SearchDiagnostics * diagnostics=nullptr)
 {
   using namespace go2_surface_3d_planner;
   if(timed_out)*timed_out=false;
   if(config.search_deadline==std::chrono::steady_clock::time_point::max())
     config.search_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
-  if(config.infer_flat_support && !configureSupportPlane(config,tree,start))
-    return std::nullopt;
+  SearchDiagnostics local;
+  auto & diag=diagnostics?*diagnostics:local;
+  if(config.infer_flat_support && !configureSupportPlane(config,tree,start)){
+    diag.note("origin_plane",0);return std::nullopt;
+  }
   auto stance=start;
   if(config.infer_flat_support) stance.z-=config.support_reference_height;
   auto start_config=config;
   start_config.clearance_margin=std::max(.01,config.narrow_clearance_margin>0?
     config.narrow_clearance_margin:config.clearance_margin);
   const auto measured=SurfaceGraph(tree,start_config).diagnosePose(stance);
-  if(!measured.surface || !measured.support || !measured.clearance)
+  diag.start_gap=measured.gap;
+  if(!measured.surface || !measured.support || !measured.clearance){
+    diag.note(!measured.surface || !measured.support?"origin_support":"origin_clearance",0);
     return std::nullopt;
+  }
   const auto route=mappedObservationRoute(grid,start,requested,
     config.collision_radius+start_config.clearance_margin,config.search_deadline,true);
-  if(route.size()<2) return std::nullopt;
+  if(route.size()<2){++diag.guide;diag.note("guide_2d");return std::nullopt;}
   const auto origin=SurfaceGraph(tree,config).snapToSurface(stance);
-  if(!origin) return std::nullopt;
+  if(!origin){++diag.start_snap;diag.note("start_snap",0);return std::nullopt;}
+  auto search_path=[&](const SurfaceSearchConfig & attempt,const SurfacePoint & target){
+    SurfaceGraph planner(tree,attempt);
+    try {
+      auto path=planner.plan(stance,target);
+      diag.merge(planner.diagnostics());
+      return path;
+    }catch(const SurfaceSearchTimeout &){diag.merge(planner.diagnostics());throw;}
+  };
   // Leave one snapping step inside the length cap; an endpoint may snap
    // forward by a grid cell during the oriented surface search.
    const auto targets=mappedAdvanceTargets(route,grid,start,config.collision_radius,
@@ -196,7 +211,7 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectMappedObservati
       attempt.search_deadline=std::min(direct_deadline,std::chrono::steady_clock::now()+slice);
       if(std::chrono::steady_clock::now()>=attempt.search_deadline)break;
       try {
-        const auto path=SurfaceGraph(tree,attempt).plan(stance,requested);
+        const auto path=search_path(attempt,requested);
         double length=0;bool flat=true;
         for(size_t i=0;i<path.size();++i) {
           if(i)length+=std::hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
@@ -261,7 +276,7 @@ inline std::optional<go2_surface_3d_planner::SurfacePoint> selectMappedObservati
         attempt.search_deadline=std::min(deadline,
           std::chrono::steady_clock::now()+std::chrono::milliseconds(350));
         try {
-          const auto path=SurfaceGraph(tree,attempt).plan(stance,candidate);
+          const auto path=search_path(attempt,candidate);
           double length=path.empty()?0.:std::hypot(path.front().x-stance.x,path.front().y-stance.y);
           bool flat=true;
           for(size_t j=0;j<path.size();++j) {

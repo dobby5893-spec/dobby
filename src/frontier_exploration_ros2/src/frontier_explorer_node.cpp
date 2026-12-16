@@ -2400,6 +2400,9 @@ void FrontierExplorerNode::serviceSurfaceValidation()
     surface_goal_future_.wait_for(std::chrono::seconds(0))==std::future_status::ready)
   {
     auto result=surface_goal_future_.get();
+    RCLCPP_INFO(get_logger(),"Search source=frontier paired_gen=%lu live_digest=%lu x=%.4f y=%.4f %s",
+      result.paired_generation,result.live_digest,result.start.position.x,result.start.position.y,
+      result.search.summary().c_str());
     if (result.epoch==surface_goal_epoch_) {
       const double cooldown=surface_goal_queue_.finish(result.key,result.timed_out,now,bool(result.goal));
       const auto & goal=result.requested.pose.position;
@@ -2421,7 +2424,10 @@ void FrontierExplorerNode::serviceSurfaceValidation()
   recordVisitedOpen(*start);
   std::shared_ptr<const octomap::OcTree> map;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint_map;
-  {std::lock_guard<std::mutex> lock(surface_map_mutex_); map=surface_map_;hint_map=surface_hint_map_;}
+  uint64_t generation=0,digest=0;
+  {std::lock_guard<std::mutex> lock(surface_map_mutex_); map=surface_map_;hint_map=surface_hint_map_;
+   digest=surface_map_source_digest_;
+   if(paired_floor_map_)generation=paired_floor_map_->version.octomap_generation;}
   if (!map || !hint_map || hint_map->header.frame_id!=params_.global_frame) {return;}
   auto config=surface_goal_config_;
   try {
@@ -2466,10 +2472,11 @@ void FrontierExplorerNode::serviceSurfaceValidation()
   RCLCPP_INFO(get_logger(),"3D validation start: goal=(%.2f, %.2f, %.2f), attempt=%u, budget=%.2fs",
     goal.pose.position.x,goal.pose.position.y,goal.pose.position.z,job->attempt,job->budget);
   surface_goal_future_=std::async(std::launch::async,
-    [map,hint_map,config,start=*start,goal,options,job=*job,epoch,start_yaw,yaw,base_budget,exclusions,cleanup_mode,sensor,visibility_3d,reference,boundary,boundary_margin]() mutable {
+    [map,hint_map,generation,digest,config,start=*start,goal,options,job=*job,epoch,start_yaw,yaw,base_budget,exclusions,cleanup_mode,sensor,visibility_3d,reference,boundary,boundary_margin]() mutable {
       SurfaceValidationResult result;
       result.key=job.key; result.start=start; result.epoch=epoch;
       result.requested=goal; result.budget=job.budget; result.attempt=job.attempt;
+      result.paired_generation=generation;result.live_digest=digest;
       result.options_available=options.size();
       const auto began=std::chrono::steady_clock::now();
       config.search_deadline=began+std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -2507,13 +2514,13 @@ void FrontierExplorerNode::serviceSurfaceValidation()
             if(visibility_3d && !visibleUnknown3D(*map,grid,
               {target.x,target.y,hint_map->info.origin.position.z,yaw(option.pose.orientation)},
               reference,sensor,attempt.search_deadline)) {
-              ++result.hidden_options;continue;
+              result.search.note("visibility");++result.hidden_options;continue;
             }
             selected=selectMappedObservation(*map,attempt,
               {start.position.x,start.position.y,start.position.z,start_yaw},
-              {target.x,target.y,target.z,yaw(option.pose.orientation)},grid,exclusions,cleanup_mode?.25:.5,5.,&mapped_timeout,boundary,boundary_margin);
+              {target.x,target.y,target.z,yaw(option.pose.orientation)},grid,exclusions,cleanup_mode?.25:.5,5.,&mapped_timeout,boundary,boundary_margin,&result.search);
           }catch(const go2_surface_3d_planner::SurfaceSearchTimeout &) {
-            result.timed_out=true;++result.timeout_options;continue;
+            result.search.note("timeout");result.timed_out=true;++result.timeout_options;continue;
           }
           if(selected) {
             result.goal=option;
@@ -2523,6 +2530,7 @@ void FrontierExplorerNode::serviceSurfaceValidation()
             q.x=0;q.y=0;q.z=std::sin(selected->yaw/2);q.w=std::cos(selected->yaw/2);
             result.timed_out=false;break;
           }
+          result.search.note(mapped_timeout?"timeout":"no_mapped_view");
           ++result.route_rejections;
           if(mapped_timeout || std::chrono::steady_clock::now()>=attempt.search_deadline) {
             result.timed_out=true;++result.timeout_options;

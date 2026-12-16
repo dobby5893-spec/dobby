@@ -210,6 +210,7 @@ struct InventorySelection
 {
   ResidualLayout layout;
   size_t pending{0};
+  std::map<int,const char *> pending_reviews;
   uint64_t digest{mapHashSeed()};
 };
 
@@ -227,6 +228,9 @@ inline InventorySelection selectInventoryRegions(const FloorInventory & source,
     const auto id=work.region.id;
     const auto found=keys.find(id),old=source.regional_keys.find(id);
     if(old==source.regional_keys.end() || found==keys.end() || old->second!=found->second) {
+      if(work.proof>0)out.pending_reviews[work.proof]=
+        old==source.regional_keys.end()?"source_key_missing":
+        found==keys.end()?"current_key_missing":"local_key_changed";
       ++out.pending;
       continue;
     }

@@ -289,6 +289,8 @@ private:
     geometry_msgs::msg::PoseStamped requested;
     double budget{0.0}, elapsed{0.0};
     unsigned attempt{0};
+    go2_surface_3d_planner::SearchDiagnostics search;
+    uint64_t paired_generation{},live_digest{};
     unsigned options_available{0},options_tested{0},hidden_options{0},route_rejections{0},timeout_options{0};
     uint64_t epoch{0};
     std::chrono::steady_clock::time_point completed;

@@ -11,6 +11,7 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include <string>
 
 namespace go2_surface_3d_planner
 {
@@ -103,6 +104,21 @@ enum class MotionFailure {None, Support, Collision, Clearance, UnknownClearance,
   Height, Turn, Timeout};
 const char * motionFailureName(MotionFailure failure);
 
+// Counts are per rejected edge or margin attempt, not failed navigation goals.
+// A sample index is local to its segment. -1 means no sample was evaluated.
+struct SearchDiagnostics {
+  size_t passes{}, start_snap{}, goal_snap{}, sweeps{}, collision{}, support{},
+    clearance{}, unknown{}, timeouts{}, guide{}, no_path{};
+  const char * first{nullptr};
+  int sample{-1};
+  double start_gap{std::numeric_limits<double>::quiet_NaN()};
+  void note(const char * stage,int point=-1) {
+    if(!first){first=stage;sample=point;}
+  }
+  void merge(const SearchDiagnostics & other);
+  std::string summary() const;
+};
+
 struct MotionCheck {
   MotionFailure failure{MotionFailure::None};
   double minimum_gap{std::numeric_limits<double>::infinity()};
@@ -179,7 +195,8 @@ public:
     const SurfacePoint & start, double required_margin, double max_distance,
     bool allow_partial = false) const;
   bool isMotionValid(const SurfacePoint & start, const SurfacePoint & end) const;
-  size_t rejectedSweeps() const {return rejected_sweeps_;}
+  size_t rejectedSweeps() const {return diagnostics_.sweeps;}
+  const SearchDiagnostics & diagnostics() const {return diagnostics_;}
   MotionCheck inspectMotion(const SurfacePoint & start, const SurfacePoint & end) const;
   std::vector<SurfacePoint> plan(
     const SurfacePoint & requested_start,
@@ -220,7 +237,7 @@ private:
 
   const octomap::OcTree & tree_;
   SurfaceSearchConfig config_;
-  mutable size_t rejected_sweeps_{0};
+  mutable SearchDiagnostics diagnostics_;
   mutable std::unordered_map<Key, bool, KeyHash> walkability_cache_;
   mutable std::unordered_map<Key, double, KeyHash> clearance_cache_;
 };

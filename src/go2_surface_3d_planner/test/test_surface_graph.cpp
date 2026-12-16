@@ -1090,3 +1090,28 @@ TEST(ContinuousFloorPrior, DistantPriorDoesNotCreateUpperFloorSupportOrUnobserve
  EXPECT_FALSE(SurfaceGraph(tree,cfg).snapToSupportedSurface({4.,0,2.4,0}));
  EXPECT_FALSE(SurfaceGraph(tree,cfg).snapToSurface({5.,0,0,0}));
 }
+
+TEST(SurfaceGraph, FallbackKeepsRejectedNominalSweepAndSnapFailures)
+{
+  octomap::OcTree tree(.01);
+  addFloor(tree,.6,.4);
+  tree.updateNode(octomap::point3d(.065,.005,.30),true);
+  tree.updateInnerOccupancy();
+  auto cfg=config();
+  cfg.collision_radius=.014;cfg.xy_resolution=.30;cfg.snap_radius=.15;
+  cfg.sweep_resolution=.02;cfg.clearance_margin=.012;cfg.narrow_clearance_margin=.01;
+  cfg.max_iterations=40;
+  SurfaceGraph graph(tree,cfg);
+  try {graph.plan({.138,0,0,0},{.30,0,0,0});}
+  catch(const go2_surface_3d_planner::SurfaceSearchTimeout &) {}
+  const auto & d=graph.diagnostics();
+  EXPECT_GE(d.passes,2u);
+  EXPECT_GE(d.collision,1u)<<d.summary();
+  EXPECT_GE(graph.rejectedSweeps(),1u);
+  EXPECT_STREQ(d.first,"edge_collision");
+  EXPECT_EQ(d.sample,3);
+  SurfaceGraph blocked(tree,cfg);
+  EXPECT_TRUE(blocked.plan({.065,.005,0,0},{.30,0,0,0}).empty());
+  EXPECT_EQ(blocked.diagnostics().start_snap,3u);
+  EXPECT_EQ(blocked.diagnostics().sample,0);
+}

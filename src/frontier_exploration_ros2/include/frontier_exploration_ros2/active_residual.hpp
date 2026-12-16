@@ -181,6 +181,8 @@ struct SpatialRegion {
  }
 };
 struct SpatialPlan {
+ go2_surface_3d_planner::SearchDiagnostics search;
+
  struct Rejections {
   size_t sweeps{0},no_path{0},route_timeout{0};
   size_t footprint{0}, support{0}, collision{0}, clearance{0}, height{0}, stance{0}, origin_support{0};

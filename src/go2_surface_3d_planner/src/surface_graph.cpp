@@ -1,3 +1,4 @@
+#include <sstream>
 #include "go2_surface_3d_planner/surface_graph.hpp"
 
 #include <algorithm>
@@ -711,6 +712,8 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
   checkSearchBudget();
   auto reject=[&](MotionFailure reason) {
     if(details)details->failure=reason;
+    else if(reason==MotionFailure::Support){++diagnostics_.support;diagnostics_.note("edge_support");}
+    else diagnostics_.note(reason==MotionFailure::Turn?"turn":"height");
     return false;
   };
   for(const auto & region:config_.support_avoidance) {
@@ -740,8 +743,14 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
     const SurfacePoint point{a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
       a.z + t * (b.z - a.z), a.yaw + t * turn};
     if(!details) {
-      if(!hasSupport(point) || !hasClearance(point)){
-        if(i>0 && i<steps)++rejected_sweeps_;
+      const bool supported=hasSupport(point);
+      ClearanceDetails info;
+      if(!supported || !(bodyClearance(point,&info)>=config_.clearance_margin-1e-9)){
+        if(i>0 && i<steps)++diagnostics_.sweeps;
+        if(!supported){++diagnostics_.support;diagnostics_.note("edge_support",i);}
+        else if(info.body_collision){++diagnostics_.collision;diagnostics_.note("edge_collision",i);}
+        else if(!info.known){++diagnostics_.unknown;diagnostics_.note("edge_unknown",i);}
+        else {++diagnostics_.clearance;diagnostics_.note("edge_clearance",i);}
         return false;
       }
       continue;
@@ -985,18 +994,54 @@ std::vector<SurfaceGraph::Key> SurfaceGraph::neighbors(
 }
 
 
+void SearchDiagnostics::merge(const SearchDiagnostics & o)
+{
+  if(o.first)note(o.first,o.sample);
+  if(std::isnan(start_gap))start_gap=o.start_gap;
+  passes+=o.passes;start_snap+=o.start_snap;goal_snap+=o.goal_snap;
+  sweeps+=o.sweeps;collision+=o.collision;support+=o.support;
+  clearance+=o.clearance;unknown+=o.unknown;timeouts+=o.timeouts;
+  guide+=o.guide;no_path+=o.no_path;
+}
+
+std::string SearchDiagnostics::summary() const
+{
+  std::ostringstream s;
+  s<<"gap="<<start_gap<<" first="<<(first?first:"none")<<" sample="<<sample
+   <<" passes="<<passes<<" start_snap="<<start_snap<<" goal_snap="<<goal_snap
+   <<" edge_collision="<<collision<<" edge_support="<<support
+   <<" edge_clearance="<<clearance<<" edge_unknown="<<unknown
+   <<" sweeps="<<sweeps<<" guide_failed="<<guide<<" disconnected="<<no_path
+   <<" pass_timeout="<<timeouts;
+  return s.str();
+}
+
 std::vector<SurfacePoint> SurfaceGraph::plan(
   const SurfacePoint & start,const SurfacePoint & goal) const
 {
   const auto hard=narrowTransitMargin(config_);
-  if(!hard) {return planAtMargin(start,goal);}
+  // Merge even a timed-out nominal pass before retrying at finer resolution.
+  auto run=[&](const SurfaceSearchConfig & config) {
+    SurfaceGraph pass(tree_,config);
+    auto & d=pass.diagnostics_;
+    ++d.passes;
+    try {
+      auto path=pass.planAtMargin(start,goal);
+      if(path.empty() && !d.first){++d.no_path;d.note("no_path");}
+      diagnostics_.merge(d);
+      return path;
+    }catch(const SurfaceSearchTimeout &){
+      ++d.timeouts;d.note("timeout");diagnostics_.merge(d);throw;
+    }
+  };
+  if(!hard)return run(config_);
   auto nominal=config_;
   if(nominal.search_deadline!=std::chrono::steady_clock::time_point::max()) {
     const auto now=std::chrono::steady_clock::now();
     nominal.search_deadline=now+(nominal.search_deadline-now)/3;
   }
   try {
-    auto path=SurfaceGraph(tree_,nominal).planAtMargin(start,goal);
+    auto path=run(nominal);
     if(!path.empty()) {return path;}
   } catch(const SurfaceSearchTimeout &) {}
   auto fine=config_;
@@ -1006,14 +1051,14 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     fine.search_deadline=now+(fine.search_deadline-now)/2;
   }
   try {
-    auto path=SurfaceGraph(tree_,fine).planAtMargin(start,goal);
+    auto path=run(fine);
     if(!path.empty()) {return path;}
   } catch(const SurfaceSearchTimeout &) {}
   auto narrow=config_;
   narrow.clearance_margin=*hard;
   // Search half-cell poses; collisions still use the full original voxels.
   narrow.xy_resolution=std::min(narrow.xy_resolution,tree_.getResolution()*0.5);
-  return SurfaceGraph(tree_,narrow).planAtMargin(start,goal);
+  return run(narrow);
 }
 
 std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
@@ -1029,10 +1074,12 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   auto stance_config = config_;
   stance_config.snap_radius = 0.0;
   const auto measured_start = SurfaceGraph(tree_, stance_config).snapToSurface(requested_start);
-  if (!measured_start) {return {};}
+  if (!measured_start) {++diagnostics_.start_snap;diagnostics_.note("start_snap",0);return {};}
   const auto snapped_start = snapToSurface(*measured_start);
   const auto snapped_goal = snapToSurface(requested_goal);
   if (!snapped_start.has_value() || !snapped_goal.has_value()) {
+    if(!snapped_start){++diagnostics_.start_snap;diagnostics_.note("start_snap",0);}
+    if(!snapped_goal){++diagnostics_.goal_snap;diagnostics_.note("goal_snap");}
     return {};
   }
 
@@ -1044,8 +1091,9 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     !isMotionValid(*snapped_goal, actual_goal)) {return {};}
   const Key start = pointToKey(*snapped_start);
   const Key goal = pointToKey(*snapped_goal);
-  if(!walkable(start) || !walkable(goal) ||
-    !isMotionValid(*snapped_start,keyToPoint(start)) ||
+  if(!walkable(start)){++diagnostics_.start_snap;diagnostics_.note("start_grid",0);return {};}
+  if(!walkable(goal)){++diagnostics_.goal_snap;diagnostics_.note("goal_grid");return {};}
+  if(!isMotionValid(*snapped_start,keyToPoint(start)) ||
     !isMotionValid(keyToPoint(goal),*snapped_goal)) {return {};}
   const int pad_xy = static_cast<int>(std::ceil(config_.search_padding_xy / config_.xy_resolution));
   const int pad_z = static_cast<int>(std::ceil(config_.search_padding_z / config_.z_resolution));
@@ -1081,7 +1129,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   std::priority_queue<DistanceEntry,std::vector<DistanceEntry>,DistanceGreater> distances_open;
   std::unordered_map<Key,double,KeyHash> distances;
   Key distance_goal=goal;distance_goal.yaw=0;
-  if(!traversable(distance_goal)) {return {};}
+  if(!traversable(distance_goal)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
   distances[distance_goal]=0;distances_open.push({0,distance_goal});
   const int vertical_steps=static_cast<int>(std::floor(config_.max_step_height/config_.z_resolution+1e-9));
   int distance_iterations=0;
@@ -1107,7 +1155,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     }
   }
   Key distance_start=start;distance_start.yaw=0;
-  if(distances_open.empty() && !distances.count(distance_start)) {return {};}
+  if(distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
 
   struct QueueEntry
   {
@@ -1197,6 +1245,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
 
   if (!success) {
     if(!open.empty())throw SurfaceSearchTimeout();
+    ++diagnostics_.no_path;diagnostics_.note("no_path");
     return {};
   }
 
