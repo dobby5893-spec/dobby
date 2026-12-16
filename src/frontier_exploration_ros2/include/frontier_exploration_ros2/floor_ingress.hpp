@@ -11,8 +11,8 @@
 namespace frontier_exploration_ros2
 {
 // Geometry used for negative evidence only. This deliberately admits more
-// poses than SurfaceGraph: no yaw, support, clearance margin or unknown
-// occupancy can make a possible passage disappear from this map.
+// poses than SurfaceGraph. Unknown support stays possible; only measured
+// empty space or the absence of an exposed top can rule a height out.
 struct FloorIngressModel
 {
   double radius{0}, offset{0}, bottom{0}, height{0}, step{0}, support_probe{0};
@@ -35,7 +35,7 @@ inline FloorIngressModel floorIngressModel(const go2_surface_3d_planner::Surface
 struct RaisedSupport {double x,y,half,top;};
 struct FloorIngress
 {
-  enum Block : uint8_t {Open, ObservedCollision, ObservedDrop};
+  enum Block : uint8_t {Open, ObservedCollision, ObservedDrop, NoPotentialSupport};
   std::vector<uint8_t> blocked, possible;
   bool complete{false},bounded_complete{false};
   bool height_context_unverified{false};
@@ -87,9 +87,8 @@ inline bool verifiedTransitionCell(const nav_msgs::msg::OccupancyGrid & floor,
     ingress.behind_stairs[cell];
 }
 
-// Preserve optimistic XY connectivity. For every rejected centre square,
-// prove collision across a continuous range of foot heights and every yaw.
-// Unknown voxels never contribute to this proof.
+// Exclude a centre square only when every height is blocked by the
+// body envelope or lacks even potential support. Unknown stays possible.
 namespace detail
 {
 struct IngressHeightBand {double low, high;};
@@ -186,6 +185,38 @@ inline bool addReachableHeight(std::vector<HeightInterval> & reached,double lo,d
     reached.erase(pos+1,next);
   }
   return true;
+}
+
+// Any overlapping native column can witness an optimistic stance. Sample
+// OctoMap keys at native centres so pruning/expansion cannot change the result.
+// Unknown spans may hide a top anywhere. Solid interiors contribute only
+// their exposed upper face, never a sequence of artificial footholds.
+inline std::vector<HeightInterval> potentialFeet(const octomap::OcTree & tree,
+  double x,double y,double size,IngressHeightBand limits,double depth)
+{
+  std::vector<HeightInterval> out;
+  const double v=tree.getResolution();
+  const auto index=[&](double a) {
+    const double q=a/v;
+    return int(std::abs(q-std::round(q))<1e-5?std::round(q):std::floor(q));
+  };
+  const auto upper=[&](double a){return -index(-a);};
+  const int bottom=index(limits.low-depth)-1,top=upper(limits.high);
+  const auto offer=[&](double lo,double hi) {
+    addReachableHeight(out,std::max(limits.low,lo),std::min(limits.high,hi));
+  };
+  for(int j=index(y);j<upper(y+size);++j)for(int i=index(x);i<upper(x+size);++i) {
+    bool solid=false;
+    for(int k=bottom;k<=top;++k) {
+      const auto * node=tree.search((i+.5)*v,(j+.5)*v,(k+.5)*v);
+      const bool occupied=node && tree.isNodeOccupied(node);
+      if(solid && !occupied)offer(k*v,k*v+depth);
+      if(!node)offer(k*v+1e-9,(k+1)*v+depth);
+      solid=occupied;
+    }
+    if(out.size()==1 && out.front().first<=limits.low && out.front().second>=limits.high)return out;
+  }
+  return out;
 }
 
 template<class Allowed>
@@ -348,10 +379,15 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   auto & free=blocked_heights;
   for(size_t cell=0;cell<result.blocked.size();++cell) {
     if(expired())return result;
+    const auto support=potentialFeet(*pair.tree,ox+(cell%width)*res,
+      oy+(cell/width)*res,res,limits[cell],body.support_probe);
+    // No support in this band is distinct from a measured deep drop.
+    if(support.empty() && !result.blocked[cell])
+      result.blocked[cell]=FloorIngress::NoPotentialSupport;
     bool open=false;
     for(int yaw=0;yaw<yaw_bins;++yaw) {
       auto & intervals=free[cell*yaw_bins+yaw];
-      if(result.blocked[cell]==FloorIngress::ObservedDrop){intervals.clear();continue;}
+      if(result.blocked[cell]){intervals.clear();continue;}
       std::sort(intervals.begin(),intervals.end());
       double low=limits[cell].low;
       const double high_limit=limits[cell].high;
@@ -363,7 +399,10 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
         if(low>=high_limit)break;
       }
       if(low<high_limit)gaps.emplace_back(low,high_limit);
-      intervals.swap(gaps);
+      intervals.clear();
+      for(const auto & gap:gaps)for(const auto & band:support)
+        addReachableHeight(intervals,std::max(gap.first,band.first),
+          std::min(gap.second,band.second));
       open|=!intervals.empty();
     }
     if(!open && !result.blocked[cell])result.blocked[cell]=FloorIngress::ObservedCollision;

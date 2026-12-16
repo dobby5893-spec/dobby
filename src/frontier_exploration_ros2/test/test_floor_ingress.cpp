@@ -424,7 +424,17 @@ TEST(FloorIngress, RaisedObservedGroundReopensInsufficientHeightBarrier)
  const auto terrain=inspectFloorIngress(map,fixture.start,fixture.model,Clock::now()+std::chrono::seconds(2));
  EXPECT_TRUE(terrain.complete);
  EXPECT_TRUE(terrain.height_context_unverified);
- EXPECT_FALSE(terrain.excludes({18*fixture.width+28}));
+ // The original wall is solid through .45 m. At .30 m the body clears
+ // it, but the entire foot probe lies inside a solid column.
+ EXPECT_TRUE(terrain.excludes({18*fixture.width+28}));
+ // Expose a real .30 m top in the crossing. The raised approach must
+ // now restore the route, even though the 2D projection stays occupied.
+ for(int layer=6;layer<9;++layer)
+   fixture.tree->setNodeValue(octomap::point3d(20.5*.05,18.5*.05,(layer+.5)*.05),-2.f);
+ const auto reopened=inspectFloorIngress(fixture.pair(),fixture.start,fixture.model,
+   Clock::now()+std::chrono::seconds(2));
+ ASSERT_TRUE(reopened.complete);
+ EXPECT_FALSE(reopened.excludes({18*fixture.width+28}));
 }
 
 TEST(FloorIngress, RaisedTerrainDoesNotInvalidateAClosedBarrierAcrossTheExpandedBand)
@@ -525,6 +535,7 @@ TEST(FloorIngress, ObservedDropDiffersFromUnknownSupport)
     Clock::now()+std::chrono::seconds(1));
   ASSERT_TRUE(insufficient.complete);
   EXPECT_NE(insufficient.blocked[20*fixture.width+36],FloorIngress::ObservedDrop);
+  EXPECT_EQ(insufficient.blocked[20*fixture.width+36],FloorIngress::NoPotentialSupport);
   for(int x=32;x<64;++x)for(int y=0;y<32;++y)for(int z=-32;z<0;++z)
     fixture.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(z+.5)*.05),-2.f);
   fixture.tree->prune();
@@ -965,5 +976,30 @@ TEST(FloorInventory, PeripheralRayAndTreeDepthDoNotCertifyOrStarveReview)
   EXPECT_EQ(inventoryUse(item,p,f.model,f.start,0,11,5),InventoryUse::Runtime);
   proofs[i]=0;EXPECT_EQ(select().pending,1u);
   proofs[i]=7;f.floor->data[i-1]=0;EXPECT_EQ(select().pending,1u);
+}
+}
+
+namespace frontier_exploration_ros2 {
+TEST(FloorIngress, LoopCannotGainHeightOverMeasuredAir)
+{
+  octomap::OcTree tree(.05);
+  for(int i=0;i<8;++i)for(int j=0;j<2;++j)for(int k=-5;k<18;++k) {
+    const int top=i<4?0:i<6?2:12;
+    tree.setNodeValue(octomap::point3d((i+.5)*.05,(j+.5)*.05,(k+.5)*.05),k<top?3.f:-2.f);
+  }
+  tree.updateInnerOccupancy();
+  auto run=[&](const detail::HeightDomains & domains) {
+    return detail::floodFeet(domains,4,1,1,0,0.,.12,false,
+      [](int){return true;},Clock::now()+std::chrono::seconds(1));
+  };
+  detail::HeightDomains domains{{{0.,.6}},{{0.,.6}},{{.1,.6}},{{.6,.6}}};
+  EXPECT_EQ(run(domains).back(),1);
+  for(int i=0;i<4;++i)
+    domains[i]=detail::potentialFeet(tree,i*.1,0.,.1,{0.,.75},.16);
+  EXPECT_EQ(run(domains),(std::vector<uint8_t>{1,1,1,0}));
+  EXPECT_TRUE(detail::potentialFeet(tree,0.,0.,.1,{.4,.6},.16).empty());
+  EXPECT_FALSE(detail::potentialFeet(tree,1.,0.,.1,{.4,.6},.16).empty());
+  tree.prune();
+  EXPECT_EQ(detail::potentialFeet(tree,0.,0.,.1,{0.,.75},.16),domains.front());
 }
 }
