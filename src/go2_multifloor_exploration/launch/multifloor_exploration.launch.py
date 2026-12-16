@@ -1,5 +1,5 @@
 import os
-import json
+from fastlio_nav_bridge.checkpoint_store import restore_floor_state
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
@@ -21,10 +21,11 @@ def launch_setup(context):
     manager_resume = {}
     slice_resume = {}
     if resume_path:
-        state = json.loads(Path(resume_path).read_text())['floor']
+        state = restore_floor_state(resume_path)
         manager_resume = dict(resume_enabled=True, resume_task_id=str(state.get('task_id', '')), resume_floor_z=float(state['active_floor_z']),
                               resume_visited_floors=[float(x) for x in state['visited_floors']],
-                              resume_stair_history=str(state.get('stair_history', '')),
+                              resume_stair_history=ParameterValue(
+                                  str(state.get('stair_history', '')), value_type=str),
                               resume_phase=int(state['phase']),
                               resume_has_residuals=bool(state.get('has_residuals', False)))
         slice_resume = dict(initial_floor_z=float(state['active_floor_z']))

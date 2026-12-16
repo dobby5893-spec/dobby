@@ -6,7 +6,7 @@ import math
 import tempfile
 import yaml
 from pathlib import Path
-from fastlio_nav_bridge.checkpoint_store import load_checkpoint, world_fingerprint
+from fastlio_nav_bridge.checkpoint_store import load_checkpoint, restore_ingress_files, world_fingerprint
 from fastlio_nav_bridge.continuous_ground import (continuous_ground_region,
     needs_fresh_ground_alignment, read_alignment_region)
 
@@ -133,6 +133,7 @@ def launch_setup(context):
         raise RuntimeError('resume must be auto, true or false')
     if mode == 'true' or (mode == 'auto' and exists):
         directory, state = load_checkpoint(root, world_fingerprint(world_path))
+        restore_ingress_files(root, directory, state)
         resume_state = str(directory / 'state.json')
         octomap_path = str(directory / 'map.ot')
         print('RESUMING exploration checkpoint: ' + str(directory))

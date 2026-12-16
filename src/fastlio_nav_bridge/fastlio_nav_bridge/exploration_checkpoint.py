@@ -67,6 +67,7 @@ class ExplorationCheckpoint(Node):
         self.pending = None
         self.recovery_ready_since = None
         self.resume = json.loads(Path(self.resume_path).read_text()) if self.resume_path else None
+        self.evidence_path = self.resume_path
         self.resume_validated = self.resume is None
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
@@ -236,8 +237,10 @@ class ExplorationCheckpoint(Node):
                 cloud.data = points.tobytes()
             files['cloud_map.cdr'] = serialize_message(cloud)
         files.update(collect_ingress_witnesses(
-            self.root, self.resume_path, state['floor'].get('task_id', '')))
-        return save_checkpoint(self.root, state, files)
+            self.root, self.evidence_path, state['floor'].get('task_id', '')))
+        committed = save_checkpoint(self.root, state, files)
+        self.evidence_path = committed / 'state.json'
+        return committed
 
     def manual_save(self, request, response):
         try:

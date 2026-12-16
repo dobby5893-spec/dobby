@@ -1,8 +1,10 @@
+import json
 import struct
 
 import pytest
 from fastlio_nav_bridge.checkpoint_store import (
-    collect_ingress_witnesses, full_octomap_file, load_checkpoint, save_checkpoint,
+    _floor_schema, collect_ingress_witnesses, full_octomap_file, load_checkpoint,
+    restore_floor_state, restore_ingress_files, save_checkpoint,
 )
 
 
@@ -72,3 +74,53 @@ def test_restored_checkpoint_carries_only_atomic_ingress_records_for_its_task(tm
         old: b'original evidence', new: b'additional evidence',
     }
     assert collect_ingress_witnesses(current, archived / 'state.json', 'new-task') == {}
+
+
+def test_exact_floor_identity_and_rotation(tmp_path):
+    """Keep old immutable snapshots and newer live progress beyond retention."""
+    from frontier_exploration_ros2.msg import FloorMapSnapshot
+    from rclpy.serialization import serialize_message
+    msg = FloorMapSnapshot()
+    msg.task_id, msg.floor_session_id = 'task', 'visit'
+    grid = msg.floor_map
+    grid.header.frame_id = 'map'
+    grid.info.width, grid.info.height, grid.info.resolution = 30, 20, .05
+    exact = -0.1829329404390185
+    grid.info.origin.position.z = exact
+    schema = _floor_schema(grid)
+    payload = serialize_message(msg)
+    grid.info.origin.position.z = round(exact, 6)
+    assert _floor_schema(grid) != schema
+    prefix = f'go2-ingress-task_{schema}_'
+    header = f'0\nGO2_FLOOR_INGRESS_2 {schema} {len(payload)}\n0\n'.encode()
+    originals = {prefix + f'provisional_{i}.cdr': header + payload for i in range(22)}
+    review = prefix + 'reviews.cdr'
+    first = save_checkpoint(tmp_path, state(), {
+        **originals, review: b'initial', 'map.ot': b'map'})
+    path = first / 'state.json'
+    metadata = json.loads(path.read_text())
+    metadata['floor'] = dict(task_id='task', floor_session_id='visit',
+                             active_floor_z=round(exact, 6), visited_floors=[round(exact, 6)])
+    path.write_text(json.dumps(metadata))
+    floor = restore_floor_state(path)
+    assert floor['active_floor_z'].hex() == exact.hex()
+    assert floor['visited_floors'] == [exact]
+    restore_ingress_files(tmp_path, first, metadata)
+    progress = tmp_path / review
+    for i in range(5):
+        progress.write_bytes(str(i).encode())
+        files = collect_ingress_witnesses(tmp_path, path, 'task')
+        data = {**files, 'map.ot': b'm'}
+        saved = save_checkpoint(tmp_path, dict(state(), floor=floor), data)
+        assert load_checkpoint(tmp_path)[0] == saved
+        assert (saved / review).read_bytes() == str(i).encode()
+        assert all((saved / k).read_bytes() == v for k, v in originals.items())
+        restored = restore_floor_state(saved / 'state.json')
+        assert restored == dict(floor, active_floor_z_hex=exact.hex())
+    assert not first.exists()
+    saved_path = saved / 'state.json'
+    bad = json.loads(saved_path.read_text())
+    bad['floor']['active_floor_z'] = round(exact, 6)
+    saved_path.write_text(json.dumps(bad))
+    with pytest.raises(ValueError, match='bit mismatch'):
+        restore_floor_state(saved_path)

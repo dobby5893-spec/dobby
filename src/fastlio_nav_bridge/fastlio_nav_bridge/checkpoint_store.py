@@ -68,6 +68,10 @@ def save_checkpoint(root, state, files):
         if Path(filename).name != filename:
             raise ValueError('Checkpoint file must be a basename')
         _write(staging / filename, data)
+    if 'active_floor_z' in state.get('floor', {}):
+        floor = state['floor']
+        state = dict(state, floor=dict(
+            floor, active_floor_z_hex=float(floor['active_floor_z']).hex()))
     manifest = dict(state, schema=1,
                     files={k: digest(v) for k, v in files.items()})
     _write(staging / 'state.json', json.dumps(manifest, allow_nan=False,
@@ -86,19 +90,128 @@ def save_checkpoint(root, state, files):
     return root / name
 
 
+def _floor_schema(grid):
+    """Match the bitwise C++ floorSchemaDigest, including float32 resolution."""
+    info = grid.info
+    p, q = info.origin.position, info.origin.orientation
+    words = [*grid.header.frame_id.encode(), info.width, info.height]
+    for value in (struct.unpack('<f', struct.pack('<f', info.resolution))[0],
+                  p.x, p.y, p.z, q.x, q.y, q.z, q.w):
+        words.append(struct.unpack('<Q', struct.pack('<d', value))[0])
+    result = 1469598103934665603
+    for word in words:
+        result = ((result ^ word) * 1099511628211) & ((1 << 64) - 1)
+    return result
+
+
+def _archived_records(directory, state):
+    task = state.get('floor', {}).get('task_id')
+    if not task:
+        return
+    for name, checksum in state['files'].items():
+        if not name.startswith(f'go2-ingress-{task}_') or not name.endswith('.cdr'):
+            continue
+        path = directory / name
+        if Path(name).name != name or path.is_symlink():
+            raise ValueError('Invalid ingress record path')
+        data = path.read_bytes()
+        if digest(data) != checksum:
+            raise ValueError('Checksum mismatch: ' + name)
+        yield name, data
+
+
+def restore_floor_state(path):
+    """Recover legacy precision only from an authenticated same-session grid."""
+    path = Path(path)
+    state = json.loads(path.read_text())
+    floor = state['floor']
+    z = float(floor['active_floor_z'])
+    if not math.isfinite(z):
+        raise ValueError('Non-finite floor height')
+    if 'active_floor_z_hex' in floor:
+        if z.hex() != floor['active_floor_z_hex']:
+            raise ValueError('Floor height bit mismatch')
+        return floor
+    session = floor.get('floor_session_id')
+    if not session or 'stair_history' in floor:
+        return floor
+    from frontier_exploration_ros2.msg import FloorMapSnapshot
+    from rclpy.serialization import deserialize_message
+    identities = set()
+    task = floor['task_id']
+    for name, data in _archived_records(path.parent, state):
+        if name.endswith('_reviews.cdr'):
+            continue
+        _, header, _, payload = data.split(b'\n', 3)
+        fields = header.split()
+        if fields[0] != b'GO2_FLOOR_INGRESS_2' or int(fields[-1]) != len(payload):
+            raise ValueError('Invalid archived ingress header')
+        snapshot = deserialize_message(payload, FloorMapSnapshot)
+        if snapshot.task_id != task:
+            raise ValueError('Ingress task mismatch')
+        if snapshot.floor_session_id != session:
+            continue
+        grid = snapshot.floor_map
+        schema = _floor_schema(grid)
+        height = grid.info.origin.position.z
+        if (not math.isfinite(height) or schema != int(fields[1]) or
+                not name.startswith(f'go2-ingress-{task}_{schema}_')):
+            raise ValueError('Invalid archived floor identity')
+        identities.add((schema, height.hex()))
+    if len(identities) > 1:
+        raise ValueError('Conflicting same-session floor identities')
+    if identities:
+        exact = float.fromhex(identities.pop()[1])
+        floor['active_floor_z'] = exact
+        # The active floor is appended last on each successful ascent.
+        if floor.get('visited_floors') and floor['visited_floors'][-1] == z:
+            floor['visited_floors'][-1] = exact
+    return floor
+
+
+def restore_ingress_files(root, directory, state):
+    """Pin records before rotation, never overwrite live review progress."""
+    root = Path(root)
+    for name, data in _archived_records(directory, state):
+        target = root / name
+        if target.is_symlink():
+            raise ValueError('Symlink in live ingress store')
+        if target.exists():
+            if not name.endswith('_reviews.cdr') and target.read_bytes() != data:
+                raise ValueError('Conflicting immutable witness: ' + name)
+            continue
+        staging = root / ('.ingress-' + uuid.uuid4().hex)
+        try:
+            _write(staging, data)
+            os.link(staging, target)
+        finally:
+            staging.unlink(missing_ok=True)
+    if state.get('floor', {}).get('task_id'):
+        _sync_dir(root)
+
+
 def collect_ingress_witnesses(root, resume_path, task):
     """Return immutable ingress evidence belonging to this checkpoint's task."""
     if not task or len(task) > 80:
         return {}
     if not all(c.isascii() and (c.isalnum() or c == '-') for c in task):
         return {}
+    # Read the small mutable review files before enumerating immutable
+    # witnesses, so a concurrent commit cannot leave a dangling reference.
     directories = [Path(root)]
     if resume_path:
         directories.append(Path(resume_path).parent)
     records = {}
     for directory in directories:
-        for witness in directory.glob(f'go2-ingress-{task}_*.cdr'):
+        pattern = f'go2-ingress-{task}_'
+        progress = list(directory.glob(pattern + '*_reviews.cdr'))
+        for witness in progress:
             if witness.name in records or witness.is_symlink() or not witness.is_file():
+                continue
+            records[witness.name] = witness.read_bytes()
+        for witness in directory.glob(pattern + '*.cdr'):
+            if (witness.name.endswith('_reviews.cdr') or witness.name in records or
+                    witness.is_symlink() or not witness.is_file()):
                 continue
             records[witness.name] = witness.read_bytes()
     return records
