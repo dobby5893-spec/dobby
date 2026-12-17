@@ -640,7 +640,7 @@ TEST(ActiveResidual, LongWallAdvancesByVerifiedTransitWithoutObservingEarly) {
   EXPECT_FALSE(v.arrived);EXPECT_LT(v.remaining_arc,remaining);
   remaining=v.remaining_arc;
   body=*v.prefix;body.z+=cfg.support_reference_height;
-  v.prefix_reached=true;r.attempts[cell]=v;++legs;
+  r.continuation=std::make_shared<SpatialAttempt>(v);++legs;
  }
  FAIL()<<"no final observation";
 }

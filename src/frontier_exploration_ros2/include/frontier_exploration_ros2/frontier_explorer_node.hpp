@@ -210,7 +210,10 @@ private:
   bool review_yield_{false};
   ReviewInputs review_inputs_;
   std::map<int,uint64_t> review_cursor_inputs_;
-  std::map<std::pair<uint64_t,int>,SpatialAttempt> residual_continuations_;
+  std::optional<ResidualCommitment> residual_commitment_;
+  void releaseResidualCommitment(const char * reason);
+  bool preferIngressReview(bool ordinary_ready) const;
+  void recordReviewCoverage(ProvisionalIngress &,const std::vector<int> &,int64_t);
   void resumeResidualPrefix(SpatialRegion & task);
   std::map<int,uint64_t> review_batches_;
   int review_start_cursor_{0};

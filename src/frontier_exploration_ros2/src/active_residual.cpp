@@ -235,7 +235,7 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
    const auto & a=route[i-1];const auto & b=route[std::min(i+1,route.size()-1)];
    ResidualPose mid{route[i].x,route[i].y,start.z,std::atan2(b.y-a.y,b.x-a.x)};
    const double left=arc.back()-arc[i];
-   if(left+.15>=prior || std::hypot(mid.x-start.x,mid.y-start.y)<.35 ||
+   if(left+ResidualCommitment::minimum_progress>=prior || std::hypot(mid.x-start.x,mid.y-start.y)<.35 ||
       !is_inside_exploration_boundary({mid.x,mid.y},boundary,margin) ||
       !knownFreeBodyFootprint(grid,mid,config,boundary))continue;
    budgetCheck(config.search_deadline);
@@ -262,6 +262,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
  const std::vector<ResidualPose> & safe_history,const std::vector<uint8_t> & terminated) {
  config.continuous_floor_region.clear();
  SpatialPlan out;out.region=std::move(region);out.region.retry_limit=retries;out.epoch=epoch;out.region.route_origin=std::make_pair(body.x,body.y);
+ const auto continuation=std::move(out.region.continuation);
+ out.continuing=bool(continuation);
  out.region.evaluated_origins.insert({int64_t(std::floor(body.x/.35)),int64_t(std::floor(body.y/.35))});
  const auto begin=Clock::now();const auto deadline=begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(budget));
  config.search_deadline=deadline;OccupancyGrid2d grid(*pair.floor);const int width=grid.getSizeX();
@@ -316,9 +318,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     const auto offsets=residualStanceOffsets(offset);
     for(const auto & [dx,dy]:offsets) {
     for(int k=0;k<=config.yaw_bins;++k) {
+     if(continuation && (dx!=0 || dy!=0 || k!=0))continue;
      budgetCheck(deadline);const int bin=(k+int(attempt-1)*std::max(1,config.yaw_bins/int(std::max(1u,retries))))%config.yaw_bins;
      const double yaw=(k==0 && attempt==1)?preferred:bin*2*M_PI/config.yaw_bins;
-     option.pose={xy.first+dx,xy.second+dy,floor_z,yaw};
+     option.pose=continuation?continuation->pose:ResidualPose{xy.first+dx,xy.second+dy,floor_z,yaw};
      if(!is_inside_exploration_boundary({option.pose.x,option.pose.y},boundary,margin) ||
         !bodyFootprintInsideFloor(grid,option.pose,config,boundary)){out.search.note("footprint");++out.rejection.footprint;continue;}
      const bool spatial_stance=projected || !knownFreeBodyFootprint(grid,option.pose,config,boundary);
@@ -373,6 +376,9 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       if(target_visible)option.visible_cells.push_back(i);
      }
      if(option.visible_cells.empty())continue;
+     if(continuation && std::none_of(option.visible_cells.begin(),option.visible_cells.end(),
+        [&](int i){return std::binary_search(continuation->visible_cells.begin(),
+          continuation->visible_cells.end(),i);}))continue;
      option.expected_voxels.assign(potential.begin(),potential.end());
      std::sort(option.visible_cells.begin(),option.visible_cells.end());
      const auto equivalent=!option.ingress_review && std::any_of(recent.begin(),recent.end(),[&](const auto & visit) {
@@ -430,9 +436,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       };
       std::vector<ResidualPose> path;
       option.prefix.reset();option.remaining_arc=std::numeric_limits<double>::infinity();
-      const auto old=out.region.attempts.find(cell);
-      const double prior=old==out.region.attempts.end() || !old->second.prefix_reached?
-        option.remaining_arc:old->second.remaining_arc;
+      const double prior=continuation?continuation->remaining_arc:option.remaining_arc;
       if(std::hypot(origin.x-stance->x,origin.y-stance->y)>1.5 || std::isfinite(prior))
         path=residualPrefix(pair,grid,origin,option,route_config,boundary,margin,terminated,prior,out);
       if(path.empty())path=search();
@@ -476,14 +480,17 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     if(route_rejected)failure=SpatialOutcome::NoRoute;
     out.region.rejected.push_back({cell,failure});out.region.attempts.erase(cell);return route_rejected;
    };
-   // Revalidate cached positive options from this measured origin before reuse.
-   for(const auto & a:std::map<int,SpatialAttempt>(out.region.attempts))if(a.second.outcome==SpatialOutcome::Ready) {
+   // A failed continuation must return to the scheduler before considering
+   // other cells, even if the batch already holds other ready candidates.
+   if(continuation) {
+    evaluate(continuation->cell,continuation->retries);
+   }else for(const auto & a:std::map<int,SpatialAttempt>(out.region.attempts))if(a.second.outcome==SpatialOutcome::Ready) {
     if(std::hypot(a.second.pose.x-body.x,a.second.pose.y-body.y)<=.35) {
      auto & skipped=out.region.attempts[a.first];skipped.outcome=SpatialOutcome::StaleMap;skipped.visible_cells.clear();continue;
     }
     evaluate(a.first,a.second.retries);++tested;if(out.selected)break;
    }
-   if(out.selected) {
+   if(continuation || out.selected) {
     // Drain already validated options before allocating another candidate batch.
    } else if(out.region.enumerated) {
     std::vector<int> retry;

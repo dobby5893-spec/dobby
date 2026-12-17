@@ -365,6 +365,115 @@ struct ActiveResidualNodeTestAccess {
   return n.floor_termination_.contains(15*50+35) && id>0 &&
     n.floor_termination_.reviews().at(id).attempts==1;
  }
+ static void ordinaryPrefixLimit(FrontierExplorerNode & n) {
+  const auto id=n.active_residual_.regions.begin()->first;
+  n.floor_termination_.reset("ordinary",floorSchemaDigest(*n.paired_floor_map_->floor),1500);
+  ProvisionalIngress other;other.cells={785};other.entrances={784};
+  ASSERT_GT(n.floor_termination_.provision(other),0);
+  ASSERT_TRUE(n.preferIngressReview(true));
+  SpatialAttempt option;option.cell=777;option.pose={2.75,1.55,0,0};
+  option.prefix=ResidualPose{1.,1.5,0,0};option.remaining_arc=20.;
+  n.residual_region_=id;
+  for(unsigned i=1;i<=ResidualCommitment::max_prefixes;++i) {
+   option.remaining_arc-=.5;
+   n.residual_option_=option;
+   n.finishResidualAttempt(SpatialOutcome::Ready,"prefix_reached");
+   if(i<ResidualCommitment::max_prefixes) {
+    EXPECT_FALSE(n.preferIngressReview(true));
+    auto region=n.active_residual_.regions.at(id);n.resumeResidualPrefix(region);
+    ASSERT_TRUE(region.continuation);EXPECT_EQ(region.continuation->cell,777);
+   }
+  }
+  EXPECT_FALSE(n.residual_commitment_);
+  EXPECT_TRUE(n.preferIngressReview(true));
+  EXPECT_TRUE(n.active_residual_.history.empty());
+ }
+ static void commitment(FrontierExplorerNode & n,bool obstacle) {
+  struct Store {
+   std::filesystem::path path=std::filesystem::temp_directory_path()/("review-chain-"+newSessionIdentity());
+   ~Store(){std::error_code ec;std::filesystem::remove_all(path,ec);}
+  } store;
+  n.floor_termination_dir_=store.path;
+  auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  auto f=std::make_shared<nav_msgs::msg::OccupancyGrid>(*pair->floor);
+  f->data[228]=f->data[1228]=-1;pair->floor=f;pair->version.floor_digest=floorDigest(*f);
+  n.paired_floor_map_=pair;n.surface_hint_map_=f;
+  n.floor_termination_.reset("review-chain",floorSchemaDigest(*f),f->data.size());
+  n.active_layout_.projection_complete=n.active_layout_.complete=true;
+  n.active_residual_.regions.clear();
+  for(int cell:{785,228,1228}) {
+   ProvisionalIngress r;r.cells={cell};r.entrances={cell-1};r.witness="synthetic";
+   int id=n.floor_termination_.provision(r);ASSERT_GT(id,0);
+   auto & task=n.active_residual_.regions[id];
+   task.region.id=id;task.region.cells=r.cells;task.frontier=r.entrances;
+   task.region.state="provisional_inaccessible";
+  }
+  n.review_batches_[1]=5;n.review_yield_=true;n.ingress_review_requested_=true;
+  SpatialAttempt view;view.cell=777;view.pose={2.75,1.55,0,0};view.ingress_review=1;
+  view.prefix=ResidualPose{.55,1.55,0,0};view.remaining_arc=3.;view.visible_cells={784};
+  view.retries=1;view.outcome=SpatialOutcome::Ready;
+  n.residual_region_=1;n.residual_option_=view;
+  n.finishResidualAttempt(SpatialOutcome::Ready,"prefix_reached");
+  ASSERT_TRUE(n.residual_commitment_);
+  // Another queued Frontier cannot drain while the commitment owns scheduling.
+  n.core_->callbacks.frontier_goal_validation_pending=[] {return true;};
+  auto stalled=view;stalled.remaining_arc=2.95;
+  EXPECT_STREQ(n.residual_commitment_->reject(stalled),"arc_not_decreasing");
+  geometry_msgs::msg::Pose body;body.position.x=.55;body.position.y=1.55;
+  body.position.z=.21;body.orientation.w=1.;
+  for(unsigned leg=2;leg<=4;++leg) {
+   ASSERT_TRUE(n.preferIngressReview(true));
+   pose(n,body.position.x,body.position.y);
+   ASSERT_TRUE(n.serviceIngressReview(pair,pair->tree,body));
+   ASSERT_EQ(n.ingress_review_worker_,1);
+   ASSERT_TRUE(n.active_plan_future_.valid());
+   auto result=n.active_plan_future_.get();n.ingress_review_worker_=0;
+   ASSERT_TRUE(result.continuing);ASSERT_TRUE(result.selected);
+   auto v=*result.selected;
+   EXPECT_EQ(n.residual_commitment_->reject(v),nullptr);
+   EXPECT_EQ(v.cell,view.cell);EXPECT_EQ(v.ingress_review,1);
+   EXPECT_EQ(n.review_batches_[2]+n.review_batches_[3],0u);
+   EXPECT_TRUE(n.floor_termination_.reviews().at(1).observed.empty());
+   n.residual_option_=v;
+   if(leg==2)ASSERT_TRUE(v.prefix);
+   if(obstacle) {
+    auto blocked=std::make_shared<octomap::OcTree>(*pair->tree);
+    const auto & stop=v.destination();
+    blocked->setNodeValue(octomap::point3d(stop.x,stop.y,.35),3.f);
+    blocked->updateInnerOccupancy();
+    VisibilitySensor sensor;sensor.z=.2;
+    const char * reason=recheckReviewRoute(*pair,*blocked,{.55,1.55,.21,0},{.55,1.55,0,0},
+      v,result.selected_path,n.surface_goal_config_,sensor,{},0);
+    ASSERT_NE(reason,nullptr);
+    n.finishResidualAttempt(SpatialOutcome::StaleMap,reason);
+    EXPECT_FALSE(n.residual_commitment_);
+    EXPECT_FALSE(n.preferIngressReview(true));
+    EXPECT_FALSE(n.serviceIngressReview(pair,pair->tree,body));
+    n.core_->callbacks.frontier_goal_validation_pending=[] {return false;};
+    ASSERT_TRUE(n.serviceIngressReview(pair,pair->tree,body));
+    ASSERT_TRUE(n.ingress_review_worker_==2 || n.ingress_review_worker_==3);
+    ASSERT_TRUE(n.active_plan_future_.valid());n.active_plan_future_.get();
+    EXPECT_TRUE(n.floor_termination_.reviews().at(1).observed.empty());
+    return;
+   }
+   body.position.x=v.destination().x;body.position.y=v.destination().y;
+   if(v.prefix) {
+    n.finishResidualAttempt(SpatialOutcome::Ready,"prefix_reached");
+    ASSERT_TRUE(n.residual_commitment_);EXPECT_EQ(n.residual_commitment_->reached,leg);
+    continue;
+   }
+   ASSERT_GT(leg,2u);
+   n.residual_option_->arrived=true;
+   auto & review=n.floor_termination_.reviews().at(1);
+   n.recordReviewCoverage(review,{784},n.now().nanoseconds());
+   n.residual_option_->fresh_cloud=true;
+   n.finishResidualAttempt(SpatialOutcome::ObservedNoGain,"paired_ingress_review_scan");
+   EXPECT_TRUE(review.covered());EXPECT_EQ(review.observed.size(),1u);
+   EXPECT_FALSE(n.residual_commitment_);EXPECT_FALSE(n.floor_termination_.contains(785));
+   return;
+  }
+  FAIL()<<"continuation did not reach the original view";
+ }
  static void disableTimersForFinalCheck(FrontierExplorerNode & n){n.floor_cleanup_mode_=false;}
 };
 class ActiveResidualNode:public ::testing::Test {
@@ -417,6 +526,15 @@ TEST_F(ActiveResidualNode, EndReviewReopensRemovedBarrierForRouteSearch) {
 }
 TEST_F(ActiveResidualNode, ExhaustedUnobservedReviewRemainsBlockedWithoutCertificate) {
  A::reviewEntrance(*n,false,false);
+}
+TEST_F(ActiveResidualNode, OrdinaryPrefixPreemptsReviewUntilLimitWithoutCoverage) {
+ A::ordinaryPrefixLimit(*n);
+}
+TEST_F(ActiveResidualNode, CommitmentKeepsReviewAheadOfUnstartedAndOrdinaryTasks) {
+ A::commitment(*n,false);
+}
+TEST_F(ActiveResidualNode, CommitmentReleasesOnNewObstacleAndRotates) {
+ A::commitment(*n,true);
 }
 TEST_F(ActiveResidualNode, ReviewDispatchRechecksCurrentRouteAfterPeripheralFlip) {
  A::reviewRecheck(*n,false);wait([&]{return navigation_calls==1;});

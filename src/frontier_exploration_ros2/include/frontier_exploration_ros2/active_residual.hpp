@@ -92,7 +92,6 @@ struct SpatialAttempt {
  double information_score{0},route_length{0};
  // A transit endpoint never substitutes for the observation pose.
  std::optional<ResidualPose> prefix;
- bool prefix_reached{false};
  double remaining_arc{std::numeric_limits<double>::infinity()};
  const ResidualPose & destination()const{return prefix?*prefix:pose;}
  std::vector<uint64_t> expected_voxels;
@@ -107,7 +106,31 @@ struct SpatialAttempt {
  int ingress_review{0};
  bool projection_only{false},nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
 };
+// Only a measured prefix arrival creates a commitment. The retained pose is
+// a request for fresh planning, never a reusable clearance or visibility proof.
+struct ResidualCommitment {
+ static constexpr unsigned max_prefixes=16;
+ static constexpr double minimum_progress=.15;
+ uint64_t region{};
+ SpatialAttempt view;
+ unsigned reached{};
+ double arrived_at{};
+ bool matches(uint64_t id,int review)const {
+  return region==id && view.ingress_review==review;
+ }
+ const char * reject(const SpatialAttempt & next)const {
+  if(next.cell!=view.cell || next.ingress_review!=view.ingress_review ||
+     std::hypot(next.pose.x-view.pose.x,next.pose.y-view.pose.y)>1e-5 ||
+     std::abs(std::remainder(next.pose.yaw-view.pose.yaw,2*M_PI))>1e-5)
+    return "view_changed";
+  if(next.prefix && (!std::isfinite(next.remaining_arc) ||
+     next.remaining_arc+minimum_progress>=view.remaining_arc))return "arc_not_decreasing";
+  return nullptr;
+ }
+};
 struct SpatialRegion {
+ // Only present in the worker copy. Consume before updating the region book.
+ std::shared_ptr<const SpatialAttempt> continuation;
  ResidualRegion region;std::vector<int> frontier;
  std::vector<ResidualRegion> verified_partitions;
  bool checked_partitions{false};
@@ -193,6 +216,7 @@ struct SpatialPlan {
   size_t footprint{0}, support{0}, collision{0}, clearance{0}, height{0}, stance{0}, origin_support{0};
  } rejection;
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
+ bool continuing{false};
  double elapsed{0}, stance_ms{0.}, route_ms{0.};bool complete_input{true};
  std::optional<SpatialAttempt> selected;
  // Only the winning route crosses the worker boundary. Never cache it as proof.

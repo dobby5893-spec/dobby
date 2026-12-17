@@ -156,6 +156,12 @@ void FrontierExplorerCore::try_send_next_goal()
       "Starting immediate supported small-step clearance recovery"))return;
   }
 
+  // Retain an active observation between legs, after boundary and clearance
+  // recovery have had their normal opportunity to preempt the sequence.
+  if(callbacks.residual_continuation_pending && callbacks.residual_continuation_pending()) {
+    no_next_goal_.pause(callbacks.now_ns()*1e-9);
+    return;
+  }
   // Evaluate independently of all candidate-selection and validation branches.
   // A map update or a different frontier must not postpone this deadline.
   const double no_goal_now=callbacks.now_ns()*1e-9;

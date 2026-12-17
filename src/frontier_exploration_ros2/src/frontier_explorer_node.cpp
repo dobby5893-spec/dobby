@@ -714,6 +714,9 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
     return runtime_state_==RuntimeState::RUNNING &&
       residual_phase_!=ResidualPhase::Idle;
   };
+  callbacks.residual_continuation_pending=[this]() {
+    return runtime_state_==RuntimeState::RUNNING && floor_cleanup_mode_ && residual_commitment_.has_value();
+  };
   callbacks.residual_verification_blocked=[this]() {
     return runtime_state_==RuntimeState::RUNNING && floor_cleanup_mode_ && residual_waiting_evidence_;
   };
@@ -1275,6 +1278,7 @@ void FrontierExplorerNode::requestStopExplorationRuntime(
   if (floor_session_.phase != msg::FloorSession::CLOSING) revokeFloorCompletion("exploration stopped");
   ++surface_goal_epoch_; ++random_epoch_;++residual_context_;nominal_probe_={};clearance_request_ready_=false;force_no_goal_recovery_=false;
   if(residual_compute_handle_)residual_compute_client_->async_cancel_goal(residual_compute_handle_);
+  releaseResidualCommitment("exploration_stop_requested");
   if(residual_phase_==ResidualPhase::Navigating)cancelResidualNavigation(SpatialOutcome::StaleMap,"exploration_stop_requested");
   else if(residual_phase_!=ResidualPhase::Idle)finishResidualAttempt(SpatialOutcome::StaleMap,"exploration_stop_requested");
   if(!preserve_progress)active_residual_.clear();
@@ -2421,7 +2425,7 @@ void FrontierExplorerNode::serviceSurfaceValidation()
     }
   }
   if (surface_goal_future_.valid() || !surface_goal_validation_enabled_ ||
-    residual_phase_!=ResidualPhase::Idle) {return;}
+    residual_phase_!=ResidualPhase::Idle || residual_commitment_) {return;}
   const auto start=getCurrentPose();
   if (!start) {return;}
   recordVisitedOpen(*start);
@@ -2814,6 +2818,7 @@ void FrontierExplorerNode::localizationWatchdogCallback()
   if(localization_freshness_.observe(get_clock()->now().nanoseconds(),stamp)==
       LocalizationFreshness::State::Expired)
   {
+    releaseResidualCommitment("localization_watchdog");
     RCLCPP_ERROR(get_logger(),"Localization unavailable or stale; cancelling navigation and stopping exploration");
     requestStopExplorationRuntime(false,"Localization unavailable or stale");
   }
@@ -3024,6 +3029,7 @@ bool FrontierExplorerNode::measuredClearanceRestored(bool hard_only)
 
 void FrontierExplorerNode::dispatchClearanceRequest(const GoalDispatchRequest & request)
 {
+  releaseResidualCommitment("clearance_recovery");
   if(random_stair_mode_ || runtime_state_!=RuntimeState::RUNNING ||
     !clearance_client_->action_server_is_ready()) {
     core_->goal_response_callback(request.dispatch_id,nullptr,false,
