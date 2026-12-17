@@ -210,6 +210,8 @@ private:
   bool review_yield_{false};
   ReviewInputs review_inputs_;
   std::map<int,uint64_t> review_cursor_inputs_;
+  std::map<std::pair<uint64_t,int>,SpatialAttempt> residual_continuations_;
+  void resumeResidualPrefix(SpatialRegion & task);
   std::map<int,uint64_t> review_batches_;
   int review_start_cursor_{0};
   std::map<int,int> review_cursors_,review_remaining_;

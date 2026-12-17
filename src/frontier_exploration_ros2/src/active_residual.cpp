@@ -1,5 +1,6 @@
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/exploration_boundary.hpp"
+#include "frontier_exploration_ros2/mapped_observation.hpp"
 namespace frontier_exploration_ros2 {
 using namespace go2_surface_3d_planner;
 namespace {
@@ -186,6 +187,7 @@ const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTre
    auto stand=cfg;
    if(projected)stand.infer_flat_support=false;
    if(!SurfaceGraph(*tree,stand).isWalkableSurface(stop))return "stance";
+   if(option.prefix && !SurfaceGraph(*tree,stand).isWalkableSurface(*option.prefix))return "prefix_stance";
    bool visible=false;
    for(int i:option.visible_cells) {
     budgetCheck(config.search_deadline);
@@ -198,10 +200,60 @@ const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTre
   }
   std::vector<ResidualPose> points{feet};
   points.insert(points.end(),path.begin(),path.end());
-  points.push_back(stop);
+  points.push_back(option.destination());
   if(!verifySurfacePath(maps,points).effective_margin)return "sweep_or_support";
  }catch(const SurfaceSearchTimeout &){return "timeout";}
  return nullptr;
+}
+
+// The 2-D guide only proposes intermediate goals. Check each leg in 3-D,
+// including the nominal standstill margin. Never count transit as coverage.
+static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
+ const OccupancyGrid2d & grid,const ResidualPose & start,SpatialAttempt & view,
+ SurfaceSearchConfig config,const ExplorationBoundaryPolygon & boundary,double margin,
+ const std::vector<uint8_t> & excluded,double prior,SpatialPlan & out) {
+ const auto & info=pair.floor->info;
+ const auto & p=info.origin.position;const auto & q=info.origin.orientation;
+ ObservationGrid guide{int(info.width),int(info.height),info.resolution,p.x,p.y,
+   std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)),pair.floor->data};
+ for(size_t i=0;i<std::min(excluded.size(),guide.cells.size());++i)
+   if(excluded[i])guide.cells[i]=100;
+ const auto route=mappedObservationRoute(guide,start,view.pose,config.collision_radius+
+   std::max(.01,config.narrow_clearance_margin),config.search_deadline,true);
+ if(route.size()<3)return {};
+ std::vector<double> arc(route.size());
+ for(size_t i=1;i<route.size();++i)
+   arc[i]=arc[i-1]+std::hypot(route[i].x-route[i-1].x,route[i].y-route[i-1].y);
+ // Keep local observation goals direct. Continue an established chain until
+ // the last short leg, including when Euclidean distance hides a detour.
+ if(arc.back()<=(std::isfinite(prior)?1.5:3.))return {};
+ auto departure=config;
+ if(config.narrow_clearance_margin>0)
+   departure.clearance_margin=std::max(.01,config.narrow_clearance_margin);
+ if(!SurfaceGraph(*pair.tree,departure).isWalkableSurface(start))return {};
+ for(size_t i:mappedAdvanceTargets(route,guide,start,config.collision_radius,1.)) {
+   const auto & a=route[i-1];const auto & b=route[std::min(i+1,route.size()-1)];
+   ResidualPose mid{route[i].x,route[i].y,start.z,std::atan2(b.y-a.y,b.x-a.x)};
+   const double left=arc.back()-arc[i];
+   if(left+.15>=prior || std::hypot(mid.x-start.x,mid.y-start.y)<.35 ||
+      !is_inside_exploration_boundary({mid.x,mid.y},boundary,margin) ||
+      !knownFreeBodyFootprint(grid,mid,config,boundary))continue;
+   budgetCheck(config.search_deadline);
+   SurfaceGraph graph(*pair.tree,config);
+   auto stop=graph.snapToSurface(mid);
+   if(!stop || !graph.isWalkableSurface(*stop))continue;
+   auto path=graph.plan(start,*stop);
+   out.search.merge(graph.diagnostics());out.rejection.sweeps+=graph.rejectedSweeps();
+   if(path.empty() || !boundary_return_path(start,path,boundary,margin) ||
+      !graph.isWalkableSurface(path.back()) ||
+      std::hypot(path.back().x-mid.x,path.back().y-mid.y)>.10 ||
+      std::hypot(path.back().x-start.x,path.back().y-start.y)<.35)continue;
+   int x,y;
+   if(!grid.worldToMapNoThrow(path.back().x,path.back().y,x,y) ||
+      guide.cells[y*guide.width+x]!=0)continue;
+   view.prefix=path.back();view.remaining_arc=left;return path;
+ }
+ return {};
 }
 
 SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,const ResidualPose & body,
@@ -376,7 +428,14 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
           return path;
         }catch(const SurfaceSearchTimeout &){collect();throw;}
       };
-      auto path=search();
+      std::vector<ResidualPose> path;
+      option.prefix.reset();option.remaining_arc=std::numeric_limits<double>::infinity();
+      const auto old=out.region.attempts.find(cell);
+      const double prior=old==out.region.attempts.end() || !old->second.prefix_reached?
+        option.remaining_arc:old->second.remaining_arc;
+      if(std::hypot(origin.x-stance->x,origin.y-stance->y)>1.5 || std::isfinite(prior))
+        path=residualPrefix(pair,grid,origin,option,route_config,boundary,margin,terminated,prior,out);
+      if(path.empty())path=search();
       // Preserve v4's existing coarse-to-fine route verification, including
       // its full body/swept-motion checks and the same bounded route deadline.
       if(path.empty() && route_config.xy_resolution>pair.tree->getResolution()*.5) {
@@ -387,6 +446,9 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       if(path.empty()){++out.rejection.no_path;route_rejected=true;continue;}
       for(size_t i=1;i<path.size();++i)
        option.route_length+=std::hypot(path[i].x-path[i-1].x,path[i].y-path[i-1].y);
+      // Compare complete approaches: ranking only the first metre would
+      // systematically displace a nearby, immediately observable stance.
+      if(option.prefix)option.route_length+=option.remaining_arc;
       std::set<int> novel_entrances(option.visible_cells.begin(),option.visible_cells.end());
       for(const auto & visit:recent)if(visit.observed_geometry &&
           visit.observed_geometry==observationGeometryDigest(pair,visit,config.support_probe_depth,

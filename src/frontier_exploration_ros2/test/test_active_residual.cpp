@@ -613,3 +613,34 @@ TEST(ActiveResidual, LiveMapChangeRotatesOnlyOrderAndNeverTransfersProof) {
  current.frontier=old.frontier;current.region.state="verified_inaccessible";
  EXPECT_FALSE(book.rotateSearch(old));
 }
+
+TEST(ActiveResidual, LongWallAdvancesByVerifiedTransitWithoutObservingEarly) {
+ constexpr int w=84;
+ auto p=scene(w);
+ auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+ auto tree=std::make_shared<octomap::OcTree>(*p->tree);
+ for(int y=0;y<16;++y) {
+  floor->data[y*w+49]=100;
+  for(int z=0;z<9;++z)tree->setNodeValue(octomap::point3d(4.95,.05+.1*y,.05+.1*z),3.5f);
+ }
+ p->tree=tree;p->floor=floor;
+ auto r=region(*p);
+ const int cell=15*w+26;
+ auto & view=r.attempts[cell];view.cell=cell;view.pose={2.65,1.55,0,0};
+ view.outcome=SpatialOutcome::Ready;view.retries=1;
+ SurfaceSearchConfig cfg;cfg.infer_flat_support=true;cfg.snap_radius=.15;
+ ResidualPose body{7.05,1.15,.21,0};
+ double remaining=1e6;int legs=0;
+ for(int i=0;i<12;++i) {
+  auto plan=planSpatialRegion(*p,r,body,cfg,sensor(),{},0,5,1,4,1);
+  ASSERT_TRUE(plan.selected) << i << " timeout=" << plan.rejection.route_timeout;
+  auto v=*plan.selected;ASSERT_EQ(v.cell,cell);
+  EXPECT_LT(plan.route_ms,500.);
+  if(!v.prefix){EXPECT_GE(legs,3);return;}
+  EXPECT_FALSE(v.arrived);EXPECT_LT(v.remaining_arc,remaining);
+  remaining=v.remaining_arc;
+  body=*v.prefix;body.z+=cfg.support_reference_height;
+  v.prefix_reached=true;r.attempts[cell]=v;++legs;
+ }
+ FAIL()<<"no final observation";
+}

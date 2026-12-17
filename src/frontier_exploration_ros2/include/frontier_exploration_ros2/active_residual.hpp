@@ -90,6 +90,11 @@ struct SpatialAttempt {
  std::vector<int> visible_cells;unsigned retries{0};uint64_t coverage_hash{0};size_t visible_count{0};
  uint64_t observed_geometry{0};
  double information_score{0},route_length{0};
+ // A transit endpoint never substitutes for the observation pose.
+ std::optional<ResidualPose> prefix;
+ bool prefix_reached{false};
+ double remaining_arc{std::numeric_limits<double>::infinity()};
+ const ResidualPose & destination()const{return prefix?*prefix:pose;}
  std::vector<uint64_t> expected_voxels;
  std::vector<uint64_t> changed_voxels;
  MapVersion observation_version;
