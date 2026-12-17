@@ -385,7 +385,11 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     out.stage="stance_filter";
     budgetCheck(deadline);
     if(alternate && cell==committed->cell)return false;
+    if(continuation) {
+      out.view_cell=cell;out.planned_visible=continuation->visible_cells;
+    }
     if(cell>=0 && size_t(cell)<terminated.size() && terminated[cell]) {
+     if(continuation)out.view_failure=reviewViewFailure(true,{},&out.planned_visible);
      out.region.attempts.erase(cell);
      return false;
     }
@@ -462,10 +466,12 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       }
       if(target_visible)option.visible_cells.push_back(i);
      }
-     if(option.visible_cells.empty())continue;
-     if(continuation && std::none_of(option.visible_cells.begin(),option.visible_cells.end(),
-        [&](int i){return std::binary_search(continuation->visible_cells.begin(),
-          continuation->visible_cells.end(),i);}))continue;
+     if(auto why=reviewViewFailure(false,option.visible_cells,continuation?&continuation->visible_cells:nullptr)) {
+       if(continuation) {
+         out.view_failure=why;out.predicted_visible=option.visible_cells;
+       }
+       continue;
+     }
      option.expected_voxels.assign(potential.begin(),potential.end());
      std::sort(option.visible_cells.begin(),option.visible_cells.end());
      const auto equivalent=!option.ingress_review && std::any_of(recent.begin(),recent.end(),[&](const auto & visit) {

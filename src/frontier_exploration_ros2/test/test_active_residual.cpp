@@ -762,3 +762,11 @@ TEST(ActiveResidual, PendingRefreshRetainsOnlyIdentityAndCountsCompletedInventor
  EXPECT_EQ(lock.bind(false,true,false,true),B::Pending);
  EXPECT_EQ(lock.bind(false,true,false,true),B::Expired);
 }
+
+TEST(ActiveResidual, LockedViewPrefilterReportsDistinctFailures) {
+ const std::vector<int> prior{11,12};
+ EXPECT_STREQ(reviewViewFailure(true,{},&prior),"excluded_cell");
+ EXPECT_STREQ(reviewViewFailure(false,{},&prior),"empty_visible_set");
+ EXPECT_STREQ(reviewViewFailure(false,{13},&prior),"no_common_entrance");
+ EXPECT_EQ(reviewViewFailure(false,{13,12},&prior),nullptr);
+}

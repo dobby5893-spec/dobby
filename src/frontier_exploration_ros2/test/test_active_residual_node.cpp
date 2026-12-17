@@ -232,7 +232,7 @@ struct ActiveResidualNodeTestAccess {
  }
  static void replayBeforeArrival(FrontierExplorerNode & n) {
   const auto stamp=n.residual_scan_after_-1;
-  n.residual_input_scans_[stamp]="map";map(n,false,stamp);
+  n.residual_input_scans_[stamp].frame="map";map(n,false,stamp);
  }
  static void expireNavigation(FrontierExplorerNode & n) {
   n.residual_nav_started_=n.now().seconds()-n.params_.floor_cleanup_budget_s-1;
@@ -253,7 +253,7 @@ struct ActiveResidualNodeTestAccess {
  static void finishedWorker(FrontierExplorerNode & n){n.active_plan_future_=std::async(std::launch::async,[]{return SpatialPlan{};});}
  static bool workerValid(FrontierExplorerNode & n){return n.active_plan_future_.valid();}
  static void stop(FrontierExplorerNode & n){n.requestStopExplorationRuntime(false,"test stop");}
- static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered) {
+ static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false) {
   struct ReviewDirectory {
    std::filesystem::path path=std::filesystem::temp_directory_path()/("go2-review-"+newSessionIdentity());
    ~ReviewDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
@@ -266,7 +266,7 @@ struct ActiveResidualNodeTestAccess {
   std::vector<int> cells;
   for(int y=8;y<=20;++y)for(int x=20;x<=32;++x) {
    const int cell=y*50+x;
-   if(x>20 && x<32 && y>8 && y<20) {
+   if(multi?(x==26 && y==14):(x>20 && x<32 && y>8 && y<20)) {
     floor->data[cell]=-1;
     cells.push_back(cell);
    }else {
@@ -307,7 +307,7 @@ struct ActiveResidualNodeTestAccess {
   ++current->version.octomap_generation;
   ++current->version.floor_map_generation;
   current->source_stamp_ns=n.now().nanoseconds();
-  if(covered) {
+  if(covered && !multi) {
    review.recordScan(entrances);
    review.last_scan=current->source_stamp_ns;
   }
@@ -326,6 +326,52 @@ struct ActiveResidualNodeTestAccess {
   }
   const int review_id=n.floor_termination_.provision(std::move(review));
   ASSERT_GT(review_id,0);
+  if(multi) {
+   ASSERT_EQ(entrances.size(),4u);
+   n.active_residual_epoch_=n.residual_context_;
+   n.paired_floor_map_=current;
+   n.active_layout_.projection_complete=n.active_layout_.complete=true;
+   unsigned station=0;
+   for(int cell:entrances) {
+    ++station;
+    n.residual_phase_=FrontierExplorerNode::ResidualPhase::AwaitBaseline;
+    n.residual_option_.emplace();auto & v=*n.residual_option_;
+    v.ingress_review=review_id;v.arrived=true;v.visible_cells={cell};
+    v.pose={.5,1.5,0.,0.};v.cell=station;
+    n.residual_region_=41;
+    n.residual_scan_after_=0;
+    pose(n,.5,1.5);
+    auto cloud=std::make_shared<sensor_msgs::msg::PointCloud2>();
+    cloud->header.frame_id="late_sensor_"+std::to_string(station);
+    cloud->header.stamp=n.tf_buffer_->lookupTransform("map",n.params_.robot_base_frame,tf2::TimePointZero).header.stamp;
+    sensor_msgs::PointCloud2Modifier mod(*cloud);mod.setPointCloud2FieldsByString(1,"xyz");mod.resize(1);
+    sensor_msgs::PointCloud2Iterator<float> x(*cloud,"x"),y(*cloud,"y"),z(*cloud,"z");
+    *x=(cell%50+.5)*.1;*y=(cell/50+.5)*.1;*z=.25;
+    const auto stamp=rclcpp::Time(cloud->header.stamp).nanoseconds();
+    current->source_stamp_ns=stamp;
+    n.residualCloudCallback(cloud);
+    ASSERT_TRUE(n.residual_input_scans_.count(stamp));
+    ASSERT_FALSE(n.residualScanAtTarget(stamp));
+    EXPECT_STREQ(n.residual_scan_gate_,"tf_unavailable");
+    geometry_msgs::msg::TransformStamped tf;tf.header.frame_id="map";tf.header.stamp=cloud->header.stamp;
+    tf.child_frame_id=cloud->header.frame_id;tf.transform.rotation.w=1;
+    n.tf_buffer_->setTransform(tf,"late",true);
+    ASSERT_TRUE(n.residualScanAtTarget(stamp));
+    auto & sample=n.residual_input_scans_.at(stamp);
+    EXPECT_FALSE(n.projectIngressScan(sample,stamp+1,*current));
+    ASSERT_TRUE(n.projectIngressScan(sample,stamp,*current));
+    auto & pending=n.floor_termination_.reviews().at(review_id);
+    n.recordReviewCoverage(pending,*sample.covered,stamp);
+    EXPECT_EQ(pending.observed.size(),station);
+    v.fresh_cloud=true;
+    n.finishResidualAttempt(SpatialOutcome::ObservedNoGain,"paired_ingress_review_scan");
+    if(station<4) {
+     ASSERT_TRUE(n.residual_commitment_);EXPECT_TRUE(n.residual_commitment_->region_only);
+     EXPECT_TRUE(n.preferIngressReview(true));EXPECT_EQ(n.residual_commitment_->stations,station);
+    }else EXPECT_FALSE(n.residual_commitment_);
+   }
+   n.ingress_review_requested_=false;
+  }
   n.active_residual_.regions.clear();
   geometry_msgs::msg::Pose measured;
   measured.position.x=.5;measured.position.y=1.5;measured.orientation.w=1.;
@@ -532,6 +578,9 @@ protected:
  std::shared_ptr<rclcpp_action::ServerGoalHandle<Nav>> held;
  bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false,snap_returned_height=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
 };
+TEST_F(ActiveResidualNode, DelayedExactTfAndFourVisitsProduceOnePhysicalRecord) {
+ A::reviewEntrance(*n,false,true,true);
+}
 TEST_F(ActiveResidualNode, EndReviewFinalizesOnlyWithCurrentCoverageAndPhysicalClosure) {
  A::reviewEntrance(*n,false,true);
 }

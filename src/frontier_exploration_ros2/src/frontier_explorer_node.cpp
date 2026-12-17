@@ -2689,9 +2689,14 @@ void FrontierExplorerNode::residualCloudCallback(sensor_msgs::msg::PointCloud2::
           if(std::isfinite(*x) && std::isfinite(*y) && std::isfinite(*z)){finite=true;break;}
       }catch(const std::runtime_error &){}
       if(finite && stamp<=now && now-stamp<=1.5) {
-        residual_input_scans_.try_emplace(time.nanoseconds(),msg->header.frame_id);
-        if(residual_option_->ingress_review)captureIngressReviewScan(*msg,time.nanoseconds());
-        while(residual_input_scans_.size()>64)residual_input_scans_.erase(residual_input_scans_.begin());
+        // Do not race TF delivery. Project only the cloud the paired map
+        // actually consumed, once both exact-time transforms are available.
+        residual_input_scans_.try_emplace(time.nanoseconds(),ObservationScan{
+          msg->header.frame_id,residual_option_->ingress_review?msg:nullptr,std::nullopt});
+        while(residual_input_scans_.size()>64) {
+          residual_evicted_through_=residual_input_scans_.begin()->first;
+          residual_input_scans_.erase(residual_input_scans_.begin());
+        }
       }
     }catch(const tf2::TransformException &){}
   }

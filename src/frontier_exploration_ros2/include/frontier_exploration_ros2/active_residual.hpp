@@ -103,10 +103,11 @@ struct SpatialAttempt {
  uint64_t changed_digest{0};
  std::string terminal_reason;
  size_t free_voxels{0},occupied_voxels{0};double free_area{0},occupied_area{0},union_area{0},volume{0};
+ size_t new_coverage{0};
  int ingress_review{0};
  bool projection_only{false},nav_checked{false},arrived{false},fresh_cloud{false};double verified_at{0};
 };
-// Only a measured prefix arrival creates a commitment. The retained pose is
+// Measured prefixes and partial ingress scans can retain a region. The retained pose is
 // a request for fresh planning, never a reusable clearance or visibility proof.
 struct ResidualCommitment {
  static constexpr unsigned max_prefixes=16;
@@ -118,6 +119,8 @@ struct ResidualCommitment {
  unsigned replans{};
  bool alternate{};
  bool region_only{false},pending_refresh{false};
+ unsigned stations{};
+ static constexpr unsigned max_stations=6;
  unsigned refresh_misses{0};
  enum class Binding {Ready,Pending,Expired,Retired,Terminal};
  Binding bind(bool accepted,bool pending,bool terminal,bool installed) {
@@ -248,7 +251,18 @@ struct ReviewTrace {
  bool refreshed_origin{},aligned_stop{};
  ResidualPose from{},to{};
 };
+inline const char * reviewViewFailure(bool excluded,const std::vector<int> & current,
+ const std::vector<int> * planned) {
+ if(excluded)return "excluded_cell";
+ if(current.empty())return "empty_visible_set";
+ if(planned && std::none_of(current.begin(),current.end(),[&](int i){
+    return std::binary_search(planned->begin(),planned->end(),i);}))return "no_common_entrance";
+ return nullptr;
+}
 struct SpatialPlan {
+ const char * view_failure{nullptr};
+ int view_cell{-1};
+ std::vector<int> planned_visible,predicted_visible;
  const char * stage{"stance_filter"};
  struct Timeout {const char * stage;double ms;size_t reverse,forward;int cell;};
  std::vector<Timeout> deadlines;

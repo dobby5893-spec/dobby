@@ -193,7 +193,14 @@ private:
   rclcpp::TimerBase::SharedPtr residual_nav_watchdog_;
   double residual_nav_started_{0},residual_cancel_retry_at_{0};
   int64_t residual_scan_after_{0},residual_last_fused_{0},residual_unmatched_map_{0};
-  std::map<int64_t,std::string> residual_input_scans_;
+  struct ObservationScan {
+    std::string frame;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud;
+    std::optional<std::vector<int>> covered;
+  };
+  // One observation owns its exact-time input and any derived intersection.
+  std::map<int64_t,ObservationScan> residual_input_scans_;
+  int64_t residual_evicted_through_{-1};
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr residual_cloud_sub_;
   double residual_phase_started_{0},residual_arrived_at_{0};
   uint64_t residual_arrival_generation_{0},active_sync_octomap_{0},active_sync_floor_{0};
@@ -221,10 +228,9 @@ private:
   int review_start_cursor_{0};
   std::map<int,int> review_cursors_,review_remaining_;
   std::map<int,std::pair<uint64_t,std::pair<double,double>>> review_wait_;
-  std::map<int64_t,std::vector<int>> ingress_review_scans_;
   bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,
     const std::shared_ptr<const octomap::OcTree> & live,const geometry_msgs::msg::Pose & pose);
-  void captureIngressReviewScan(const sensor_msgs::msg::PointCloud2 & cloud,int64_t stamp);
+  bool projectIngressScan(ObservationScan &,int64_t,const PairedFloorMap &);
   void restoreFloorTerminations(const PairedFloorMap & pair);
   void publishFloorSpaceExclusions(
     const ResidualLayout &,const std::map<uint64_t,SpatialRegion> &,size_t);
