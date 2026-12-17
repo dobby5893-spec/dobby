@@ -745,3 +745,20 @@ TEST(ActiveResidual, FinalLegRechecksContinuousStanceInsteadOfArtificialVertical
  obstacle.updateInnerOccupancy();
  EXPECT_STREQ(check(path,obstacle),"segment_collision");
 }
+
+TEST(ActiveResidual, PendingRefreshRetainsOnlyIdentityAndCountsCompletedInventories) {
+ SpatialAttempt view;view.cell=42;view.ingress_review=8;view.visible_cells={55};
+ ResidualCommitment lock{12,view,2,1.};
+ using B=ResidualCommitment::Binding;
+ EXPECT_EQ(lock.bind(false,true,false,true),B::Pending);
+ EXPECT_TRUE(lock.region_only && lock.matches(12,8));EXPECT_TRUE(lock.view.visible_cells.empty());
+ for(int i=0;i<20;++i)EXPECT_EQ(lock.bind(false,true,false,false),B::Pending);
+ EXPECT_EQ(lock.bind(false,true,false,true),B::Pending);
+ EXPECT_EQ(lock.bind(true,false,false,true),B::Ready);
+ EXPECT_FALSE(lock.pending_refresh);EXPECT_EQ(lock.reached,2u);
+ EXPECT_EQ(lock.bind(false,false,false,true),B::Retired);
+ EXPECT_EQ(lock.bind(false,true,true,false),B::Terminal);
+ EXPECT_EQ(lock.bind(false,true,false,false),B::Pending);
+ EXPECT_EQ(lock.bind(false,true,false,true),B::Pending);
+ EXPECT_EQ(lock.bind(false,true,false,true),B::Expired);
+}

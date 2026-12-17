@@ -117,6 +117,23 @@ struct ResidualCommitment {
  double arrived_at{};
  unsigned replans{};
  bool alternate{};
+ bool region_only{false},pending_refresh{false};
+ unsigned refresh_misses{0};
+ enum class Binding {Ready,Pending,Expired,Retired,Terminal};
+ Binding bind(bool accepted,bool pending,bool terminal,bool installed) {
+  if(terminal)return Binding::Terminal;
+  if(accepted){pending_refresh=false;refresh_misses=0;return Binding::Ready;}
+  if(!pending)return Binding::Retired;
+  // A poll of the same source is not another completed inventory.
+  if(pending_refresh && installed && ++refresh_misses>=2)return Binding::Expired;
+  pending_refresh=true;
+  if(!region_only) {
+   const int review=view.ingress_review;
+   view=SpatialAttempt{};view.ingress_review=review;
+   region_only=true;alternate=false;replans=0;
+  }
+  return Binding::Pending;
+ }
  // The retry allowance belongs to the current leg. Only a measured
  // prefix arrival can start another leg with a fresh allowance.
  bool retry() {

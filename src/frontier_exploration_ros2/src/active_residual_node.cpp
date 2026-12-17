@@ -122,6 +122,7 @@ bool FrontierExplorerNode::preferIngressReview(bool ordinary_ready) const {
 void FrontierExplorerNode::resumeResidualPrefix(SpatialRegion & task) {
  if(!residual_commitment_ || !residual_commitment_->matches(task.region.id,task.ingress_review))return;
  const auto & c=*residual_commitment_;
+ if(c.region_only)return;
  task.continuation=std::make_shared<SpatialAttempt>(c.view);
  task.alternate=c.alternate;
  RCLCPP_INFO(get_logger(),"Residual resume region=%lu review=%d cell=%d leg=%u prior_arc=%.3f",
@@ -860,6 +861,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
  if(binding==InventoryUse::Runtime && inventory_selection_key_!=layout_key) {
    inventory_selection_=selectInventoryRegions(floor_inventory_,*pair,ingress_model,start,
      params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,transition.get(),proofs);
+   for(const auto & entry:inventory_selection_.changes) {
+     const auto & change=entry.second;
+     RCLCPP_INFO(get_logger(),"Inventory pending_refresh region=%lu source_gen=%lu current_gen=%lu cell=%d field=%s",
+       entry.first,floor_inventory_.source.octomap_generation,pair->version.octomap_generation,change.cell,change.field);
+   }
    inventory_selection_key_=layout_key;
    // One compact row per new binding, never per cell or timer tick.
    if(!floor_termination_.reviews().empty()) {
@@ -916,6 +922,37 @@ void FrontierExplorerNode::serviceActiveResidual() {
        return result;
      });
   }
+ }
+ // A rejected row cannot dispatch even if a worker from its previous
+ // binding has just finished. Keep no old path or observation candidate.
+ if(residual_commitment_ && binding!=InventoryUse::Miss) {
+   auto & c=*residual_commitment_;
+   const int id=c.view.ingress_review;
+   const auto & reviews=floor_termination_.reviews();
+   const auto review=reviews.find(id);
+   const auto row=std::find_if(rows.work.begin(),rows.work.end(),
+     [&](const auto & w){return w.region.id==c.region && w.proof==id;});
+   const bool terminal=id && review!=reviews.end() && (review->second.covered() ||
+     std::none_of(review->second.cells.begin(),review->second.cells.end(),
+       [&](int i){return proofs.at(i)==id && pair->floor->data.at(i)<0;}));
+   const bool pending=!verified_inventory && inventory_selection_.changes.count(c.region)
+      && (!id || review!=reviews.end());
+   const bool waiting=c.pending_refresh;
+   using State=ResidualCommitment::Binding;
+   const auto state=c.bind(row!=rows.work.end(),pending,terminal,installed);
+   if(state!=State::Ready) {
+     // Drain later, never wait for a future on the executor thread.
+     if(active_plan_future_.valid() || pending_residual_plan_)discard_residual_worker_=true;
+     if(state==State::Pending) {
+       if(!waiting || installed)RCLCPP_INFO(get_logger(),"Residual pending_refresh region=%lu review=%d rounds=%u",
+         c.region,id,c.refresh_misses);
+       return;
+     }
+     releaseResidualCommitment(state==State::Expired?"refresh_limit":state==State::Terminal?"terminal":"retired");
+     return;
+   }
+   if(waiting)RCLCPP_INFO(get_logger(),"Residual refresh_resumed region=%lu review=%d gen=%lu",
+      c.region,id,pair->version.octomap_generation);
  }
  // A pending refresh must not starve work validated on this pair.
  if(!have_inventory) {
@@ -1009,6 +1046,13 @@ void FrontierExplorerNode::serviceActiveResidual() {
     pending_residual_plan_.reset();
    }else result=active_plan_future_.get();
   }catch(const std::exception & e){releaseResidualCommitment("worker_exception");RCLCPP_ERROR(get_logger(),"Active residual worker failed: %s",e.what());return;}
+  if(std::exchange(discard_residual_worker_,false)) {
+    auto it=floor_termination_.reviews().find(review_worker);
+    if(result.epoch==random_epoch_ && it!=floor_termination_.reviews().end() && it->second.attempts) {
+      --it->second.attempts;saveIngressReviewProgress();
+    }
+    return;
+  }
   RCLCPP_INFO(get_logger(),"Search source=residual review=%d region=%lu gen=%lu current=%lu x=%.4f y=%.4f selected=%d empty=%zu timeout=%zu %s",
     review_worker,result.region.region.id,result.evidence.version.octomap_generation,
     pair->version.octomap_generation,result.evidence.start_x,result.evidence.start_y,
@@ -1266,7 +1310,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
   const auto & reviews=floor_termination_.reviews();
   if(r==active_residual_.regions.end() || r->second.resolved() ||
      (!review && !r->second.schedulable(params_.floor_cleanup_budget_s)))
-    releaseResidualCommitment("region_retired_or_ineligible");
+    releaseResidualCommitment(r==active_residual_.regions.end()?"retired":r->second.resolved()?"terminal":"region_ineligible");
   else if(review && (!reviews.count(review) || reviews.at(review).blocked ||
       reviews.at(review).covered() || reviews.at(review).attempts>=3 ||
       r->second.region.cells.empty() || floor_termination_.reviewOf(r->second.region.cells.front())!=review))

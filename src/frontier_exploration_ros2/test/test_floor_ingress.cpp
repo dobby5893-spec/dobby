@@ -960,7 +960,7 @@ TEST(FloorInventory, PeripheralRayAndTreeDepthDoNotCertifyOrStarveReview)
   FloorInventory item;
   item.layout.work.push_back({{uint64_t(i),.0025,"provisional_inaccessible",{i}},{i-1},false,7});
   auto reach=auditReachability(OccupancyGrid2d(p.floor),beginMapEvidence(p,f.start.first,f.start.second));
-  item.regional_keys=inventoryRegionKeys(item.layout,p,f.model,reach,nullptr,proofs);
+  item.regional_keys=inventoryRegionKeys(item.layout,p,f.model,reach,nullptr,proofs,false,&item.binding_cells);
   item.origin=f.start;item.source=item.runtime_version=p.version;
   item.key=11;item.runtime_key=5;
   auto select=[&](){return selectInventoryRegions(item,p,f.model,f.start,{},0.,nullptr,proofs);};
@@ -975,7 +975,9 @@ TEST(FloorInventory, PeripheralRayAndTreeDepthDoNotCertifyOrStarveReview)
   EXPECT_FALSE(view.layout.complete);
   EXPECT_EQ(inventoryUse(item,p,f.model,f.start,0,11,5),InventoryUse::Runtime);
   proofs[i]=0;EXPECT_EQ(select().pending,1u);
+  EXPECT_STREQ(select().changes.at(i).field,"ownership");
   proofs[i]=7;f.floor->data[i-1]=0;EXPECT_EQ(select().pending,1u);
+  EXPECT_EQ(select().changes.at(i).cell,i-1);EXPECT_STREQ(select().changes.at(i).field,"floor_state");
 }
 }
 

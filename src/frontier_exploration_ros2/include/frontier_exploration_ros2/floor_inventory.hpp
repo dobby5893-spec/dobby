@@ -79,6 +79,29 @@ inline uint64_t runtimeInventoryGeometry(const PairedFloorMap & pair,
 
 using FloorInventoryRefinements=std::map<uint64_t,bool>;
 
+struct BindingCell {
+  int index,cost,reachable,owner,mask;
+  const char * change(const BindingCell & now) const {
+    if(index!=now.index)return "membership";
+    if(cost!=now.cost)return "floor_state";
+    if(reachable!=now.reachable)return "reachable";
+    if(owner!=now.owner)return "ownership";
+    if(mask!=now.mask)return "transition_mask";
+    return nullptr;
+  }
+};
+using BindingRows=std::map<uint64_t,std::vector<BindingCell>>;
+struct BindingChange {int cell{-1};const char * field{"schema_or_model"};};
+inline BindingChange bindingChange(const BindingRows & before,const BindingRows & after,uint64_t id) {
+  const auto a=before.find(id),b=after.find(id);
+  if(a==before.end() || b==after.end())return {-1,"missing_key"};
+  const auto & x=a->second;const auto & y=b->second;
+  for(size_t i=0;i<std::min(x.size(),y.size());++i)
+    if(auto field=x[i].change(y[i]))return {x[i].index,field};
+  if(x.size()!=y.size())return {-1,"membership"};
+  return {};
+}
+
 struct FloorInventory
 {
   ResidualLayout layout;
@@ -88,6 +111,7 @@ struct FloorInventory
   MapVersion source;
   // Scope only. A local match can never promote a worker to Exact.
   uint64_t runtime_key{0};
+  BindingRows binding_cells;
   std::map<uint64_t,uint64_t> regional_keys; // scheduling only
   std::map<uint64_t,uint64_t> witness_keys;  // measured geometry for provisional evidence
   uint64_t discovery_key{0};
@@ -170,7 +194,7 @@ inline InventoryUse inventoryUse(const FloorInventory & cached,const PairedFloor
 inline std::map<uint64_t,uint64_t> inventoryRegionKeys(const ResidualLayout & layout,
   const PairedFloorMap & pair,const FloorIngressModel & model,const std::vector<uint8_t> & reach,
   const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs,
-  bool evidence=false)
+  bool evidence=false,BindingRows * fields=nullptr)
 {
   std::map<uint64_t,uint64_t> keys;
   const auto & info=pair.floor->info;
@@ -197,7 +221,9 @@ inline std::map<uint64_t,uint64_t> inventoryRegionKeys(const ResidualLayout & la
     if(!evidence) {
       mapHashMix(key,region.id);
       mapHashMix(key,work.proof);
+      auto * row=fields?&(*fields)[region.id]:nullptr;
       const auto mix=[&](int i) {
+        if(row)row->push_back({i,pair.floor->data[i],reach[i],proofs[i],transition?transition->data[i]:0});
         mapHashMix(key,i);mapHashMix(key,uint8_t(pair.floor->data[i]));
         mapHashMix(key,reach[i]);mapHashMix(key,proofs[i]);
         mapHashMix(key,transition?transition->data[i]:0);
@@ -230,6 +256,7 @@ struct InventorySelection
 {
   ResidualLayout layout;
   size_t pending{0};
+  std::map<uint64_t,BindingChange> changes;
   std::map<int,const char *> pending_reviews;
   uint64_t digest{mapHashSeed()};
 };
@@ -242,7 +269,8 @@ inline InventorySelection selectInventoryRegions(const FloorInventory & source,
   InventorySelection out;
   const auto reach=auditReachability(OccupancyGrid2d(pair.floor),
     beginMapEvidence(pair,start.first,start.second,boundary,margin));
-  const auto keys=inventoryRegionKeys(source.layout,pair,model,reach,transition,proofs);
+  BindingRows fields;
+  const auto keys=inventoryRegionKeys(source.layout,pair,model,reach,transition,proofs,false,&fields);
   ResidualLayout provisional;
   for(const auto & row:source.layout.work)
     if(!row.proof && row.region.state=="verified_inaccessible")provisional.work.push_back(row);
@@ -252,6 +280,7 @@ inline InventorySelection selectInventoryRegions(const FloorInventory & source,
     const auto id=work.region.id;
     const auto found=keys.find(id),old=source.regional_keys.find(id);
     if(old==source.regional_keys.end() || found==keys.end() || old->second!=found->second) {
+      out.changes.emplace(id,bindingChange(source.binding_cells,fields,id));
       if(work.proof>0)out.pending_reviews[work.proof]=
         old==source.regional_keys.end()?"source_key_missing":
         found==keys.end()?"current_key_missing":"local_key_changed";
@@ -399,7 +428,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   if(layout.projection_complete) {
     std::vector<uint8_t> reach(pair.floor->data.size());
     for(int i:layout.reachable)reach[i]=1;
-    result.regional_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs);
+    result.regional_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs,false,&result.binding_cells);
     result.witness_keys=inventoryRegionKeys(layout,pair,model,reach,transition,proofs,true);
   }
   RCLCPP_INFO(logger,"Floor inventory worker complete generation=%lu elapsed_ms=%.2f tasks=%zu complete=%d refinements_reused=%zu",

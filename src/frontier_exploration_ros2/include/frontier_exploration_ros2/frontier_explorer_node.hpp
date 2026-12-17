@@ -173,6 +173,7 @@ private:
   ActiveResidualBook active_residual_;
   RegionObservationTask active_observation_window_;
   std::future<SpatialPlan> active_plan_future_;
+  bool discard_residual_worker_{false};
   std::optional<SpatialPlan> pending_residual_plan_;
   enum class ResidualPhase {Idle,CheckingPath,Navigating,AwaitBaseline,Observing};
   ResidualPhase residual_phase_{ResidualPhase::Idle};
