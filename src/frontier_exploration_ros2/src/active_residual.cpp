@@ -168,26 +168,63 @@ bool observationCoversCandidate(const PairedFloorMap & pair,const SpatialAttempt
 const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTree & live,
  const ResidualPose & body,const ResidualPose & feet,const SpatialAttempt & option,
  const std::vector<ResidualPose> & path,SurfaceSearchConfig config,const VisibilitySensor & sensor,
- const ExplorationBoundaryPolygon & boundary,double margin)
+ const ExplorationBoundaryPolygon & boundary,double margin,ReviewTrace * trace)
 {
+ ReviewTrace local;
+ auto & d=trace?*trace:local;
+ d.current=pair.version.octomap_generation;
+ d.margin=config.clearance_margin;
  if(path.empty() || !option.ingress_review)return "missing_review_route";
  const OccupancyGrid2d grid(pair.floor);
  const auto & stop=option.pose;
  if(!bodyFootprintInsideFloor(grid,stop,config,boundary) ||
     !boundary_return_path(feet,path,boundary,margin))return "boundary";
- const bool projected=!knownFreeBodyFootprint(grid,stop,config,boundary);
+ const bool projected=option.cell<0 || size_t(option.cell)>=pair.floor->data.size() ||
+   grid.getCost(option.cell%grid.getSizeX(),option.cell/grid.getSizeX())!=0 ||
+   !knownFreeBodyFootprint(grid,stop,config,boundary);
  config.continuous_floor_region.clear();
  config.support_reference_height=body.z-feet.z;
  config.require_known_clearance|=projected;
  std::vector<SurfacePathMap> maps;
+ auto failure=[&](const MotionCheck & m,bool stance)->const char * {
+   d.motion=m;
+   const bool start=d.segment==0;
+   switch(m.failure) {
+    case MotionFailure::Timeout:return "timeout";
+    case MotionFailure::Turn:return start?"start_connect_turn":"segment_turn";
+    case MotionFailure::Height:return start?"start_connect_height":"segment_height";
+    case MotionFailure::Support:return stance?"stance_support":start?"start_connect_support":"segment_support";
+    case MotionFailure::Collision:return stance?"stance_collision":start?"start_connect_collision":"segment_collision";
+    default:return stance?"stance_clearance":start?"start_connect_clearance":"segment_clearance";
+   }
+ };
+ // A fresh TF can replace the stale height of a coincident first pose only
+ // on the same measured support. Recheck the entire resulting sweep on both maps.
+ bool refresh=path.size()>1 && std::hypot(feet.x-path.front().x,feet.y-path.front().y)<1e-8 &&
+   std::abs(feet.z-path.front().z)>1e-8;
  try {
   for(const octomap::OcTree * tree:{pair.tree.get(),&live}) {
+   d.map=maps.size();d.phase="start_plane";d.motion.point=feet;
    auto cfg=config;
-   if(!configureSupportPlane(cfg,*tree,body))return "origin_support";
+   if(!configureSupportPlane(cfg,*tree,body))return "start_connect_support";
+   if(refresh) {
+    auto snap=cfg;snap.snap_radius=0;
+    if(auto hard=narrowTransitMargin(cfg))snap.clearance_margin=*hard;
+    SurfaceGraph g(*tree,snap);
+    const auto a=g.snapToSurface(feet),b=g.snapToSurface(path.front());
+    refresh=a && b && std::abs(a->z-b->z)<1e-8 &&
+      std::abs(feet.z-path.front().z)<=tree->getResolution()*.5 &&
+      g.isWalkableSurface(feet) && g.isWalkableSurface(path.front());
+   }
    auto stand=cfg;
    if(projected)stand.infer_flat_support=false;
-   if(!SurfaceGraph(*tree,stand).isWalkableSurface(stop))return "stance";
-   if(option.prefix && !SurfaceGraph(*tree,stand).isWalkableSurface(*option.prefix))return "prefix_stance";
+   SurfaceGraph g(*tree,stand);
+   d.phase="observation_stance";
+   if(!g.isWalkableSurface(stop))return failure(g.inspectMotion(stop,stop),true);
+   d.phase="prefix_stance";
+   if(option.prefix && !g.isWalkableSurface(*option.prefix))
+     return failure(g.inspectMotion(*option.prefix,*option.prefix),true);
+   d.phase="visibility";d.motion.point=stop;
    bool visible=false;
    for(int i:option.visible_cells) {
     budgetCheck(config.search_deadline);
@@ -200,8 +237,17 @@ const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTre
   }
   std::vector<ResidualPose> points{feet};
   points.insert(points.end(),path.begin(),path.end());
+  if(refresh){points[1].z=feet.z;d.refreshed_origin=true;}
   points.push_back(option.destination());
-  if(!verifySurfacePath(maps,points).effective_margin)return "sweep_or_support";
+  d.phase="transit";
+  const auto verified=verifySurfacePath(maps,points);
+  if(!verified.effective_margin) {
+    const auto & rejection=verified.narrow_failure?verified.narrow_failure:verified.nominal_failure;
+    if(!rejection)return "inconsistent_maps";
+    d.map=rejection->map_index;d.segment=int(rejection->segment);d.margin=rejection->margin;
+    return failure(rejection->motion,false);
+  }
+  d.margin=*verified.effective_margin;
  }catch(const SurfaceSearchTimeout &){return "timeout";}
  return nullptr;
 }
@@ -218,8 +264,11 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
    std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)),pair.floor->data};
  for(size_t i=0;i<std::min(excluded.size(),guide.cells.size());++i)
    if(excluded[i])guide.cells[i]=100;
+ out.stage="guide_2d";
  const auto route=mappedObservationRoute(guide,start,view.pose,config.collision_radius+
    std::max(.01,config.narrow_clearance_margin),config.search_deadline,true);
+ budgetCheck(config.search_deadline);
+ out.stage="prefix_cut";
  if(route.size()<3)return {};
  std::vector<double> arc(route.size());
  for(size_t i=1;i<route.size();++i)
@@ -242,7 +291,12 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
    SurfaceGraph graph(*pair.tree,config);
    auto stop=graph.snapToSurface(mid);
    if(!stop || !graph.isWalkableSurface(*stop))continue;
-   auto path=graph.plan(start,*stop);
+   std::vector<ResidualPose> path;
+   try{path=graph.plan(start,*stop);}
+   catch(const SurfaceSearchTimeout &){
+     out.search.merge(graph.diagnostics());out.rejection.sweeps+=graph.rejectedSweeps();
+     out.stage=graph.diagnostics().stage;throw;
+   }
    out.search.merge(graph.diagnostics());out.rejection.sweeps+=graph.rejectedSweeps();
    if(path.empty() || !boundary_return_path(start,path,boundary,margin) ||
       !graph.isWalkableSurface(path.back()) ||
@@ -275,6 +329,11 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
   std::min(feet_z,floor_z)-config.support_probe_depth-config.max_step_height-2*voxel,
   std::max(feet_z,floor_z)+std::max({.8,config.body_height,sensor.z})+config.max_step_height+2*voxel);
  const double padding=config.snap_radius+config.collision_radius+std::abs(config.cylinder_offset)+std::hypot(sensor.x,sensor.y)+grid.map().info.resolution;
+ auto timeout=[&](int cell,Clock::time_point since,size_t reverse,size_t forward) {
+   out.search.note(out.stage);
+   out.deadlines.push_back({out.stage,std::chrono::duration<double,std::milli>(Clock::now()-since).count(),
+     out.search.guide_nodes-reverse,out.search.forward_nodes-forward,cell});
+ };
  const auto & frontier=out.region.frontier;
  if(out.region.region.state=="verified_inaccessible" || out.region.transition)return out;
  sealSpatialDependency(out.evidence,ActiveResidualBook::dependency(out.region.region,grid,padding),pair);
@@ -298,6 +357,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    out.search.start_gap=SurfaceGraph(*pair.tree,config).bodyClearanceAt(origin);
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
+    out.stage="stance_filter";
     budgetCheck(deadline);
     if(cell>=0 && size_t(cell)<terminated.size() && terminated[cell]) {
      out.region.attempts.erase(cell);
@@ -318,6 +378,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     const auto offsets=residualStanceOffsets(offset);
     for(const auto & [dx,dy]:offsets) {
     for(int k=0;k<=config.yaw_bins;++k) {
+     out.stage="stance_filter";
      if(continuation && (dx!=0 || dy!=0 || k!=0))continue;
      budgetCheck(deadline);const int bin=(k+int(attempt-1)*std::max(1,config.yaw_bins/int(std::max(1u,retries))))%config.yaw_bins;
      const double yaw=(k==0 && attempt==1)?preferred:bin*2*M_PI/config.yaw_bins;
@@ -421,6 +482,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      out.region.route_dependency=box;
      out.region.route_height_band=heights;
      const auto route_started=Clock::now();
+     const auto reverse=out.search.guide_nodes,forward=out.search.forward_nodes;
      try {
       const auto search=[&]{
         SurfaceGraph planner(*pair.tree,route_config);
@@ -432,7 +494,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
           auto path=planner.plan(origin,*stance);
           collect();
           return path;
-        }catch(const SurfaceSearchTimeout &){collect();throw;}
+        }catch(const SurfaceSearchTimeout &){collect();out.stage=planner.diagnostics().stage;throw;}
       };
       std::vector<ResidualPose> path;
       option.prefix.reset();option.remaining_arc=std::numeric_limits<double>::infinity();
@@ -466,6 +528,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       option.outcome=SpatialOutcome::Ready;
      }catch(const SurfaceSearchTimeout &){
       out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
+      timeout(cell,route_started,reverse,forward);
       ++out.rejection.route_timeout;
       option.outcome=SpatialOutcome::Timeout;
      }
@@ -566,14 +629,17 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       continue;
      }
      ++tested;
-     try{evaluate(cell,1);}catch(const SurfaceSearchTimeout &){SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
+     try{evaluate(cell,1);}catch(const SurfaceSearchTimeout &){timeout(cell,begin,0,0);SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
     }
     out.region.enumerated=out.region.scan_remaining==0;
     out.region.stance_exhausted=out.region.enumerated && !out.selected &&
       out.region.attempts.empty() && out.region.retry_visited_at==0;
    }
   }
- }catch(const SurfaceSearchTimeout &){out.complete_input=false;}
+ }catch(const SurfaceSearchTimeout &){
+  if(out.deadlines.empty())timeout(continuation?continuation->cell:-1,begin,0,0);
+  out.complete_input=false;
+ }
  if(out.region.route_dependency && out.region.route_height_band) {
   auto & route=*out.region.route_dependency;
   const auto [low,high]=*out.region.route_height_band;

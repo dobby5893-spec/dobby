@@ -589,7 +589,7 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
         std::shared_ptr<const octomap::OcTree> snapshot(tree);
         std::lock_guard<std::mutex> lock(surface_map_mutex_);
         surface_map_ = std::move(snapshot);
-        surface_map_time_s_=rclcpp::Time(msg->header.stamp).seconds();surface_map_source_digest_=octomapDigest(*msg);
+        surface_map_time_s_=rclcpp::Time(msg->header.stamp).seconds();surface_map_source_digest_=octomapDigest(*msg);++surface_map_sequence_;
       });
     callbacks.frontier_validation_worker_running = [this]() {return surface_goal_future_.valid();};
     callbacks.frontier_goal_validation_pending = [this]() {

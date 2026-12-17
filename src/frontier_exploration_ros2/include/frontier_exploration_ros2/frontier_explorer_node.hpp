@@ -307,7 +307,7 @@ private:
   uint64_t surface_goal_epoch_{0};
   std::mutex surface_map_mutex_;
   std::shared_ptr<const octomap::OcTree> surface_map_;
-  double surface_map_time_s_{-1};uint64_t surface_map_source_digest_{0};
+  double surface_map_time_s_{-1};uint64_t surface_map_source_digest_{0},surface_map_sequence_{0};
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr surface_hint_map_;
   go2_surface_3d_planner::SurfaceSearchConfig surface_goal_config_;
   rclcpp::Subscription<octomap_msgs::msg::Octomap>::SharedPtr surface_map_sub_;

@@ -208,7 +208,19 @@ struct SpatialRegion {
   return hidden?"occluded":"no_known_access";
  }
 };
+struct ReviewTrace {
+ uint64_t planned{},current{},live_sequence{};
+ size_t map{};
+ int segment{-1};
+ go2_surface_3d_planner::MotionCheck motion;
+ double margin{};
+ const char * phase{"input"};
+ bool refreshed_origin{};
+};
 struct SpatialPlan {
+ const char * stage{"stance_filter"};
+ struct Timeout {const char * stage;double ms;size_t reverse,forward;int cell;};
+ std::vector<Timeout> deadlines;
  go2_surface_3d_planner::SearchDiagnostics search;
 
  struct Rejections {
@@ -545,7 +557,7 @@ bool observedClosedFence(const PairedFloorMap &,const ResidualRegion &,
 const char * recheckReviewRoute(const PairedFloorMap &,const octomap::OcTree &,
  const ResidualPose &,const ResidualPose &,const SpatialAttempt &,const std::vector<ResidualPose> &,
  go2_surface_3d_planner::SurfaceSearchConfig,const VisibilitySensor &,
- const ExplorationBoundaryPolygon &,double);
+ const ExplorationBoundaryPolygon &,double,ReviewTrace * trace=nullptr);
 SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,

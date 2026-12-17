@@ -66,7 +66,7 @@ struct ActiveResidualNodeTestAccess {
   ASSERT_EQ(spatialVersionFailure(evidence,*pair),nullptr);
   const auto reason=recheckReviewRoute(*pair,*tree,{.5,1.5,.21,0},feet,option,
     {feet,option.pose},n.surface_goal_config_,sensor,{},0);
-  if(obstacle){EXPECT_STREQ(reason,"sweep_or_support");return;}
+  if(obstacle){EXPECT_STREQ(reason,"segment_collision");return;}
   ASSERT_EQ(reason,nullptr);
   n.floor_cleanup_mode_=true;
   n.beginResidualNav2Check(option,id,evidence);

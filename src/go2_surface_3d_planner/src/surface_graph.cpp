@@ -465,7 +465,7 @@ bool SurfaceGraph::known(double x, double y, double z) const
   return tree_.search(x, y, z) != nullptr;
 }
 
-bool SurfaceGraph::hasSupport(const SurfacePoint & point) const
+bool SurfaceGraph::hasSupport(const SurfacePoint & point,MotionCheck * detail) const
 {
   checkSearchBudget();
   const double map_resolution = tree_.getResolution();
@@ -508,6 +508,7 @@ bool SurfaceGraph::hasSupport(const SurfacePoint & point) const
       ++supported_probes;
     }
   }
+  if(detail){detail->center=center_supported;detail->probes=supported_probes;}
   return center_supported && supported_probes >= 3;
 }
 
@@ -755,11 +756,17 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
       }
       continue;
     }
-    const bool support=hasSupport(point);
+    const bool support=hasSupport(point,details->sample<0?details:nullptr);
     ClearanceDetails clearance;
     const double gap=bodyClearance(point,&clearance);
     all_gaps_known=all_gaps_known && clearance.known;
     if(clearance.known)details->minimum_gap=std::min(details->minimum_gap,gap);
+    if(details->sample<0 && (!support || !(gap>=config_.clearance_margin-1e-9))) {
+      details->sample=i;details->point=point;details->gap=gap;
+      details->first_failure=!support?MotionFailure::Support:
+        clearance.body_collision?MotionFailure::Collision:
+        !clearance.known?MotionFailure::UnknownClearance:MotionFailure::Clearance;
+    }
     // Continue the diagnostic sweep of the rejected segment to measure its
     // minimum gap and find any hard failure hidden after a clearance failure.
     if(!support)details->failure=MotionFailure::Support;
@@ -997,6 +1004,7 @@ std::vector<SurfaceGraph::Key> SurfaceGraph::neighbors(
 
 void SearchDiagnostics::merge(const SearchDiagnostics & o)
 {
+  stage=o.stage;
   if(o.first)note(o.first,o.sample);
   if(std::isnan(start_gap))start_gap=o.start_gap;
   passes+=o.passes;start_snap+=o.start_snap;goal_snap+=o.goal_snap;
@@ -1038,7 +1046,7 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
       diagnostics_.merge(d);
       return path;
     }catch(const SurfaceSearchTimeout &){
-      ++d.timeouts;d.note("timeout");diagnostics_.merge(d);throw;
+      ++d.timeouts;d.note(d.stage);diagnostics_.merge(d);throw;
     }
   };
   if(!hard)return run(config_);
@@ -1153,6 +1161,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   };
   using Clock=std::chrono::steady_clock;
   const auto began=Clock::now();
+  diagnostics_.stage="reverse_guide";
   const auto guide_until=config_.search_deadline==Clock::time_point::max()?
     config_.search_deadline:began+(config_.search_deadline-began)*2/5;
   Key distance_start=start;distance_start.yaw=0;
@@ -1205,6 +1214,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   }
   if(!incomplete && distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
 
+  diagnostics_.stage="forward_expand";
   struct QueueEntry
   {
     double f{0.0};

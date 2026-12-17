@@ -739,6 +739,9 @@ TEST(SurfaceGraph, NarrowTransitDoesNotOverrideLiveCollisionSupportOrTimeout)
   EXPECT_EQ(collision.narrow_failure->map_index,1U);
   EXPECT_EQ(collision.narrow_failure->segment,1U);
   EXPECT_EQ(collision.narrow_failure->motion.failure,MotionFailure::Collision);
+  EXPECT_GE(collision.narrow_failure->motion.sample,0);
+  EXPECT_GT(collision.narrow_failure->motion.point.x,.5);
+  EXPECT_TRUE(collision.narrow_failure->motion.center);
 
   auto unsupported=paired;
   for(double x=.6;x<1.;x+=.05)for(double y=-.3;y<.35;y+=.05) {
@@ -749,6 +752,9 @@ TEST(SurfaceGraph, NarrowTransitDoesNotOverrideLiveCollisionSupportOrTimeout)
   EXPECT_FALSE(support.effective_margin);
   ASSERT_TRUE(support.narrow_failure);
   EXPECT_EQ(support.narrow_failure->motion.failure,MotionFailure::Support);
+  EXPECT_EQ(support.narrow_failure->motion.first_failure,MotionFailure::Support);
+  EXPECT_GE(support.narrow_failure->motion.sample,0);
+  EXPECT_FALSE(support.narrow_failure->motion.center && support.narrow_failure->motion.probes>=3);
 
   cfg.search_deadline=std::chrono::steady_clock::now()-std::chrono::seconds(1);
   auto expired=verifySurfacePath({{&paired,cfg}},route);

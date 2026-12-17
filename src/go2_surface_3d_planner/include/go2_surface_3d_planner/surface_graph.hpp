@@ -111,6 +111,7 @@ struct SearchDiagnostics {
     clearance{}, unknown{}, timeouts{}, guide{}, no_path{};
   size_t failed_narrow_from_start{};
   size_t enlargements{}, guide_nodes{}, guide_reached{}, guide_limited{}, forward_nodes{};
+  const char * stage{"surface_snap"};
   const char * first{nullptr};
   int sample{-1};
   double start_gap{std::numeric_limits<double>::quiet_NaN()};
@@ -125,6 +126,12 @@ struct MotionCheck {
   MotionFailure failure{MotionFailure::None};
   double minimum_gap{std::numeric_limits<double>::infinity()};
   bool complete_gap{false};
+  // Keep the first sample independently of the strongest rejection on the edge.
+  int sample{-1}, probes{-1};
+  bool center{};
+  SurfacePoint point{};
+  double gap{std::numeric_limits<double>::quiet_NaN()};
+  MotionFailure first_failure{MotionFailure::None};
 };
 
 struct SurfacePathMap {
@@ -224,7 +231,7 @@ private:
   SurfacePoint keyToPoint(const Key & key) const;
   bool occupied(double x, double y, double z) const;
   bool known(double x, double y, double z) const;
-  bool hasSupport(const SurfacePoint & point) const;
+  bool hasSupport(const SurfacePoint & point, MotionCheck * detail=nullptr) const;
   bool hasSurface(const SurfacePoint & point) const;
   bool hasPrimarySurface(const SurfacePoint & point) const;
   double supportHeightAt(const SurfacePoint & point) const;

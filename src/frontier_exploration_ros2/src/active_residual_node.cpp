@@ -570,11 +570,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
     now-residual_phase_started_>=params_.floor_cleanup_budget_s){finishResidualAttempt(SpatialOutcome::Timeout);return;}
 
  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
- double live_stamp;
+ double live_stamp;uint64_t live_sequence,live_digest;
  nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint,transition;
  {
   std::lock_guard<std::mutex> lock(surface_map_mutex_);
   pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;transition=transition_mask_;live_stamp=surface_map_time_s_;
+  live_sequence=surface_map_sequence_;live_digest=surface_map_source_digest_;
  }
  if(!pair || !hint || floorDigest(*hint)!=pair->version.floor_digest ||
     now-rclcpp::Time(pair->floor->header.stamp).seconds()>1.5 || now-rclcpp::Time(pair->floor->header.stamp).seconds()<-.1) {
@@ -983,6 +984,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
     pair->version.octomap_generation,result.evidence.start_x,result.evidence.start_y,
     int(bool(result.selected)),result.rejection.no_path,result.rejection.route_timeout,
     result.search.summary().c_str());
+  for(const auto & t:result.deadlines)
+   RCLCPP_INFO(get_logger(),"Residual timeout review=%d region=%lu cell=%d source=%lu current=%lu live_seq=%lu stage=%s ms=%.3f reverse=%zu forward=%zu",
+     review_worker,result.region.region.id,t.cell,result.evidence.version.octomap_generation,
+     pair->version.octomap_generation,live_sequence,t.stage,t.ms,t.reverse,t.forward);
   if(result.epoch==random_epoch_) {
     if(result.selected)nominal_probe_.failed_at=-1;
     else if(result.search.failed_narrow_from_start)
@@ -1030,6 +1035,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
    }
    if(!reason && result.selected) {
      const auto & option=*result.selected;
+     ReviewTrace trace;
+     trace.planned=result.evidence.version.octomap_generation;
+     trace.current=pair->version.octomap_generation;trace.live_sequence=live_sequence;
+     const auto started=std::chrono::steady_clock::now();
      if(!live || live_stamp<0 || now-live_stamp>3. || now-live_stamp<-.1)reason="live_age";
      else if(core_->goal_in_progress || std::hypot(start.first-result.evidence.start_x,
               start.second-result.evidence.start_y)>.3)reason="origin_changed";
@@ -1051,12 +1060,16 @@ void FrontierExplorerNode::serviceActiveResidual() {
          reason=recheckReviewRoute(*pair,*live,
            {start.first,start.second,pose->position.z,residualYaw(pose->orientation)},
            {f.x,f.y,f.z,residualYaw(feet.transform.rotation)},option,result.selected_path,
-           cfg,sensor,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+           cfg,sensor,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,&trace);
        }
      } catch(const tf2::TransformException &){reason="tf_unavailable";}
-     RCLCPP_INFO(get_logger(),"Review recheck id=%d source=%lu current=%lu result=%s",
-       review_worker,result.evidence.version.octomap_generation,pair->version.octomap_generation,
-       reason?reason:"accepted");
+     const auto & m=trace.motion;
+     RCLCPP_INFO(get_logger(),"Review recheck id=%d source=%lu current=%lu result=%s live_seq=%lu live_digest=%lu live_stamp=%.6f phase=%s map=%zu segment=%d sample=%d xyz=(%.5f,%.5f,%.5f) first_sample=%s gap=%.6f min_gap=%.6f margin=%.3f probes=%d center=%d refreshed_origin=%d ms=%.2f",
+       review_worker,trace.planned,trace.current,reason?reason:"accepted",trace.live_sequence,
+       live_digest,live_stamp,trace.phase,trace.map,trace.segment,m.sample,m.point.x,m.point.y,m.point.z,
+       go2_surface_3d_planner::motionFailureName(m.first_failure),m.gap,m.minimum_gap,trace.margin,
+       m.probes,int(m.center),int(trace.refreshed_origin),
+       std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
    }
    if(reason) {
      releaseResidualCommitment(reason);

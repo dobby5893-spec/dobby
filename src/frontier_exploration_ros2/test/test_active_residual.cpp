@@ -644,3 +644,41 @@ TEST(ActiveResidual, LongWallAdvancesByVerifiedTransitWithoutObservingEarly) {
  }
  FAIL()<<"no final observation";
 }
+
+TEST(ActiveResidual, ReviewFailureIdentifiesMapEdgeProbeAndClearance) {
+ auto p=scene();p->version.octomap_generation=42;
+ SpatialAttempt v;v.pose={2.45,1.55,0,0};v.cell=774;v.ingress_review=1;v.visible_cells={784};
+ const ResidualPose feet{.55,1.55,0,0},start{1.25,1.55,0,0};
+ SurfaceSearchConfig c;c.infer_flat_support=false;c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+ auto check=[&](double x,bool hole,const char * reason,int segment) {
+   octomap::OcTree live(*p->tree);
+   if(hole) {
+    for(double xx=x-.2;xx<=x+.2;xx+=.05)for(double y=1.2;y<1.9;y+=.05)
+     live.setNodeValue(octomap::point3d(xx,y,-.05),-2.f);
+   }else live.setNodeValue(octomap::point3d(x,1.55,.35),3.f);
+   live.updateInnerOccupancy();
+   ReviewTrace trace;trace.planned=41;
+   auto failure=recheckReviewRoute(*p,live,{.55,1.55,.21,0},feet,v,{start,v.pose},c,sensor(),{},0,&trace);
+   EXPECT_STREQ(failure,reason);
+   EXPECT_EQ(trace.planned,41u);EXPECT_EQ(trace.current,42u);EXPECT_EQ(trace.map,1u);
+   EXPECT_EQ(trace.segment,segment);EXPECT_GE(trace.motion.sample,0);
+   EXPECT_NEAR(trace.motion.point.y,1.55,1e-6);
+   if(hole)EXPECT_FALSE(trace.motion.center && trace.motion.probes>=3);
+ };
+ check(.95,false,"start_connect_collision",0);
+ check(1.85,false,"segment_collision",1);
+ check(1.85,true,"segment_support",1);
+ check(2.45,false,"stance_collision",-1);
+}
+TEST(ActiveResidual, ExpiredSearchAlwaysHasAnAttributedStage) {
+ auto p=scene();auto r=region(*p);SurfaceSearchConfig c;
+ auto result=planSpatialRegion(*p,r,{.5,1.5,.21,0},c,sensor(),{},0,0,4,4,1);
+ ASSERT_FALSE(result.deadlines.empty());
+ EXPECT_STREQ(result.deadlines.front().stage,"stance_filter");
+ EXPECT_NE(result.search.first,nullptr);
+ c.search_deadline=Clock::now();
+ SurfaceGraph planner(*p->tree,c);
+ EXPECT_THROW(planner.plan({.55,1.55,0,0},{2.,1.55,0,0}),SurfaceSearchTimeout);
+ EXPECT_STREQ(planner.diagnostics().stage,"surface_snap");
+ EXPECT_NE(planner.diagnostics().first,nullptr);
+}
