@@ -435,7 +435,7 @@ struct ActiveResidualNodeTestAccess {
    EXPECT_EQ(n.review_batches_[2]+n.review_batches_[3],0u);
    EXPECT_TRUE(n.floor_termination_.reviews().at(1).observed.empty());
    n.residual_option_=v;
-   if(leg==2)ASSERT_TRUE(v.prefix);
+   if(leg==2){ASSERT_TRUE(v.prefix);}
    if(obstacle) {
     auto blocked=std::make_shared<octomap::OcTree>(*pair->tree);
     const auto & stop=v.destination();
@@ -445,7 +445,21 @@ struct ActiveResidualNodeTestAccess {
     const char * reason=recheckReviewRoute(*pair,*blocked,{.55,1.55,.21,0},{.55,1.55,0,0},
       v,result.selected_path,n.surface_goal_config_,sensor,{},0);
     ASSERT_NE(reason,nullptr);
-    n.finishResidualAttempt(SpatialOutcome::StaleMap,reason);
+    // Two replans then one same-region alternative. No speculative visit.
+    n.residual_phase_=FrontierExplorerNode::ResidualPhase::CheckingPath;
+    n.finishResidualAttempt(SpatialOutcome::StaleMap,"route_swept_volume_changed");
+    ASSERT_TRUE(n.residual_commitment_);
+    EXPECT_EQ(n.residual_commitment_->replans,1u);
+    ASSERT_TRUE(n.retryResidualLeg(1,1,"continuation_timeout",2));
+    ASSERT_TRUE(n.retryResidualLeg(1,1,"view_unavailable",3));
+    ASSERT_TRUE(n.residual_commitment_->alternate);
+    SpatialRegion retry=result.region;n.resumeResidualPrefix(retry);
+    std::vector<uint8_t> blocked_cells(f->data.size(),1);
+    auto none=planSpatialRegion(*pair,retry,{.55,1.55,.21,0},n.surface_goal_config_,sensor,
+      {},0.,2.,4,1,1,{},0.,{},blocked_cells,blocked.get());
+    EXPECT_FALSE(none.selected);
+    EXPECT_FALSE(n.retryResidualLeg(1,1,"view_unavailable",4));
+    n.releaseResidualCommitment("view_unavailable");
     EXPECT_FALSE(n.residual_commitment_);
     EXPECT_FALSE(n.preferIngressReview(true));
     EXPECT_FALSE(n.serviceIngressReview(pair,pair->tree,body));
@@ -533,7 +547,7 @@ TEST_F(ActiveResidualNode, OrdinaryPrefixPreemptsReviewUntilLimitWithoutCoverage
 TEST_F(ActiveResidualNode, CommitmentKeepsReviewAheadOfUnstartedAndOrdinaryTasks) {
  A::commitment(*n,false);
 }
-TEST_F(ActiveResidualNode, CommitmentReleasesOnNewObstacleAndRotates) {
+TEST_F(ActiveResidualNode, CommitmentReleasesAfterBoundedObstructionAndRotates) {
  A::commitment(*n,true);
 }
 TEST_F(ActiveResidualNode, ReviewDispatchRechecksCurrentRouteAfterPeripheralFlip) {

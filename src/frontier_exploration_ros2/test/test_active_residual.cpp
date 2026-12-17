@@ -2,6 +2,7 @@
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/msg/floor_map_snapshot.hpp"
 #include "frontier_exploration_ros2/floor_completion_v5.hpp"
+#include "frontier_exploration_ros2/floor_termination.hpp"
 #include <future>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -681,4 +682,43 @@ TEST(ActiveResidual, ExpiredSearchAlwaysHasAnAttributedStage) {
  EXPECT_THROW(planner.plan({.55,1.55,0,0},{2.,1.55,0,0}),SurfaceSearchTimeout);
  EXPECT_STREQ(planner.diagnostics().stage,"surface_snap");
  EXPECT_NE(planner.diagnostics().first,nullptr);
+}
+
+TEST(ActiveResidual, CommittedReplanDetoursAndReselectsOnLiveMapWithoutPrematureCoverage) {
+ for(bool block_view:{false,true}) {
+  auto p=scene();
+  SpatialAttempt view;view.cell=776;view.pose={2.65,1.55,0,0};view.retries=1;
+  view.ingress_review=7;view.visible_cells={784};view.remaining_arc=1.45;
+  ResidualPose feet{1.25,1.55,0,0},body{1.25,1.55,.21,0};
+  ResidualCommitment c{9,view,3,0};
+  SurfaceSearchConfig cfg;cfg.infer_flat_support=true;cfg.support_reference_height=.21;
+  auto live=std::make_shared<octomap::OcTree>(*p->tree);
+  live->setNodeValue(octomap::point3d(block_view?2.65:1.95,1.55,.35),3.f);
+  live->updateInnerOccupancy();
+  ASSERT_NE(recheckReviewRoute(*p,*live,body,feet,view,{feet,view.pose},cfg,sensor(),{},0),nullptr);
+  ProvisionalIngress proof;proof.entrances={784};
+  SpatialPlan result;
+  while(c.retry()) {
+   SpatialRegion r;r.region.id=9;r.ingress_review=7;r.frontier={784};r.region.cells={785};
+   r.continuation=std::make_shared<SpatialAttempt>(view);r.alternate=c.alternate;
+   result=planSpatialRegion(*p,r,body,cfg,sensor(),{},0,5.,4,1,1,{},0.,
+     {{2.05,.85,0,0}},{},live.get());
+   EXPECT_TRUE(proof.observed.empty());
+   if(result.selected)break;
+   ASSERT_TRUE(block_view);
+  }
+  ASSERT_TRUE(result.selected);
+  const auto & selected=*result.selected;
+  EXPECT_EQ(c.alternate,block_view);
+  EXPECT_EQ(selected.cell!=view.cell,block_view);
+  EXPECT_TRUE(c.matches(result.region.region.id,selected.ingress_review));
+  EXPECT_EQ(c.reject(selected),nullptr);
+  ASSERT_FALSE(selected.prefix);
+  ASSERT_EQ(recheckReviewRoute(*p,*live,body,feet,selected,result.selected_path,cfg,sensor(),{},0),nullptr);
+  ASSERT_FALSE(result.selected_path.empty());
+  auto last=result.selected_path.back();
+  EXPECT_LT(std::hypot(last.x-selected.pose.x,last.y-selected.pose.y),1e-5);
+  ASSERT_TRUE(ingressReviewRay(*live,selected.pose,OccupancyGrid2d(p->floor),784,sensor(),cfg));
+  proof.recordScan({784});EXPECT_TRUE(proof.covered());
+ }
 }

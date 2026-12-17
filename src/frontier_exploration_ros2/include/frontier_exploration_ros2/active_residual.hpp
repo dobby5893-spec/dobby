@@ -115,13 +115,25 @@ struct ResidualCommitment {
  SpatialAttempt view;
  unsigned reached{};
  double arrived_at{};
+ unsigned replans{};
+ bool alternate{};
+ // The retry allowance belongs to the current leg. Only a measured
+ // prefix arrival can start another leg with a fresh allowance.
+ bool retry() {
+  if(alternate)return false;
+  if(replans<2)++replans;
+  else alternate=true;
+  return true;
+ }
  bool matches(uint64_t id,int review)const {
   return region==id && view.ingress_review==review;
  }
  const char * reject(const SpatialAttempt & next)const {
-  if(next.cell!=view.cell || next.ingress_review!=view.ingress_review ||
+  if(next.ingress_review!=view.ingress_review)return "review_changed";
+  if(alternate && next.cell==view.cell)return "same_failed_view";
+  if(!alternate && (next.cell!=view.cell ||
      std::hypot(next.pose.x-view.pose.x,next.pose.y-view.pose.y)>1e-5 ||
-     std::abs(std::remainder(next.pose.yaw-view.pose.yaw,2*M_PI))>1e-5)
+     std::abs(std::remainder(next.pose.yaw-view.pose.yaw,2*M_PI))>1e-5))
     return "view_changed";
   if(next.prefix && (!std::isfinite(next.remaining_arc) ||
      next.remaining_arc+minimum_progress>=view.remaining_arc))return "arc_not_decreasing";
@@ -131,6 +143,7 @@ struct ResidualCommitment {
 struct SpatialRegion {
  // Only present in the worker copy. Consume before updating the region book.
  std::shared_ptr<const SpatialAttempt> continuation;
+ bool alternate{};
  ResidualRegion region;std::vector<int> frontier;
  std::vector<ResidualRegion> verified_partitions;
  bool checked_partitions{false};
@@ -562,5 +575,6 @@ SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,
  const std::vector<SpatialAttempt> & recent={},double visit_cooldown=0.,
- const std::vector<ResidualPose> & safe_history={},const std::vector<uint8_t> & terminated={});
+ const std::vector<ResidualPose> & safe_history={},const std::vector<uint8_t> & terminated={},
+ const octomap::OcTree * planning_tree=nullptr);
 } // namespace frontier_exploration_ros2

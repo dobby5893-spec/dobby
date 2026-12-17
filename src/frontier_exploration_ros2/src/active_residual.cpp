@@ -254,7 +254,7 @@ const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTre
 
 // The 2-D guide only proposes intermediate goals. Check each leg in 3-D,
 // including the nominal standstill margin. Never count transit as coverage.
-static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
+static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,const octomap::OcTree & tree,
  const OccupancyGrid2d & grid,const ResidualPose & start,SpatialAttempt & view,
  SurfaceSearchConfig config,const ExplorationBoundaryPolygon & boundary,double margin,
  const std::vector<uint8_t> & excluded,double prior,SpatialPlan & out) {
@@ -279,7 +279,7 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
  auto departure=config;
  if(config.narrow_clearance_margin>0)
    departure.clearance_margin=std::max(.01,config.narrow_clearance_margin);
- if(!SurfaceGraph(*pair.tree,departure).isWalkableSurface(start))return {};
+ if(!SurfaceGraph(tree,departure).isWalkableSurface(start))return {};
  for(size_t i:mappedAdvanceTargets(route,guide,start,config.collision_radius,1.)) {
    const auto & a=route[i-1];const auto & b=route[std::min(i+1,route.size()-1)];
    ResidualPose mid{route[i].x,route[i].y,start.z,std::atan2(b.y-a.y,b.x-a.x)};
@@ -288,7 +288,7 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
       !is_inside_exploration_boundary({mid.x,mid.y},boundary,margin) ||
       !knownFreeBodyFootprint(grid,mid,config,boundary))continue;
    budgetCheck(config.search_deadline);
-   SurfaceGraph graph(*pair.tree,config);
+   SurfaceGraph graph(tree,config);
    auto stop=graph.snapToSurface(mid);
    if(!stop || !graph.isWalkableSurface(*stop))continue;
    std::vector<ResidualPose> path;
@@ -313,11 +313,23 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,
 SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,const ResidualPose & body,
  SurfaceSearchConfig config,VisibilitySensor sensor,const ExplorationBoundaryPolygon & boundary,double margin,
  double budget,unsigned batch,unsigned retries,uint64_t epoch,const std::vector<SpatialAttempt> & recent,double visit_cooldown,
- const std::vector<ResidualPose> & safe_history,const std::vector<uint8_t> & terminated) {
+ const std::vector<ResidualPose> & safe_history,const std::vector<uint8_t> & terminated,
+ const octomap::OcTree * planning_tree) {
+ // Map-version evidence always belongs to the paired snapshot. Retry geometry
+ // can be newer, so every positive result still needs the two-map dispatch gate.
+ const auto & tree=planning_tree?*planning_tree:*pair.tree;
  config.continuous_floor_region.clear();
  SpatialPlan out;out.region=std::move(region);out.region.retry_limit=retries;out.epoch=epoch;out.region.route_origin=std::make_pair(body.x,body.y);
- const auto continuation=std::move(out.region.continuation);
- out.continuing=bool(continuation);
+ const auto committed=std::move(out.region.continuation);
+ const bool alternate=committed && out.region.alternate;
+ out.region.alternate=false;
+ const auto continuation=alternate?nullptr:committed;
+ out.continuing=bool(committed);
+ if(alternate) {
+  out.region.enumerated=false;out.region.stance_exhausted=false;
+  out.region.cursor=0;out.region.scan_remaining=-1;out.region.order.reset();
+  out.region.attempts.erase(committed->cell);
+ }
  out.region.evaluated_origins.insert({int64_t(std::floor(body.x/.35)),int64_t(std::floor(body.y/.35))});
  const auto begin=Clock::now();const auto deadline=begin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(budget));
  config.search_deadline=deadline;OccupancyGrid2d grid(*pair.floor);const int width=grid.getSizeX();
@@ -348,17 +360,18 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
  auto region_box=ActiveResidualBook::dependency(entrances,grid,0.);
  region_box.min_x+=4.;region_box.min_y+=4.;region_box.max_x-=4.;region_box.max_y-=4.;
  try {
-  if(!configureSupportPlane(config,*pair.tree,body)) {
+  if(!configureSupportPlane(config,tree,body)) {
    out.search.note("origin_plane",0);++out.rejection.origin_support;
    out.region.rejected.push_back({-1,SpatialOutcome::SupportUnverified});out.region.enumerated=true;out.complete_input=false;
    for(auto & a:out.region.attempts)if(a.second.outcome==SpatialOutcome::Ready || a.second.outcome==SpatialOutcome::Timeout)a.second.outcome=SpatialOutcome::SupportUnverified;
   } else {
    const ResidualPose origin{body.x,body.y,body.z-config.support_reference_height,body.yaw};
-   out.search.start_gap=SurfaceGraph(*pair.tree,config).bodyClearanceAt(origin);
+   out.search.start_gap=SurfaceGraph(tree,config).bodyClearanceAt(origin);
    unsigned tested=0;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
     out.stage="stance_filter";
     budgetCheck(deadline);
+    if(alternate && cell==committed->cell)return false;
     if(cell>=0 && size_t(cell)<terminated.size() && terminated[cell]) {
      out.region.attempts.erase(cell);
      return false;
@@ -392,7 +405,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       stance_config.require_known_clearance=true;
      }
      const auto stance_started=Clock::now();
-     SurfaceGraph graph(*pair.tree,stance_config);
+     SurfaceGraph graph(tree,stance_config);
      auto stance=graph.snapToSurface(option.pose);
      out.stance_ms+=std::chrono::duration<double,std::milli>(Clock::now()-stance_started).count();
      if(!stance) {
@@ -417,17 +430,17 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       budgetCheck(deadline);
       const auto [x,y]=grid.mapToWorld(i%width,i/width);
       if(option.ingress_review) {
-       if(ingressReviewRay(*pair.tree,*stance,grid,i,sensor,config))option.visible_cells.push_back(i);
+       if(ingressReviewRay(tree,*stance,grid,i,sensor,config))option.visible_cells.push_back(i);
        continue;
       }
       bool target_visible=false;
       for(double h:{-.10,-.025,.02,.10,.20,.40,.60,.80}) {
-       const auto ray=traceObservationRay(*pair.tree,*stance,{float(x),float(y),float(floor+h)},sensor);
+       const auto ray=traceObservationRay(tree,*stance,{float(x),float(y),float(floor+h)},sensor);
        if(ray.opportunity==RayOpportunity::OutsideFov)continue;
        in_fov=true;
        if(ray.opportunity==RayOpportunity::Blocked)hidden=true;
        else if(ray.first_unknown) {
-        const auto first=pair.tree->keyToCoord(*ray.first_unknown);
+        const auto first=tree.keyToCoord(*ray.first_unknown);
         int ix,iy;
         if(grid.worldToMapNoThrow(first.x(),first.y(),ix,iy) && ix==i%width && iy==i/width) {
          potential.insert(voxelIdentity(*ray.first_unknown));target_visible=true;
@@ -485,7 +498,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      const auto reverse=out.search.guide_nodes,forward=out.search.forward_nodes;
      try {
       const auto search=[&]{
-        SurfaceGraph planner(*pair.tree,route_config);
+        SurfaceGraph planner(tree,route_config);
         auto collect=[&]{
           out.rejection.sweeps+=planner.rejectedSweeps();
           out.search.merge(planner.diagnostics());
@@ -498,14 +511,14 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       };
       std::vector<ResidualPose> path;
       option.prefix.reset();option.remaining_arc=std::numeric_limits<double>::infinity();
-      const double prior=continuation?continuation->remaining_arc:option.remaining_arc;
+      const double prior=committed?committed->remaining_arc:option.remaining_arc;
       if(std::hypot(origin.x-stance->x,origin.y-stance->y)>1.5 || std::isfinite(prior))
-        path=residualPrefix(pair,grid,origin,option,route_config,boundary,margin,terminated,prior,out);
+        path=residualPrefix(pair,tree,grid,origin,option,route_config,boundary,margin,terminated,prior,out);
       if(path.empty())path=search();
       // Preserve v4's existing coarse-to-fine route verification, including
       // its full body/swept-motion checks and the same bounded route deadline.
-      if(path.empty() && route_config.xy_resolution>pair.tree->getResolution()*.5) {
-       route_config.xy_resolution=pair.tree->getResolution()*.5;
+      if(path.empty() && route_config.xy_resolution>tree.getResolution()*.5) {
+       route_config.xy_resolution=tree.getResolution()*.5;
        path=search();
       }
       out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
@@ -594,8 +607,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
        const int angle=std::min(7,int((std::atan2(y-mid_y,x-mid_x)+M_PI)*4/M_PI));
        double rank=std::abs(distance-.8)+.05*std::hypot(x-mid_x,y-mid_y);
        for(double z=floor_z-config.support_probe_depth;z<=floor_z+config.max_step_height;z+=voxel) {
-        const auto * node=pair.tree->search(x,y,z);
-        if(node && pair.tree->isNodeOccupied(node)){rank-=.4;break;}
+        const auto * node=tree.search(x,y,z);
+        if(node && tree.isNodeOccupied(node)){rank-=.4;break;}
        }
        if(safe_cells.count(cell))rank=-1.;
        sectors[angle].emplace_back(rank,cell);
@@ -614,8 +627,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
     while(out.region.scan_remaining>0) {
      // Yield after expensive route checks. Amortize cheap rejections without delaying a
      // selected goal. Review jobs retain their explicit sample budget.
-     if(tested && (Clock::now()>=slice || out.route_ms>0.) && !out.selected)break;
-     if(tested>=batch && out.selected)break;
+     if(!alternate && tested && (Clock::now()>=slice || out.route_ms>0.) && !out.selected)break;
+     if((alternate && (out.selected || tested>=batch*8)) || (tested>=batch && out.selected))break;
      budgetCheck(deadline);const int cell=order[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
      auto xy=grid.mapToWorld(cell%width,cell/width);
