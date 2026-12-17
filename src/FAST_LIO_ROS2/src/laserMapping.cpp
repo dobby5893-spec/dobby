@@ -34,6 +34,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 #include <omp.h>
 #include <memory>
+#include "async_display.hpp"
 #include "bounded_voxel_map.hpp"
 #include <mutex>
 #include <math.h>
@@ -73,6 +74,7 @@
 /*** Time Log Variables ***/
 double kdtree_incremental_time = 0.0, kdtree_search_time = 0.0, kdtree_delete_time = 0.0;
 mapping_runtime::TimingRing timing;
+mapping_runtime::DisplayTiming display_stats;
 mapping_runtime::Health health;
 rclcpp::Clock warning_clock(RCL_STEADY_TIME);
 double current_preprocess=0;
@@ -173,12 +175,17 @@ class HealthReporter {
             RCLCPP_INFO(rclcpp::get_logger("laser_mapping"),
                 "lio_health wall_ms=%ld age_ms=%ld stage=%s stage_ms=%ld callbacks=%lu/%lu "
                 "lidar=%zu[%.6f,%.6f] imu=%zu[%.6f,%.6f] end=%.6f imu_gap=%.6f "
-                "empty_lidar=%lu empty_imu=%lu imu_lag=%lu synced=%lu odom=%lu resets=%lu",
+                "empty_lidar=%lu empty_imu=%lu imu_lag=%lu synced=%lu odom=%lu resets=%lu "
+                "registration_us=%ld display=%s voxel_us=%ld snapshot_us=%ld convert_us=%ld publish_us=%ld "
+                "display_frames=%lu coalesced=%lu display_errors=%lu",
                 long(now),long(age),health.stage.load(),long(now-health.since.load()),
                 health.lidar.load(),health.imu.load(),health.nl.load(),health.l0.load(),health.l1.load(),
                 health.ni.load(),health.i0.load(),health.i1.load(),health.end.load(),
                 health.i1.load()-health.end.load(),health.empty_lidar.load(),health.empty_imu.load(),
-                health.lag.load(),health.sync.load(),health.odom.load(),health.reset.load());
+                health.lag.load(),health.sync.load(),health.odom.load(),health.reset.load(),
+                display_stats.registration.load(),display_stats.stage.load(),display_stats.voxel.load(),
+                display_stats.snapshot.load(),display_stats.convert.load(),display_stats.publish.load(),
+                display_stats.completed.load(),display_stats.coalesced.load(),display_stats.errors.load());
         }
     }
 public:
@@ -512,10 +519,7 @@ void map_incremental()
     kdtree_incremental_time = omp_get_wtime() - st_time;
 }
 
-PointCloudXYZI::Ptr pcl_wait_pub(new PointCloudXYZI());
-std::unique_ptr<fastlio::BoundedVoxelMap<PointType>> display_map;
 std::size_t max_path_poses=5000;
-double display_map_stamp=-1.0;
 PointCloudXYZI::Ptr pcl_wait_save(new PointCloudXYZI());
 void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull)
 {
@@ -609,29 +613,48 @@ void publish_effect_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Shar
     pubLaserCloudEffect->publish(laserCloudFullRes3);
 }
 
-void publish_map(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher, bool publish_enabled)
-{
-    if (!display_map || lidar_end_time <= display_map_stamp || feats_down_body->empty()) return;
-    const auto & scan = dense_pub_en ? *feats_undistort : *feats_down_body;
-    for (const auto & point : scan.points) {
-        PointType world;
-        RGBpointBodyToWorld(&point, &world);
-        display_map->add(world);
-    }
-    display_map_stamp=lidar_end_time;
-    display_map->snapshot(*pcl_wait_pub);
-    if (!publish_enabled) return;
-    sensor_msgs::msg::PointCloud2 message;
-    pcl::toROSMsg(*pcl_wait_pub,message);
-    message.header.stamp=get_ros_time(lidar_end_time);
-    message.header.frame_id="camera_init";
-    publisher->publish(message);
-}
+struct DisplayFrame {
+    PointCloudXYZI cloud;
+    Eigen::Matrix3d rotation;
+    Eigen::Vector3d translation;
+    builtin_interfaces::msg::Time stamp;
+};
+using Display=mapping_runtime::AsyncDisplay<DisplayFrame,PointCloudXYZI>;
+using DisplayPublisher=rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr;
 
-void save_to_pcd()
+static void renderMap(const DisplayFrame & frame,Display & worker,
+                      fastlio::BoundedVoxelMap<PointType> & voxels,const DisplayPublisher & publisher)
 {
-    pcl::PCDWriter pcd_writer;
-    pcd_writer.writeBinary(map_file_path, *pcl_wait_pub);
+    using Clock=mapping_runtime::DisplayTiming::Clock;
+    auto & stats=display_stats;
+    stats.stage="voxel";
+    auto t=Clock::now();
+    for(const auto & p:frame.cloud.points) {
+        if(worker.stopping())return;
+        const Eigen::Vector3d v=frame.rotation*Eigen::Vector3d(p.x,p.y,p.z)+frame.translation;
+        PointType point{};
+        point.x=v.x();point.y=v.y();point.z=v.z();point.intensity=p.intensity;
+        voxels.add(point);
+    }
+    stats.voxel=stats.elapsed(t);
+    stats.stage="snapshot";t=Clock::now();
+    auto cloud=std::make_shared<PointCloudXYZI>();
+    voxels.snapshot(*cloud);
+    worker.complete(cloud);
+    stats.snapshot=stats.elapsed(t);
+    if(publisher && !worker.stopping() && rclcpp::ok()) {
+        stats.stage="convert";t=Clock::now();
+        sensor_msgs::msg::PointCloud2 message;
+        pcl::toROSMsg(*cloud,message);
+        message.header.stamp=frame.stamp;
+        message.header.frame_id="camera_init";
+        stats.convert=stats.elapsed(t);
+        if(worker.stopping() || !rclcpp::ok())return;
+        stats.stage="publish";t=Clock::now();
+        publisher->publish(message);
+        stats.publish=stats.elapsed(t);
+    }
+    ++stats.completed;
 }
 
 template<typename T>
@@ -868,7 +891,6 @@ public:
         const auto max_points=this->get_parameter("publish.map_max_points").as_int();
         const auto path_limit=this->get_parameter("publish.path_max_poses").as_int();
         if(max_points<=0 || path_limit<=0) throw std::invalid_argument("Map and path limits must be positive");
-        display_map=std::make_unique<fastlio::BoundedVoxelMap<PointType>>(voxel_size,max_points);
         max_path_poses=static_cast<std::size_t>(path_limit);
         this->get_parameter_or<bool>("publish.path_en", path_en, true);
         this->get_parameter_or<bool>("publish.effect_map_en", effect_pub_en, false);
@@ -975,8 +997,19 @@ public:
         auto period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0 / 100.0));
         timer_ = rclcpp::create_timer(this, this->get_clock(), period_ms, std::bind(&LaserMappingNode::timer_callback, this));
 
-        auto map_period_ms = std::chrono::milliseconds(static_cast<int64_t>(1000.0));
-        map_pub_timer_ = rclcpp::create_timer(this, this->get_clock(), map_period_ms, std::bind(&LaserMappingNode::map_publish_callback, this));
+        if(map_pub_en || pcd_save_en) {
+            auto voxels=std::make_unique<fastlio::BoundedVoxelMap<PointType>>(voxel_size,max_points);
+            display_=std::make_unique<Display>(
+                [map=std::move(voxels),pub=map_pub_en?pubLaserCloudMap_:nullptr,
+                 logger=this->get_logger()](const DisplayFrame & frame,Display & worker) {
+                    try {renderMap(frame,worker,*map,pub);}
+                    catch(const std::exception & e) {
+                        ++display_stats.errors;
+                        if(rclcpp::ok())RCLCPP_WARN(logger,"Display update failed: %s",e.what());
+                    }
+                    display_stats.stage="idle";
+                });
+        }
 
         map_save_srv_ = this->create_service<std_srvs::srv::Trigger>("map_save", std::bind(&LaserMappingNode::map_save_callback, this, std::placeholders::_1, std::placeholders::_2));
 
@@ -985,6 +1018,7 @@ public:
 
     ~LaserMappingNode()
     {
+        display_.reset();
         fout_out.close();
         fout_pre.close();
         if(fp)fclose(fp);
@@ -1116,7 +1150,18 @@ private:
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
-            // if (map_pub_en || pcd_save_en) publish_map(pubLaserCloudMap_);
+            display_stats.registration=static_cast<long>((t5-t0)*1e6);
+            // Capture only a successfully registered frame, at the previous
+            // one-second map cadence. Compose both transforms on this thread.
+            if(display_ && (lidar_end_time>=next_display_ || lidar_end_time<next_display_-1.)) {
+                next_display_=lidar_end_time+1.;
+                auto frame=std::make_unique<DisplayFrame>();
+                frame->cloud=dense_pub_en?*feats_undistort:*feats_down_body;
+                frame->rotation=state_point.rot.matrix()*state_point.offset_R_L_I.matrix();
+                frame->translation=state_point.rot*state_point.offset_T_L_I+state_point.pos;
+                frame->stamp=get_ros_time(lidar_end_time);
+                if(display_->submit(std::move(frame)))++display_stats.coalesced;
+            }
 
             /*** Debug variables ***/
             if (runtime_pos_log)
@@ -1141,20 +1186,24 @@ private:
         }
     }
 
-    void map_publish_callback()
-    {
-        mapping_runtime::Health::Scope phase(health,"display");
-        if (map_pub_en || pcd_save_en) publish_map(pubLaserCloudMap_,map_pub_en);
-    }
-
     void map_save_callback(std_srvs::srv::Trigger::Request::ConstSharedPtr req, std_srvs::srv::Trigger::Response::SharedPtr res)
     {
         RCLCPP_INFO(this->get_logger(), "Saving map to %s...", map_file_path.c_str());
         if (pcd_save_en)
         {
-            save_to_pcd();
-            res->success = true;
-            res->message = "Map saved.";
+            const auto cloud=display_->snapshot();
+            if(!cloud) {
+                res->success=false;
+                res->message="No completed map yet.";
+                return;
+            }
+            try {
+                pcl::PCDWriter writer;
+                res->success=writer.writeBinary(map_file_path,*cloud)==0;
+                res->message=res->success?"Map saved.":"Map write failed.";
+            }catch(const std::exception & e) {
+                res->success=false;res->message=e.what();
+            }
         }
         else
         {
@@ -1176,7 +1225,8 @@ private:
 
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
     rclcpp::TimerBase::SharedPtr timer_;
-    rclcpp::TimerBase::SharedPtr map_pub_timer_;
+    std::unique_ptr<Display> display_;
+    double next_display_{-1.};
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr map_save_srv_;
 
     bool effect_pub_en = false, map_pub_en = false;
