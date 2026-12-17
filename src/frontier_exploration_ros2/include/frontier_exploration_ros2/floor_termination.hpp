@@ -251,6 +251,43 @@ inline bool reviewSlot(bool pending,bool ordinary_ready,bool yield)
   return pending && !(ordinary_ready && yield);
 }
 
+// Scheduling fingerprints only. Do not use them as observation or closure proof.
+struct ReviewInputs {
+  uint64_t identity{}, columns{};
+};
+inline ReviewInputs reviewInputs(const PairedFloorMap & pair,const ProvisionalIngress & review,
+  const FloorIngressModel & model)
+{
+  auto h=floorSchemaDigest(*pair.floor);
+  const auto & info=pair.floor->info;
+  const double z=info.origin.position.z,r=info.resolution,v=pair.tree->getResolution();
+  mapHashMix(h,review.source_digest);mapHashDouble(h,v);
+  std::apply([&](auto... value){(mapHashDouble(h,value),...);},model.values());
+  const auto mix=[&](const auto & cells) {
+    mapHashMix(h,cells.size());
+    for(int i:cells){mapHashMix(h,i);mapHashMix(h,uint8_t(pair.floor->data.at(i)));}
+  };
+  mix(review.cells);mix(review.entrances);mix(review.observed);
+  const auto identity=h;
+  // Hash native voxel states over precisely the core and entrance columns.
+  // A split/prune or log odds update with identical states is immaterial.
+  const auto columns=[&](const auto & cells) {
+    for(int i:cells) {
+      const auto x=info.origin.position.x+(i%info.width)*r;
+      const auto y=info.origin.position.y+(i/info.width)*r;
+      for(int a=int(std::floor(x/v+1e-5));a<std::ceil((x+r)/v-1e-5);++a)
+        for(int b=int(std::floor(y/v+1e-5));b<std::ceil((y+r)/v-1e-5);++b)
+          for(int k=int(std::floor((z-2*model.step-model.support_probe)/v));
+              k<std::ceil((z+2*model.step+model.height)/v);++k) {
+            const auto * n=pair.tree->search((a+.5)*v,(b+.5)*v,(k+.5)*v);
+            mapHashMix(h,!n?0:pair.tree->isNodeOccupied(n)?2:1);
+          }
+    }
+  };
+  columns(review.cells);columns(review.entrances);
+  return {identity,h};
+}
+
 inline uint64_t reviewGeometry(const PairedFloorMap & pair,const ProvisionalIngress & r,
                                const FloorIngressModel & model)
 {

@@ -37,6 +37,40 @@ struct ActiveResidualNodeTestAccess {
   ASSERT_TRUE(plan.selected);auto selected=*plan.selected;selected.pose.z+=requested_height_offset;auto evidence=plan.evidence;ASSERT_TRUE(n.active_residual_.apply(std::move(plan)));
   n.floor_cleanup_mode_=true;n.beginResidualNav2Check(selected,id,evidence);
  }
+ static void reviewRecheck(FrontierExplorerNode & n,bool obstacle) {
+  auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
+  const auto model=floorIngressModel(n.surface_goal_config_);
+  const auto id=n.active_residual_.regions.begin()->first;
+  const auto & region=n.active_residual_.regions.at(id).region;
+  n.floor_termination_.reset("test",floorSchemaDigest(*pair->floor),pair->floor->data.size());
+  ProvisionalIngress review;
+  review.cells=region.cells;
+  review.entrances=ingressReviewEntrances(OccupancyGrid2d(pair->floor),review.cells);
+  const int review_id=n.floor_termination_.provision(review);
+  ASSERT_GT(review_id,0);
+  auto evidence=beginMapEvidence(*pair,.5,1.5);
+  sealDependency(evidence,{0,0,0,5.,3.,0,0},*pair);
+  n.review_inputs_=reviewInputs(*pair,review,model);
+  auto tree=std::make_shared<octomap::OcTree>(*pair->tree);
+  tree->setNodeValue(octomap::point3d(3.85,1.75,.35),3.f);
+  if(obstacle)tree->setNodeValue(octomap::point3d(1.25,1.55,.35),3.f);
+  tree->updateInnerOccupancy();
+  pair->tree=tree;++pair->version.octomap_generation;++pair->version.source_digest;
+  EXPECT_EQ(reviewInputs(*pair,review,model).columns,n.review_inputs_.columns);
+  EXPECT_NE(reviewGeometry(*pair,review,model),reviewGeometry(*n.paired_floor_map_,review,model));
+  n.paired_floor_map_=pair;n.surface_map_=tree;n.surface_map_time_s_=n.now().seconds();
+  SpatialAttempt option;option.pose={2.,1.5,0,0};option.cell=770;
+  option.ingress_review=review_id;option.visible_cells={784};
+  VisibilitySensor sensor;sensor.z=.2;
+  const ResidualPose feet{.5,1.5,0,0};
+  ASSERT_EQ(spatialVersionFailure(evidence,*pair),nullptr);
+  const auto reason=recheckReviewRoute(*pair,*tree,{.5,1.5,.21,0},feet,option,
+    {feet,option.pose},n.surface_goal_config_,sensor,{},0);
+  if(obstacle){EXPECT_STREQ(reason,"sweep_or_support");return;}
+  ASSERT_EQ(reason,nullptr);
+  n.floor_cleanup_mode_=true;
+  n.beginResidualNav2Check(option,id,evidence);
+ }
  static void beginTransit(FrontierExplorerNode & n,double y,bool narrow,bool wall,bool live_obstacle=false) {
   auto pair=std::make_shared<PairedFloorMap>(*n.paired_floor_map_);
   auto tree=std::make_shared<octomap::OcTree>(*pair->tree);
@@ -383,6 +417,12 @@ TEST_F(ActiveResidualNode, EndReviewReopensRemovedBarrierForRouteSearch) {
 }
 TEST_F(ActiveResidualNode, ExhaustedUnobservedReviewRemainsBlockedWithoutCertificate) {
  A::reviewEntrance(*n,false,false);
+}
+TEST_F(ActiveResidualNode, ReviewDispatchRechecksCurrentRouteAfterPeripheralFlip) {
+ A::reviewRecheck(*n,false);wait([&]{return navigation_calls==1;});
+}
+TEST_F(ActiveResidualNode, ReviewRecheckRejectsNewObstacleInSweep) {
+ A::reviewRecheck(*n,true);EXPECT_EQ(navigation_calls,0);
 }
 TEST_F(ActiveResidualNode, RealNav2PlanThenNavigationArrivalAndVoxelGain) {
  arrive();baseline();A::pose(*n,x,y);const auto stamp=A::lidar(*n);ASSERT_GT(stamp,0);A::map(*n,true,stamp);A::service(*n);

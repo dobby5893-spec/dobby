@@ -208,7 +208,8 @@ private:
   bool saveIngressReviewProgress();
   int ingress_review_worker_{0};
   bool review_yield_{false};
-  uint64_t review_geometry_{0};
+  ReviewInputs review_inputs_;
+  std::map<int,uint64_t> review_cursor_inputs_;
   std::map<int,uint64_t> review_batches_;
   int review_start_cursor_{0};
   std::map<int,int> review_cursors_,review_remaining_;

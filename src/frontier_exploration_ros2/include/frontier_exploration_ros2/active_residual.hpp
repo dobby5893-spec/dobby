@@ -190,6 +190,8 @@ struct SpatialPlan {
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
  double elapsed{0}, stance_ms{0.}, route_ms{0.};bool complete_input{true};
  std::optional<SpatialAttempt> selected;
+ // Only the winning route crosses the worker boundary. Never cache it as proof.
+ std::vector<ResidualPose> selected_path;
 };
 // Incremental work keeps only compact regional evidence, never historical trees.
 class ActiveResidualBook {
@@ -511,6 +513,10 @@ VoxelGain measureVoxelGain(const UnknownVoxelWindow &,const octomap::OcTree &);
 bool observedClosedFence(const PairedFloorMap &,const ResidualRegion &,
  const go2_surface_3d_planner::SurfaceSearchConfig &,const VisibilitySensor &,
  std::chrono::steady_clock::time_point deadline,std::optional<octomap::point3d> sensor_origin={});
+const char * recheckReviewRoute(const PairedFloorMap &,const octomap::OcTree &,
+ const ResidualPose &,const ResidualPose &,const SpatialAttempt &,const std::vector<ResidualPose> &,
+ go2_surface_3d_planner::SurfaceSearchConfig,const VisibilitySensor &,
+ const ExplorationBoundaryPolygon &,double);
 SpatialPlan planSpatialRegion(const PairedFloorMap &,SpatialRegion,
  const ResidualPose &,go2_surface_3d_planner::SurfaceSearchConfig,VisibilitySensor,
  const ExplorationBoundaryPolygon &,double margin,double budget,unsigned batch,unsigned retries,uint64_t epoch,

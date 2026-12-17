@@ -13,7 +13,7 @@ void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
  const auto & task=pair.version.scope.task;
  const auto schema=floorSchemaDigest(*pair.floor);
  if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
- review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_geometry_=0;
+ review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_inputs_={};review_cursor_inputs_.clear();
  ingress_review_requested_=false;
  floor_termination_.reset(task,schema,pair.floor->data.size());
  if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
@@ -236,6 +236,13 @@ void FrontierExplorerNode::dispatchResidualPath() {
  if(!actual){residual_wait_reason_="localization_unavailable";return;}
  if(std::hypot(actual->position.x-residual_option_evidence_.start_x,actual->position.y-residual_option_evidence_.start_y)>.3) {
   reject("measured_start_moved");return;
+ }
+ if(residual_option_->ingress_review) {
+   const auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
+   if(review==floor_termination_.reviews().end() ||
+      reviewInputs(*pair,review->second,floorIngressModel(surface_goal_config_)).identity!=review_inputs_.identity) {
+     reject("review_identity_changed");return;
+   }
  }
  const auto planned=residual_option_evidence_.version;
  const auto region=active_residual_.regions.find(residual_region_);
@@ -491,10 +498,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
     now-residual_phase_started_>=params_.floor_cleanup_budget_s){finishResidualAttempt(SpatialOutcome::Timeout);return;}
 
  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
+ double live_stamp;
  nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint,transition;
  {
   std::lock_guard<std::mutex> lock(surface_map_mutex_);
-  pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;transition=transition_mask_;
+  pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;transition=transition_mask_;live_stamp=surface_map_time_s_;
  }
  if(!pair || !hint || floorDigest(*hint)!=pair->version.floor_digest ||
     now-rclcpp::Time(pair->floor->header.stamp).seconds()>1.5 || now-rclcpp::Time(pair->floor->header.stamp).seconds()<-.1) {
@@ -908,8 +916,44 @@ void FrontierExplorerNode::serviceActiveResidual() {
    // A changed map while planning a review is not a failed observation.
    // The next dispatch must still pass the current route and stance checks.
    const char * reason=result.epoch!=random_epoch_?"epoch_changed":spatialVersionFailure(result.evidence,*pair);
-   if(!reason && review_geometry_!=reviewGeometry(*pair,review->second,ingress_model))
-     reason="review_geometry_changed";
+   if(!reason) {
+     const auto current=reviewInputs(*pair,review->second,ingress_model);
+     if(current.identity!=review_inputs_.identity ||
+        (!result.selected && current.columns!=review_inputs_.columns)) {
+       reason="review_core_changed";
+       review_cursors_.erase(review_worker);review_remaining_.erase(review_worker);
+     }
+   }
+   if(!reason && result.selected) {
+     const auto & option=*result.selected;
+     if(!live || live_stamp<0 || now-live_stamp>3. || now-live_stamp<-.1)reason="live_age";
+     else if(core_->goal_in_progress || std::hypot(start.first-result.evidence.start_x,
+              start.second-result.evidence.start_y)>.3)reason="origin_changed";
+     else if(floor_termination_.excluded(option.cell))reason="retired_endpoint";
+     else try {
+       const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+       const auto mount=tf_buffer_->lookupTransform("base_footprint",visibility_sensor_frame_,tf2::TimePointZero);
+       const double age=now-rclcpp::Time(feet.header.stamp).seconds();
+       if(age<-.1 || age>.5)reason="feet_age";
+       else {
+         VisibilitySensor sensor;
+         const auto & t=mount.transform.translation;const auto & q=mount.transform.rotation;
+         sensor.x=t.x;sensor.y=t.y;sensor.z=t.z;
+         sensor.qx=q.x;sensor.qy=q.y;sensor.qz=q.z;sensor.qw=q.w;
+         sensor.min_pitch=visibility_min_pitch_*M_PI/180.;sensor.max_pitch=visibility_max_pitch_*M_PI/180.;
+         const auto & f=feet.transform.translation;
+         auto cfg=surface_goal_config_;
+         cfg.search_deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
+         reason=recheckReviewRoute(*pair,*live,
+           {start.first,start.second,pose->position.z,residualYaw(pose->orientation)},
+           {f.x,f.y,f.z,residualYaw(feet.transform.rotation)},option,result.selected_path,
+           cfg,sensor,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+       }
+     } catch(const tf2::TransformException &){reason="tf_unavailable";}
+     RCLCPP_INFO(get_logger(),"Review recheck id=%d source=%lu current=%lu result=%s",
+       review_worker,result.evidence.version.octomap_generation,pair->version.octomap_generation,
+       reason?reason:"accepted");
+   }
    if(reason) {
      RCLCPP_INFO(get_logger(),"Review returned id=%d gen=%lu reason=%s",review_worker,
        pair->version.octomap_generation,reason);
@@ -1283,6 +1327,11 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  task.region=region->second.region;
  task.region.state="unverified";
  task.ingress_review=id;
+ review_inputs_=reviewInputs(*pair,review,floorIngressModel(surface_goal_config_));
+ if(review_cursor_inputs_[id]!=review_inputs_.columns) {
+   review_cursors_.erase(id);review_remaining_.erase(id);
+   review_cursor_inputs_[id]=review_inputs_.columns;
+ }
  task.cursor=review_start_cursor_=review_cursors_[id];
  if(review_remaining_.count(id))task.scan_remaining=review_remaining_.at(id);
  review_remaining_.erase(id);
@@ -1298,7 +1347,6 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  ++review_batches_[id];
  ++review.attempts;
  if(!saveIngressReviewProgress())return true;
- review_geometry_=reviewGeometry(*pair,review,floorIngressModel(surface_goal_config_));
  ingress_review_worker_=id;
  active_plan_future_=std::async(std::launch::async,[pair,task,body,config,sensor,boundary,margin,epoch,excluded] {
    return planSpatialRegion(*pair,task,body,config,sensor,boundary,margin,5.,4,1,epoch,{},0.,{},excluded);

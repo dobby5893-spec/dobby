@@ -1,4 +1,5 @@
 #include "frontier_exploration_ros2/active_residual.hpp"
+#include "frontier_exploration_ros2/exploration_boundary.hpp"
 namespace frontier_exploration_ros2 {
 using namespace go2_surface_3d_planner;
 namespace {
@@ -161,6 +162,46 @@ bool observationCoversCandidate(const PairedFloorMap & pair,const SpatialAttempt
    std::includes(visit.expected_voxels.begin(),visit.expected_voxels.end(),
      candidate.expected_voxels.begin(),candidate.expected_voxels.end()) &&
    visit.observed_geometry==observationGeometryDigest(pair,visit,below,above);
+}
+
+const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTree & live,
+ const ResidualPose & body,const ResidualPose & feet,const SpatialAttempt & option,
+ const std::vector<ResidualPose> & path,SurfaceSearchConfig config,const VisibilitySensor & sensor,
+ const ExplorationBoundaryPolygon & boundary,double margin)
+{
+ if(path.empty() || !option.ingress_review)return "missing_review_route";
+ const OccupancyGrid2d grid(pair.floor);
+ const auto & stop=option.pose;
+ if(!bodyFootprintInsideFloor(grid,stop,config,boundary) ||
+    !boundary_return_path(feet,path,boundary,margin))return "boundary";
+ const bool projected=!knownFreeBodyFootprint(grid,stop,config,boundary);
+ config.continuous_floor_region.clear();
+ config.support_reference_height=body.z-feet.z;
+ config.require_known_clearance|=projected;
+ std::vector<SurfacePathMap> maps;
+ try {
+  for(const octomap::OcTree * tree:{pair.tree.get(),&live}) {
+   auto cfg=config;
+   if(!configureSupportPlane(cfg,*tree,body))return "origin_support";
+   auto stand=cfg;
+   if(projected)stand.infer_flat_support=false;
+   if(!SurfaceGraph(*tree,stand).isWalkableSurface(stop))return "stance";
+   bool visible=false;
+   for(int i:option.visible_cells) {
+    budgetCheck(config.search_deadline);
+    if(i>=0 && size_t(i)<pair.floor->data.size() &&
+       ingressReviewRay(*tree,stop,grid,i,sensor,cfg)){visible=true;break;}
+   }
+   if(!visible)return "visibility";
+   maps.push_back({tree,std::move(cfg)});
+   if(pair.tree.get()==&live)break;
+  }
+  std::vector<ResidualPose> points{feet};
+  points.insert(points.end(),path.begin(),path.end());
+  points.push_back(stop);
+  if(!verifySurfacePath(maps,points).effective_margin)return "sweep_or_support";
+ }catch(const SurfaceSearchTimeout &){return "timeout";}
+ return nullptr;
 }
 
 SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,const ResidualPose & body,
@@ -354,6 +395,8 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       }
       option.information_score=(double(novel_entrances.size())+.25*option.visible_cells.size())/
         (1.+.25*option.route_length);
+      if(option.ingress_review && (!out.selected || option.information_score>out.selected->information_score))
+        out.selected_path=std::move(path);
       option.outcome=SpatialOutcome::Ready;
      }catch(const SurfaceSearchTimeout &){
       out.route_ms+=std::chrono::duration<double,std::milli>(Clock::now()-route_started).count();
