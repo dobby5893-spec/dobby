@@ -2,6 +2,8 @@
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/floor_inventory.hpp"
 #include "go2_multifloor_exploration/floor_slice.hpp"
+#include "frontier_exploration_ros2/floor_ingress_diagnostics.hpp"
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <rclcpp/rclcpp.hpp>
@@ -83,6 +85,21 @@ int main(int argc,char **argv)
     // post-arrival review scans. Do not manufacture durable certificates.
     const auto ingress=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&*hint);
     if(!ingress.complete)return 7;
+    if(const auto path=std::getenv("REPLAY_INGRESS_CSV")) {
+      frontier_exploration_ros2::detail::HeightDomains domains;
+      const auto geometry=frontier_exploration_ros2::detail::inspectFloorIngressBand(
+        pair,start,model,{ingress.low_feet,ingress.high_feet},Clock::time_point::max(),
+        false,1,ingress.raised,&domains);
+      if(!geometry.bounded_complete || ingress.nominal_possible.empty())return 8;
+      std::vector<uint8_t> inside;
+      for(size_t i=0;i<domains.size();++i)
+        inside.push_back(is_inside_exploration_boundary(grid.mapToWorld(i%data.width,i/data.width),boundary,.15));
+      std::ofstream csv(path);
+      diagnoseIngressSources(ingress,domains,data.width,data.height,sy*data.width+sx,
+        z,model.step,hint->data,inside).csv(csv);
+      csv.close();
+      if(!csv)return 9;
+    }
     size_t lower=0,ordinary=0,cut=0;
     for(size_t i=0;i<floor->data.size();++i)if(floor->data[i]<0) {
       if(hint->data[i]==100) {

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "frontier_exploration_ros2/floor_ingress_diagnostics.hpp"
 #include <thread>
 
 #include "frontier_exploration_ros2/active_residual.hpp"
@@ -774,6 +775,32 @@ TEST(FloorIngress, RemoteJitterReusesOnlyUnchangedRefinementSeeds)
   EXPECT_FALSE(inventoryOriginCurrent(inv,pair,fixture.model,{.112,.86}));
   inv.origin={.811,.86};
   EXPECT_FALSE(inventoryOriginCurrent(inv,pair,fixture.model,{.84,.86}));
+}
+
+TEST(FloorIngress, DiagnosticSeparatesBoundaryDetourAndExternalSeedsWithoutChangingCut) {
+  FloorIngress g;g.complete=g.bounded_complete=true;
+  g.possible.assign(35,0);
+  for(int i:{14,15,16,17,18,19})g.possible[i]=1;
+  g.nominal_possible=g.ordinary_possible=g.possible;
+  detail::HeightDomains domains(35,{{0.,0.}});
+  std::vector<int8_t> mask(35);
+  std::vector<uint8_t> inside(35,1);inside[17]=0;
+  auto run=[&]{return diagnoseIngressSources(g,domains,7,5,15,0.,.12,mask,inside);};
+  auto d=run();
+  std::ostringstream rows;d.csv(rows);
+  const auto csv=rows.str();
+  EXPECT_EQ(std::count(csv.begin(),csv.end(),'\n'),36);
+  EXPECT_NE(csv.find("\n19,0,1,1\n"),std::string::npos);
+  EXPECT_FALSE(d.in_bounds_only[19]);EXPECT_TRUE(d.out_of_bounds_bypass[19]);
+  EXPECT_TRUE(d.border_seed[19]);EXPECT_TRUE(d.in_bounds_only[16]);
+  EXPECT_TRUE(d.out_of_bounds_bypass[16]);
+  g.possible[14]=0;
+  EXPECT_FALSE(run().border_seed[19]);
+  domains[17]={{.3,.4}};
+  EXPECT_FALSE(run().out_of_bounds_bypass[19]);
+  domains[17]={{0.,0.}};mask[17]=90;
+  EXPECT_FALSE(run().out_of_bounds_bypass[19]);
+  EXPECT_TRUE(g.behind_stairs.empty());
 }
 
 TEST(FloorIngress, UnmarkedUpperLandingRequiresEveryEntranceToCrossMeasuredStairs)
