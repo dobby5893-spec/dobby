@@ -664,7 +664,7 @@ TEST(ActiveResidual, ReviewFailureIdentifiesMapEdgeProbeAndClearance) {
    EXPECT_EQ(trace.planned,41u);EXPECT_EQ(trace.current,42u);EXPECT_EQ(trace.map,1u);
    EXPECT_EQ(trace.segment,segment);EXPECT_GE(trace.motion.sample,0);
    EXPECT_NEAR(trace.motion.point.y,1.55,1e-6);
-   if(hole)EXPECT_FALSE(trace.motion.center && trace.motion.probes>=3);
+   if(hole){EXPECT_FALSE(trace.motion.center && trace.motion.probes>=3);}
  };
  check(.95,false,"start_connect_collision",0);
  check(1.85,false,"segment_collision",1);
@@ -721,4 +721,27 @@ TEST(ActiveResidual, CommittedReplanDetoursAndReselectsOnLiveMapWithoutPremature
   ASSERT_TRUE(ingressReviewRay(*live,selected.pose,OccupancyGrid2d(p->floor),784,sensor(),cfg));
   proof.recordScan({784});EXPECT_TRUE(proof.covered());
  }
+}
+
+TEST(ActiveResidual, FinalLegRechecksContinuousStanceInsteadOfArtificialVerticalEdge) {
+ auto p=scene();
+ SpatialAttempt v;v.pose={2.45,1.55,.008,0};v.cell=774;v.ingress_review=1;v.visible_cells={784};
+ const ResidualPose feet{.55,1.55,0,0};
+ SurfaceSearchConfig c;c.infer_flat_support=true;c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+ ASSERT_TRUE(configureSupportPlane(c,*p->tree,{.55,1.55,.21,0}));
+ const auto path=SurfaceGraph(*p->tree,c).plan(feet,v.pose);
+ ASSERT_GE(path.size(),2u);
+ ASSERT_NEAR(v.pose.x,path.back().x,1e-8);
+ ASSERT_NEAR(v.pose.y,path.back().y,1e-8);
+ ASSERT_GT(std::abs(path.back().z-v.pose.z),1e-8);
+ auto check=[&](const std::vector<ResidualPose> & route,const octomap::OcTree & live) {
+  return recheckReviewRoute(*p,live,{.55,1.55,.21,0},feet,v,route,c,sensor(),{},0);
+ };
+ EXPECT_EQ(check(path,*p->tree),nullptr);
+ auto stacked=path;stacked.back().z+=.10;
+ EXPECT_NE(check(stacked,*p->tree),nullptr);
+ octomap::OcTree obstacle(*p->tree);
+ obstacle.setNodeValue(octomap::point3d(1.85,1.55,.35),3.f);
+ obstacle.updateInnerOccupancy();
+ EXPECT_STREQ(check(path,obstacle),"segment_collision");
 }

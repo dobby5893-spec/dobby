@@ -228,7 +228,8 @@ struct ReviewTrace {
  go2_surface_3d_planner::MotionCheck motion;
  double margin{};
  const char * phase{"input"};
- bool refreshed_origin{};
+ bool refreshed_origin{},aligned_stop{};
+ ResidualPose from{},to{};
 };
 struct SpatialPlan {
  const char * stage{"stance_filter"};

@@ -1108,12 +1108,16 @@ void FrontierExplorerNode::serviceActiveResidual() {
        }
      } catch(const tf2::TransformException &){reason="tf_unavailable";}
      const auto & m=trace.motion;
-     RCLCPP_INFO(get_logger(),"Review recheck id=%d source=%lu current=%lu result=%s live_seq=%lu live_digest=%lu live_stamp=%.6f phase=%s map=%zu segment=%d sample=%d xyz=(%.5f,%.5f,%.5f) first_sample=%s gap=%.6f min_gap=%.6f margin=%.3f probes=%d center=%d refreshed_origin=%d ms=%.2f",
+     RCLCPP_INFO(get_logger(),"Review recheck id=%d source=%lu current=%lu result=%s live_seq=%lu live_digest=%lu live_stamp=%.6f phase=%s map=%zu segment=%d sample=%d xyz=(%.5f,%.5f,%.5f) first_sample=%s gap=%.6f min_gap=%.6f margin=%.3f probes=%d center=%d refreshed_origin=%d aligned_stop=%d ms=%.2f",
        review_worker,trace.planned,trace.current,reason?reason:"accepted",trace.live_sequence,
        live_digest,live_stamp,trace.phase,trace.map,trace.segment,m.sample,m.point.x,m.point.y,m.point.z,
        go2_surface_3d_planner::motionFailureName(m.first_failure),m.gap,m.minimum_gap,trace.margin,
-       m.probes,int(m.center),int(trace.refreshed_origin),
+       m.probes,int(m.center),int(trace.refreshed_origin),int(trace.aligned_stop),
        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count());
+     if(reason && trace.segment>=0 && m.sample<0)
+       RCLCPP_INFO(get_logger(),"Review edge precheck id=%d segment=%d from=(%.6f,%.6f,%.6f) to=(%.6f,%.6f,%.6f) dz=%.6f sampled=0",
+         review_worker,trace.segment,trace.from.x,trace.from.y,trace.from.z,
+         trace.to.x,trace.to.y,trace.to.z,trace.to.z-trace.from.z);
    }
    if(reason) {
      if(!route_rejected || !result.continuing ||

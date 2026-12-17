@@ -238,14 +238,27 @@ const char * recheckReviewRoute(const PairedFloorMap & pair,const octomap::OcTre
   std::vector<ResidualPose> points{feet};
   points.insert(points.end(),path.begin(),path.end());
   if(refresh){points[1].z=feet.z;d.refreshed_origin=true;}
-  points.push_back(option.destination());
+  // The planner ends at the grid height while the observation pose is
+  // continuous. Verify the actual final approach instead of appending a
+  // fictitious in-place vertical move. Never change an intermediate edge.
+  const auto & dest=option.destination();
+  d.aligned_stop=!option.prefix && path.size()>1 &&
+    std::hypot(points.back().x-dest.x,points.back().y-dest.y)<1e-8 &&
+    std::abs(std::remainder(points.back().yaw-dest.yaw,2*M_PI))<1e-8 &&
+    std::abs(points.back().z-dest.z)>1e-8 &&
+    std::abs(points.back().z-dest.z)<=.5*config.z_resolution+1e-9;
+  if(d.aligned_stop)points.back()=dest;
+  else points.push_back(dest);
   d.phase="transit";
   const auto verified=verifySurfacePath(maps,points);
   if(!verified.effective_margin) {
     const auto & rejection=verified.narrow_failure?verified.narrow_failure:verified.nominal_failure;
     if(!rejection)return "inconsistent_maps";
     d.map=rejection->map_index;d.segment=int(rejection->segment);d.margin=rejection->margin;
-    return failure(rejection->motion,false);
+    d.from=rejection->from;d.to=rejection->to;
+    const auto reason=failure(rejection->motion,false);
+    if(d.motion.sample<0)d.motion.point=d.from;
+    return reason;
   }
   d.margin=*verified.effective_margin;
  }catch(const SurfaceSearchTimeout &){return "timeout";}
