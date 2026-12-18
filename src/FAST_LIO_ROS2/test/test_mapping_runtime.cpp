@@ -45,6 +45,16 @@ int main() {
     for(int i=121;i<=180;++i)
         if(window.add(.01*i,{0,0,9.81,0,0,0}))return 12;
     if(!window.add(1.82,{0,0,9.81,0,0,0}))return 13;
+    window={};
+    for(int i=0;i<80;++i){
+        const double sign=(i%2)?1.:-1.;
+        if(window.add(.01*i,{.5*sign,0,9.81+sign,.04*sign,0,0}) && i<60)return 18;
+    }
+    if(!window.add(.80,{0,0,9.81,0,0,0}))return 19;
+    window={};
+    if(window.add(.82,{0,0,11.31,0,0,0}) || window.count)return 21;
+    for(int i=0;i<100;++i)
+        if(window.add(.01*i,{0,0,(i/10)%2?11.:8.6,0,0,0}))return 20;
     mapping_runtime::EstimateGuard g;
     if(g.valid(18.,0.,.1)||g.valid(0.,2.,.1)||g.valid(NAN,0.,.1))return 14;
     for(int i=0;i<4;++i)if(g.lost(false))return 15;
