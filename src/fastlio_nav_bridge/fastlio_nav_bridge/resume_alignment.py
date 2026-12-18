@@ -27,3 +27,22 @@ class StableAlignment:
             <= self.angle
             for _, previous in self.samples
         )
+
+
+class MotionGuard:
+    """Accept only finite, physically plausible motion before publishing TF."""
+
+    def __init__(self):
+        self.previous = None
+
+    def accept(self, stamp, position, quaternion):
+        if not all(map(math.isfinite, (stamp, *position, *quaternion))):
+            return False
+        if abs(math.hypot(*quaternion) - 1.) > .01:
+            return False
+        if self.previous:
+            t, last = self.previous
+            if stamp <= t or math.dist(position, last) > .25 + 5. * (stamp - t):
+                return False
+        self.previous = stamp, position
+        return True

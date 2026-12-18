@@ -4,6 +4,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch.actions import Shutdown
 from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
 from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -32,6 +33,7 @@ def generate_launch_description():
         Node(
             package='fastlio_nav_bridge',
             executable='fastlio_tf_bridge',
+            on_exit=[Shutdown(reason='Localization process exited; stopping navigation')],
             name='fastlio_tf_bridge',
             parameters=[{
                 'use_sim_time': True,

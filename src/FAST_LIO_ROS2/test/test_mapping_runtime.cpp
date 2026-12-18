@@ -1,4 +1,5 @@
 #include "mapping_runtime.hpp"
+#include "estimator_guard.hpp"
 #include "async_display.hpp"
 #include <future>
 #include <vector>
@@ -35,5 +36,19 @@ int main() {
     for(int i=0;i<1500011;++i)ring.append({double(i)});
     if(ring.size!=ring.capacity)return 4;
     for(size_t i=0;i<ring.size;++i)if(ring.at(i)[0]!=1500011-ring.capacity+i)return 5;
+    mapping_runtime::StillWindow window;
+    for(int i=0;i<80;++i)
+        if(window.add(.01*i,{0,0,9.81,0,.4,0}))return 9;
+    for(int i=80;i<120;++i)
+        if(window.add(.01*i,{0,0,9.81,0,0,0}))return 10;
+    if(window.add(1.2,{0,0,15.,0,0,0}) || window.count)return 11;
+    for(int i=121;i<=180;++i)
+        if(window.add(.01*i,{0,0,9.81,0,0,0}))return 12;
+    if(!window.add(1.82,{0,0,9.81,0,0,0}))return 13;
+    mapping_runtime::EstimateGuard g;
+    if(g.valid(18.,0.,.1)||g.valid(0.,2.,.1)||g.valid(NAN,0.,.1))return 14;
+    for(int i=0;i<4;++i)if(g.lost(false))return 15;
+    if(!g.lost(false)||g.lost(true))return 16;
+    if(!g.canRestart(false,1)||g.canRestart(false,2)||g.canRestart(true,0))return 17;
     return 0;
 }

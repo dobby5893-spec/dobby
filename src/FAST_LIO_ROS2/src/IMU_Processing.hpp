@@ -1,4 +1,5 @@
 #include <cmath>
+#include "estimator_guard.hpp"
 #include <math.h>
 #include <deque>
 #include <mutex>
@@ -75,7 +76,10 @@ class ImuProcess
   V3D angvel_last;
   V3D acc_s_last;
   double start_timestamp_;
-  double last_lidar_end_time_;
+  double last_lidar_end_time_{};
+  mapping_runtime::StillWindow window_;
+  decltype(MeasureGroup::imu) stationary_;
+
   int    init_iter_num = 1;
   bool   b_first_frame_ = true;
   bool   imu_need_init_ = true;
@@ -346,11 +350,26 @@ void ImuProcess::Process(const MeasureGroup &meas,  esekfom::esekf<state_ikfom, 
 
   if (imu_need_init_)
   {
-    /// The very first lidar frame
-    IMU_init(meas, kf_state, init_iter_num);
-
-    imu_need_init_ = true;
-    
+    bool ready=false;
+    for(const auto & sample:meas.imu) {
+      const auto & a=sample->linear_acceleration;
+      const auto & w=sample->angular_velocity;
+      const double t=rclcpp::Time(sample->header.stamp).seconds();
+      ready=window_.add(t,{a.x,a.y,a.z,w.x,w.y,w.z});
+      if(window_.count<=1)stationary_.clear();
+      if(window_.count)stationary_.push_back(sample);
+    }
+    if(!ready)return;
+    RCLCPP_INFO(rclcpp::get_logger("laser_mapping"),
+      "imu_still start=%.6f end=%.6f samples=%zu g=%.6f acc=[%.6f,%.6f,%.6f] var_a=%.8f bg=[%.6f,%.6f,%.6f] var_w=%.8f",
+      window_.begin,window_.end,window_.count,window_.norm(window_.mean,0),
+      window_.mean[0],window_.mean[1],window_.mean[2],window_.variance(0),
+      window_.mean[3],window_.mean[4],window_.mean[5],window_.variance(3));
+    MeasureGroup init=meas;
+    init.imu.swap(stationary_);
+    IMU_init(init,kf_state,init_iter_num);
+    stationary_.clear();
+    last_lidar_end_time_=meas.lidar_end_time;
     last_imu_   = meas.imu.back();
 
     state_ikfom imu_state = kf_state.get_x();

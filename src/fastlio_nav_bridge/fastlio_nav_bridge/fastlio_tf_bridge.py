@@ -11,7 +11,8 @@ from geometry_msgs.msg import TransformStamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Header
 from rclpy.qos import QoSProfile, DurabilityPolicy
-from .resume_alignment import StableAlignment
+from .resume_alignment import StableAlignment, MotionGuard
+import time
 from tf2_ros import Buffer, TransformListener, StaticTransformBroadcaster, TransformBroadcaster
 
 
@@ -181,6 +182,9 @@ class FastLioTfBridge(Node):
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self.map_anchor = None
+        self.motion_guard = MotionGuard()
+        self.started_wall = time.monotonic()
+        self.started_ros = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
@@ -216,6 +220,12 @@ class FastLioTfBridge(Node):
         self.world_history.append(message)
 
     def fastlio_odom_callback(self, message):
+        p = message.pose.pose.position
+        q = message.pose.pose.orientation
+        stamp = rclpy.time.Time.from_msg(message.header.stamp).nanoseconds * 1e-9
+        if not self.motion_guard.accept(stamp, (p.x, p.y, p.z), (q.x, q.y, q.z, q.w)):
+            self.get_logger().fatal('LIO_FAULT invalid or discontinuous odometry; stopping')
+            raise RuntimeError('unsafe localization')
         self.fast_pending.append(message)
 
     def publish_map_anchor(self):
@@ -241,6 +251,14 @@ class FastLioTfBridge(Node):
         self.alignment_publisher.publish(ready)
 
     def retry_pending(self):
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if self.started_ros is None and now > 0:
+            self.started_ros = now
+        if self.map_anchor is None and (
+                time.monotonic() - self.started_wall > 240 or
+                (self.started_ros is not None and now - self.started_ros > 55)):
+            self.get_logger().fatal('LIO_FAULT alignment timeout; navigation disabled')
+            raise RuntimeError('alignment budget exhausted')
         for queue, callback in ((self.local_pending, self.process_local),
                                 (self.fast_pending, self.process_fastlio)):
             for _ in range(50):

@@ -48,6 +48,8 @@
 #include <rclcpp/rclcpp.hpp>
 #include <Eigen/Core>
 #include "IMU_Processing.hpp"
+#include <unistd.h>
+static bool estimator_fault=false;
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <visualization_msgs/msg/marker.hpp>
@@ -1025,6 +1027,23 @@ public:
     }
 
 private:
+    mapping_runtime::EstimateGuard guard_;
+    double last_valid_time_=-1.,first_match_=-1.;
+    V3D last_position_=Zero3d;
+    void fail(const char * why) {
+        estimator_fault=true;
+        RCLCPP_FATAL(get_logger(),"LIO_FAULT reason=%s stamp=%.6f odom=%lu misses=%u; fusion stopped",
+                     why,lidar_end_time,health.odom.load(),guard_.misses);
+        rclcpp::shutdown();
+    }
+    bool validState() {
+        const auto & s=state_point;
+        return s.pos.allFinite() && s.vel.allFinite() && s.rot.matrix().allFinite() &&
+          s.ba.allFinite() && s.bg.allFinite() && s.grav.vec.allFinite() &&
+          s.offset_T_L_I.allFinite() && s.offset_R_L_I.matrix().allFinite() &&
+          kf.get_P().allFinite() && guard_.valid(s.vel.norm(),(s.pos-last_position_).norm(),
+            last_valid_time_<0?.1:lidar_end_time-last_valid_time_);
+    }
     void timer_callback()
     {
         mapping_runtime::Health::Scope phase(health,"sync");
@@ -1048,8 +1067,11 @@ private:
             t0 = omp_get_wtime();
 
             health.enter("predict");
+            if(!health.odom.load() && Measures.lidar_beg_time-first_lidar_time>15.)
+                return fail("cold_start_timeout");
             p_imu->Process(Measures, kf, feats_undistort);
             state_point = kf.get_x();
+            if(!validState())return fail("prediction_jump_or_nonfinite");
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
 
             if (feats_undistort->empty() || (feats_undistort == NULL))
@@ -1123,8 +1145,15 @@ private:
             double t_update_start = omp_get_wtime();
             double solve_H_time = 0;
             health.enter("filter");
+            effct_feat_num=0;
             kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
             state_point = kf.get_x();
+            if(!validState())return fail("update_jump_or_nonfinite");
+            if(guard_.lost(effct_feat_num>0))return fail("no_effective_matches");
+            if(!effct_feat_num)return;
+            last_valid_time_=lidar_end_time;
+            last_position_=state_point.pos;
+            if(first_match_<0.)first_match_=lidar_end_time;
             euler_cur = SO3ToEuler(state_point.rot);
             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
             geoQuat.x = state_point.rot.coeffs()[0];
@@ -1136,7 +1165,9 @@ private:
 
             /******* Publish odometry *******/
             health.enter("odometry");
-            publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
+            // Keep a private probation interval before exposing any coordinate frame.
+            const bool publish_ready=lidar_end_time-first_match_>=1.;
+            if(publish_ready)publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
 
             /*** add the feature points to map kdtree ***/
             t3 = omp_get_wtime();
@@ -1146,6 +1177,7 @@ private:
             
             /******* Publish points *******/
             health.enter("cloud");
+            if(!publish_ready)return;
             if (path_en)                         publish_path(pubPath_);
             if (scan_pub_en)      publish_frame_world(pubLaserCloudFull_);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
@@ -1253,6 +1285,16 @@ int main(int argc, char** argv)
 
     if (rclcpp::ok())
         rclcpp::shutdown();
+    if(estimator_fault) {
+        const char * previous=std::getenv("FASTLIO_COLD_ATTEMPTS");
+        const unsigned attempts=previous?std::strtoul(previous,nullptr,10):0;
+        if(mapping_runtime::EstimateGuard::canRestart(health.odom.load()!=0,attempts)){
+            std::cerr<<"LIO cold rebuild before first publication attempt="<<attempts+1<<std::endl;
+            if(setenv("FASTLIO_COLD_ATTEMPTS",std::to_string(attempts+1).c_str(),1)==0)
+                execv("/proc/self/exe",argv);
+        }
+        return 2;
+    }
     /**************** save map ****************/
     /* 1. make sure you have enough memories
     /* 2. pcd save will largely influence the real-time performences **/
