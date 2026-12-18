@@ -770,3 +770,28 @@ TEST(ActiveResidual, LockedViewPrefilterReportsDistinctFailures) {
  EXPECT_STREQ(reviewViewFailure(false,{13},&prior),"no_common_entrance");
  EXPECT_EQ(reviewViewFailure(false,{13,12},&prior),nullptr);
 }
+
+TEST(ActiveResidual, TemporaryVetoSkipsOnlyStationAndRetainsDualMapChecks) {
+ auto p=scene();
+ SpatialRegion task;task.region.id=9;task.ingress_review=7;
+ task.region.cells={785};task.frontier={784};
+ task.order=std::make_shared<const std::vector<int>>(std::initializer_list<int>{776,774});
+ ResidualPose feet{1.25,1.55,0,0},body{1.25,1.55,.21,0};
+ SurfaceSearchConfig cfg;cfg.infer_flat_support=true;cfg.support_reference_height=.21;
+ auto live=std::make_shared<octomap::OcTree>(*p->tree);
+ auto plan=[&]{return planSpatialRegion(*p,task,body,cfg,sensor(),{},0,5.,4,1,1,{},0.,{},{},live.get());};
+ auto first=plan();
+ ASSERT_TRUE(first.selected);
+ ASSERT_TRUE(first.selected->cell==776 || first.selected->cell==774);
+ const auto & pose=first.selected->pose;
+ live->setNodeValue(octomap::point3d(pose.x,pose.y,.35),3.f);
+ live->updateInnerOccupancy();
+ ASSERT_NE(recheckReviewRoute(*p,*live,body,feet,*first.selected,first.selected_path,cfg,sensor(),{},0),nullptr);
+ task.station_vetoes.insert(first.selected->cell);
+ live=std::make_shared<octomap::OcTree>(*p->tree);
+ auto next=plan();
+ ASSERT_TRUE(next.selected);
+ EXPECT_NE(next.selected->cell,first.selected->cell);
+ EXPECT_EQ(next.region.attempts.count(first.selected->cell),0u);
+ EXPECT_EQ(recheckReviewRoute(*p,*live,body,feet,*next.selected,next.selected_path,cfg,sensor(),{},0),nullptr);
+}

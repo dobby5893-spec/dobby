@@ -253,7 +253,19 @@ struct ActiveResidualNodeTestAccess {
  static void finishedWorker(FrontierExplorerNode & n){n.active_plan_future_=std::async(std::launch::async,[]{return SpatialPlan{};});}
  static bool workerValid(FrontierExplorerNode & n){return n.active_plan_future_.valid();}
  static void stop(FrontierExplorerNode & n){n.requestStopExplorationRuntime(false,"test stop");}
- static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false) {
+ static void allVetoed(FrontierExplorerNode & n) {
+   SpatialAttempt v;v.ingress_review=7;
+   n.residual_commitment_=ResidualCommitment{31,v,0,0.};
+   n.residual_commitment_->region_only=true;
+   EXPECT_FALSE(n.handleStationVeto(32,7,11,"visibility"));
+   for(int k=0;k<4;++k) {
+     ASSERT_TRUE(n.residual_commitment_);
+     ASSERT_TRUE(n.handleStationVeto(31,7,11+k,"visibility"));
+   }
+   EXPECT_FALSE(n.residual_commitment_);
+   EXPECT_FALSE(n.preferIngressReview(true));
+ }
+ static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false,bool veto=false) {
   struct ReviewDirectory {
    std::filesystem::path path=std::filesystem::temp_directory_path()/("go2-review-"+newSessionIdentity());
    ~ReviewDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
@@ -334,6 +346,16 @@ struct ActiveResidualNodeTestAccess {
    unsigned station=0;
    for(int cell:entrances) {
     ++station;
+    if(station==2 && veto) {
+      const auto & r=n.floor_termination_.reviews().at(review_id);
+      const auto tried=r.tried;const auto observed_before=r.observed;
+      ASSERT_TRUE(n.handleStationVeto(41,review_id,17,"visibility"));
+      ASSERT_TRUE(n.residual_commitment_);
+      EXPECT_TRUE(n.preferIngressReview(true));
+      EXPECT_EQ(n.residual_commitment_->station_vetoes.count(17),1u);
+      EXPECT_FALSE(n.residual_commitment_->station_vetoes.count(station));
+      EXPECT_EQ(tried,r.tried);EXPECT_EQ(observed_before,r.observed);
+    }
     n.residual_phase_=FrontierExplorerNode::ResidualPhase::AwaitBaseline;
     n.residual_option_.emplace();auto & v=*n.residual_option_;
     v.ingress_review=review_id;v.arrived=true;v.visible_cells={cell};
@@ -578,6 +600,12 @@ protected:
  std::shared_ptr<rclcpp_action::ServerGoalHandle<Nav>> held;
  bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false,snap_returned_height=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
 };
+TEST_F(ActiveResidualNode, PartialReviewReselectsAfterVetoAndCertifiesOnce) {
+ A::reviewEntrance(*n,false,true,true,true);
+}
+TEST_F(ActiveResidualNode, AllSupplementaryStationsVetoedReleaseWithinBudget) {
+ A::allVetoed(*n);
+}
 TEST_F(ActiveResidualNode, DelayedExactTfAndFourVisitsProduceOnePhysicalRecord) {
  A::reviewEntrance(*n,false,true,true);
 }
