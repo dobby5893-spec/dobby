@@ -46,7 +46,7 @@ public:
   }
 
   PoseCommand command(const PoseReference & measured, double max_speed,
-    double max_yaw_speed, double prediction_time)
+    double max_yaw_speed, double prediction_time, bool terminal_hold=false)
   {
     if (path_.empty()) {throw std::runtime_error("Waiting for a verified pose path");}
     if (!have_height_offset_) {
@@ -85,6 +85,16 @@ public:
     const double distance = std::hypot(ex, ey);
     const double sx = target.x - previous.x, sy = target.y - previous.y;
     const double squared = sx * sx + sy * sy;
+    // A short terminal connector must not lose feedback when the gait drifts
+    // past the ordinary checkpoint tolerance. Recenter before turning further.
+    if(terminal_hold && index_+1==path_.size() && squared<=.010001 &&
+       std::abs(angle(target.yaw-actual.yaw))>.035) {
+      const double horizon=std::max(.1,prediction_time);
+      const double k=std::min(1./horizon,std::max(0.,max_speed)/std::max(distance,1e-9));
+      const double c=std::cos(actual.yaw),s=std::sin(actual.yaw);
+      const double cap=std::min(max_yaw_speed,.15)*std::clamp((.035-distance)/.02,0.,1.);
+      return {k*(c*ex+s*ey),k*(-s*ex+c*ey),std::clamp(angle(target.yaw-actual.yaw)/horizon,-cap,cap)};
+    }
     const double progress = squared > 1e-9 ? std::clamp(
       ((actual.x - previous.x) * sx + (actual.y - previous.y) * sy) / squared, 0.0, 1.0) : 1.0;
     // Heading comes from the planned poses, including sideways travel.

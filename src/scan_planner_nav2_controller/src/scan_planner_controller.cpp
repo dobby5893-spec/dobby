@@ -136,7 +136,7 @@ void ScanPlannerController::configure(
         if (!typed) {return;}
         tree.release();
         std::lock_guard<std::mutex> lock(surface_mutex_);
-        surface_map_.reset(typed);
+        surface_map_.reset(typed); ++live_generation_;
         surface_map_stamp_=rclcpp::Time(message->header.stamp).seconds();
       });
     RCLCPP_INFO(node_->get_logger(), "Verified pose-path execution enabled: raw 3D body sweep, margin %.3fm", safety_margin_);
@@ -335,15 +335,15 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     mapped = tf_->transform(mapped, planner_frame_, tf2::durationFromSec(transform_tolerance_));
   }
   std::shared_ptr<const octomap::OcTree> map;
-  double surface_stamp;
-  {std::lock_guard<std::mutex> lock(surface_mutex_);map=surface_map_;surface_stamp=surface_map_stamp_;}
+  double surface_stamp; uint64_t live_gen,paired_gen;
+  {std::lock_guard<std::mutex> lock(surface_mutex_);map=surface_map_;surface_stamp=surface_map_stamp_;live_gen=live_generation_;paired_gen=pair_?pair_->octomap_generation:0;}
   if (!map) {throw nav2_core::PlannerException("Pose controller waiting for 3D support map");}
   const bool flat_motion=!stair_mode_.load();
   const double map_age=node_->now().seconds()-surface_stamp;
   if(flat_motion && (surface_stamp<0. || map_age<-.1 || map_age>3.)) {
     throw nav2_core::PlannerException("Pose safety stop: live OctoMap is stale");
   }
-  PoseCommand requested;
+  PoseCommand requested; PoseReference final_pose{};
   bool stalled_turn=false;PoseReference failed_target{};
   double height_offset = 0.0;
   const auto & p = mapped.pose.position;
@@ -351,7 +351,8 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   {
     std::lock_guard<std::mutex> lock(command_mutex_);
     requested = pose_tracker_.command({p.x, p.y, p.z, yaw},
-      motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load()), max_yaw_speed_, safety_prediction_time_);
+      motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load()), max_yaw_speed_, safety_prediction_time_,flat_motion && !stair_path_.load());
+    final_pose=pose_tracker_.terminal();
     if(!stair_mode_.load() && !stair_path_.load()) {
       stalled_turn=pose_tracker_.turnStalled({p.x,p.y,p.z,yaw},node_->now().seconds());
       if(stalled_turn)failed_target=pose_tracker_.currentTarget();
@@ -403,6 +404,19 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   go2_surface_3d_planner::SurfaceGraph graph(*map, collision_config);
   const double stance_z=p.z-collision_config.support_reference_height;
   const auto start = graph.snapToSurface({p.x, p.y, stance_z, yaw});
+  int rejected_step=-1,rejected_sample=-1;
+  go2_surface_3d_planner::SurfacePoint rejected{};
+  auto trace=[&](const char * event, const auto & finder, const auto & stance,
+                 const geometry_msgs::msg::Twist & cmd,double goal_gap) {
+    auto limit=finder.nearestLimiter(stance);
+    RCLCPP_INFO(node_->get_logger(),
+      "RecoveryEvent id=%lu event=%s trigger=%s pair=%lu live_seq=%lu stamp=%.6f feet=%.5f snap=%.5f voxel=(%.4f,%.4f,%.4f) cylinder=%d reject=%d/%d point=(%.4f,%.4f,%.4f) error=(%.4f,%.4f,%.4f) cmd=(%.5f,%.5f,%.5f) gap=%.5f predicted=%.5f",
+      recovery_id_,event,trigger_,paired_gen,live_gen,surface_stamp,stance_z,stance.z,
+      limit.x,limit.y,limit.z,limit.cylinder,rejected_step_,rejected_sample_,
+      rejected_point_.x,rejected_point_.y,rejected_point_.z,
+      final_pose.x-p.x,final_pose.y-p.y,PosePathTracker::angle(final_pose.yaw-yaw),
+      cmd.linear.x,cmd.linear.y,cmd.angular.z,finder.bodyClearanceAt(stance),goal_gap);
+  };
   const auto recover_clearance = [&](double required_gap) ->
     std::optional<geometry_msgs::msg::TwistStamped> {
     auto recovery_config=collision_config;
@@ -424,6 +438,16 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
         const double wy=(escape->y-stance->y)/horizon;
         command.twist.linear.x=std::cos(yaw)*wx+std::sin(yaw)*wy;
         command.twist.linear.y=-std::sin(yaw)*wx+std::cos(yaw)*wy;
+        if(!recovery_open_) {
+          ++recovery_id_; recovery_open_=true;continued_=false;
+          trigger_=start?"predicted_sweep":"start_snap";
+          rejected_step_=rejected_step;rejected_sample_=rejected_sample;
+          rejected_point_=start?rejected:go2_surface_3d_planner::SurfacePoint{p.x,p.y,stance_z,yaw};
+          trace("enter",recovery_graph,*stance,command.twist,recovery_graph.bodyClearanceAt(*escape));
+        }else if(!continued_) {
+          continued_=true;
+          trace("continue",recovery_graph,*stance,command.twist,recovery_graph.bodyClearanceAt(*escape));
+        }
         RCLCPP_WARN_THROTTLE(node_->get_logger(),*node_->get_clock(),2000,
           "Verified small-step recovery: clearance %.4fm -> %.4fm; support retained, no new/deeper voxel contact",
           recovery_graph.bodyClearanceAt(*stance),recovery_graph.bodyClearanceAt(*escape));
@@ -431,6 +455,13 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       }
     }
     return std::nullopt;
+  };
+  auto recovery_exit=[&](const char * event) {
+    if(!recovery_open_)return;
+    auto cfg=collision_config;cfg.preferred_clearance=.10;cfg.clearance_margin=0.;
+    go2_surface_3d_planner::SurfaceGraph measure(*map,cfg);
+    trace(event,measure,start.value_or(go2_surface_3d_planner::SurfacePoint{p.x,p.y,stance_z,yaw}),{},NAN);
+    recovery_open_=false;
   };
   const auto request_replan = [&]() {
     std_msgs::msg::Header event;
@@ -440,6 +471,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       replan_stamp_=node_->now();event.stamp=replan_stamp_;
       replan_requested_at_=std::chrono::steady_clock::now();
     }
+    recovery_exit("exit");
     event.frame_id=planner_frame_;replan_pub_->publish(event);
     RCLCPP_INFO(node_->get_logger(),"Stopping for a fresh 3D path after clearance recovery or blocked sweep");
     geometry_msgs::msg::TwistStamped stopped;
@@ -545,6 +577,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     if(start && go2_surface_3d_planner::SurfaceGraph(*map,measure_config).bodyClearanceAt(*start)>=collision_config.clearance_margin) {
       return request_replan();
     }
+    recovery_exit("exit_unsafe");
     throw nav2_core::PlannerException("Verified clearance recovery lost support or safe motion");
   }
   const double desired_recovery_gap=std::max(0.05,collision_config.clearance_margin+0.02);
@@ -603,6 +636,13 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
           {previous.x,previous.y},{next.x,next.y},exploration_boundary_))return false;
         const auto surface = graph.snapToSurface(next);
         if (!surface || !graph.isMotionValid(previous, *surface)) {
+          if(rejected_step<0) {
+            rejected_step=i+1;rejected=next;
+            if(surface) {
+              const auto report=graph.inspectMotion(previous,*surface);
+              rejected_sample=report.sample;rejected=report.point;
+            }
+          }
           const auto state=graph.diagnosePose(next);
           if(!state.surface || !state.support)unsupported_next=next;
           return false;

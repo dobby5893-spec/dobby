@@ -662,6 +662,8 @@ double SurfaceGraph::bodyClearance(const SurfacePoint & point, ClearanceDetails 
       const double ex = std::max(0.0, std::abs(cx - it.getX()) - half);
       const double ey = std::max(0.0, std::abs(cy - it.getY()) - half);
       const double gap=std::hypot(ex,ey)-r;
+      if(details && gap<clearance)
+        details->limiter={it.getX(),it.getY(),it.getZ(),sign<0?-1:1};
       if(details && gap<0. && it.getZ()-half<point.z+config_.body_height-1e-9)
         details->body_collision=true;
       clearance=std::min(clearance,gap);
@@ -935,6 +937,13 @@ bool SurfaceGraph::isWalkableSurface(const SurfacePoint & point) const
   return hasSupport(point) && hasClearance(point);
 }
 
+
+SurfaceGraph::Limiter SurfaceGraph::nearestLimiter(const SurfacePoint & p) const
+{
+  ClearanceDetails info;
+  bodyClearance(p,&info);
+  return info.limiter;
+}
 
 double SurfaceGraph::bodyClearanceAt(const SurfacePoint & point) const
 {

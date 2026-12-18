@@ -256,3 +256,14 @@ TEST(PosePathTracker, VerifiedTerminalBypassesStalledGridButNotFinalYaw)
   EXPECT_DOUBLE_EQ(t.command({.03,0,.21,.45},.2,.35,1.).wz,0.);
   EXPECT_EQ(t.index(),2u);
 }
+
+TEST(PosePathTracker, TerminalDriftKeepsBodyFeedbackAndPausesTurn) {
+  PosePathTracker t;
+  t.setPlan({{0,0,0,2.4},{.01,0,0,2.76}});
+  t.useVerifiedTerminal({0,0,0,2.4});
+  const auto v=t.command({.08,-.06,0,2.4},.2,.4,1.,true);
+  EXPECT_NEAR(std::cos(2.4)*v.vx-std::sin(2.4)*v.vy,-.07,1e-6);
+  EXPECT_NEAR(std::sin(2.4)*v.vx+std::cos(2.4)*v.vy,.06,1e-6);
+  EXPECT_DOUBLE_EQ(v.wz,0.);
+  EXPECT_GT(t.command({.01,0,0,2.4},.2,.4,1.,true).wz,0.);
+}

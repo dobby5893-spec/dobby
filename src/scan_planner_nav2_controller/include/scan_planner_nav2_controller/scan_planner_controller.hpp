@@ -97,6 +97,11 @@ private:
   bool follow_pose_path_{false};
   double max_yaw_speed_{0.35};
   PosePathTracker pose_tracker_;
+  uint64_t live_generation_{},recovery_id_{};
+  bool recovery_open_{},continued_{};
+  const char * trigger_{"none"};
+  int rejected_step_{-1},rejected_sample_{-1};
+  go2_surface_3d_planner::SurfacePoint rejected_point_{};
   rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::Header>::SharedPtr replan_pub_;
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr failed_turn_pub_;
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr unsupported_pub_;

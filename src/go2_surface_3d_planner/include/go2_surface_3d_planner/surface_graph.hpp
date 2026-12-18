@@ -204,6 +204,8 @@ public:
 
   enum class CloudSupport {confirmed, unknown, drop};
   CloudSupport inspectCloudSupport(const SurfacePoint & point) const;
+  struct Limiter {double x{NAN},y{NAN},z{NAN}; int cylinder{};};
+  Limiter nearestLimiter(const SurfacePoint & point) const;
   double bodyClearanceAt(const SurfacePoint & point) const;
   // Recovery-only zero-margin graph. Keep support, reduce each existing overlap,
   // introduce no new contact, and retain short improving prefixes.
@@ -244,7 +246,7 @@ private:
   double supportHeightAt(const SurfacePoint & point) const;
   bool hasClearance(const SurfacePoint & point) const;
   double bodyClearance(const SurfacePoint & point) const;
-  struct ClearanceDetails {bool known{true}, body_collision{false};};
+  struct ClearanceDetails {bool known{true}, body_collision{false}; Limiter limiter{};};
   double bodyClearance(const SurfacePoint & point, ClearanceDetails * details) const;
   bool checkMotion(const SurfacePoint & start, const SurfacePoint & end, MotionCheck * details) const;
   bool walkable(const Key & key) const;

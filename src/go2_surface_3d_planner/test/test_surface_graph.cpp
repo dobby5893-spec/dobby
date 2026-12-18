@@ -583,6 +583,10 @@ TEST(SurfaceGraph, MarginRecoveryIncreasesGapWithoutAllowingCollisionOrUnsupport
   const SurfacePoint start{.115,0,0,0};
   ASSERT_GT(graph.bodyClearanceAt(start),0);
   ASSERT_LT(graph.bodyClearanceAt(start),.01);
+  const auto limit=graph.nearestLimiter(start);
+  EXPECT_TRUE(std::isfinite(limit.z));
+  EXPECT_NEAR(.25,limit.x,.001);
+  EXPECT_NE(0,limit.cylinder);
   const auto end=graph.findClearanceRecovery(start,.01,.06);
   ASSERT_TRUE(end);EXPECT_LT(end->x,start.x);
   EXPECT_GE(graph.bodyClearanceAt(*end),.01);
