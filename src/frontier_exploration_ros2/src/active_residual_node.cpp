@@ -108,6 +108,24 @@ void FrontierExplorerNode::releaseResidualCommitment(const char * reason) {
  residual_commitment_.reset();
 }
 
+// True also on exhaustion: a rejected plan is never an executed visit.
+bool FrontierExplorerNode::handleStationVeto(uint64_t region,int review,int cell,const char * reason) {
+ if(!review || !residual_commitment_ || !residual_commitment_->matches(region,review) ||
+    !residual_commitment_->region_only || residual_commitment_->pending_refresh)return false;
+ auto & c=*residual_commitment_;
+ review_cursors_.erase(review);review_remaining_.erase(review);
+ if(cell<0 || c.replans>=ResidualCommitment::max_reselections) {
+   releaseResidualCommitment(cell<0?"invalid_station_cell":"station_retry_limit");
+   return true;
+ }
+ c.station_vetoes.insert(cell);
+ ++c.replans;
+ entrance_search_requested_=ingress_review_requested_=true;
+ RCLCPP_INFO(get_logger(),"Review station retry region=%lu id=%d rejected_cell=%d retry=%u reason=%s",
+   region,review,cell,c.replans,reason);
+ return true;
+}
+
 bool FrontierExplorerNode::retryResidualLeg(uint64_t region,int review,const char * reason,uint64_t generation) {
  if(!residual_commitment_ || !residual_commitment_->matches(region,review))return false;
  auto & c=*residual_commitment_;
@@ -176,8 +194,9 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
      std::string_view(reason)=="observation_visibility_changed" ||
      std::string_view(reason)=="return_sweep_unverified" ||
      std::string_view(reason)=="spatial_revalidation_timeout") &&
-    retryResidualLeg(residual_region_,residual_option_->ingress_review,reason,
-      residual_option_evidence_.version.octomap_generation)) {
+    (handleStationVeto(residual_region_,residual_option_->ingress_review,residual_option_->cell,reason) ||
+     retryResidualLeg(residual_region_,residual_option_->ingress_review,reason,
+      residual_option_evidence_.version.octomap_generation))) {
   // A planning veto is not an executed visit. Never update coverage or tried.
   auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
   if(review!=floor_termination_.reviews().end() && review->second.attempts) {
@@ -1184,6 +1203,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
            {f.x,f.y,f.z,residualYaw(feet.transform.rotation)},option,result.selected_path,
            cfg,sensor,params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m,&trace);
          route_rejected=reason!=nullptr;
+         if(reason)RCLCPP_INFO(get_logger(),"Review veto id=%d cell=%d yaw=%.6f planned=%s reason=%s",
+           review_worker,option.cell,option.pose.yaw,reviewCells(option.visible_cells).c_str(),reason);
        }
      } catch(const tf2::TransformException &){reason="tf_unavailable";}
      const auto & m=trace.motion;
@@ -1199,8 +1220,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
          trace.to.x,trace.to.y,trace.to.z,trace.to.z-trace.from.z);
    }
    if(reason) {
-     if(!route_rejected || !result.continuing ||
-        !retryResidualLeg(result.region.region.id,review_worker,reason,pair->version.octomap_generation))
+     const bool handled=route_rejected && result.selected &&
+       handleStationVeto(result.region.region.id,review_worker,result.selected->cell,reason);
+     if(!handled && (!route_rejected || !result.continuing ||
+        !retryResidualLeg(result.region.region.id,review_worker,reason,pair->version.octomap_generation)))
        releaseResidualCommitment(reason);
      RCLCPP_INFO(get_logger(),"Review returned id=%d gen=%lu reason=%s",review_worker,
        pair->version.octomap_generation,reason);
@@ -1635,6 +1658,8 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
    review_cursor_inputs_[id]=review_inputs_.columns;
  }
  task.cursor=review_start_cursor_=review_cursors_[id];
+ if(residual_commitment_ && residual_commitment_->matches(task.region.id,id))
+   task.station_vetoes=residual_commitment_->station_vetoes;
  if(review_remaining_.count(id))task.scan_remaining=review_remaining_.at(id);
  review_remaining_.erase(id);
  std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),

@@ -220,6 +220,7 @@ private:
   std::map<int,uint64_t> review_cursor_inputs_;
   std::optional<ResidualCommitment> residual_commitment_;
   void releaseResidualCommitment(const char * reason);
+  bool handleStationVeto(uint64_t region,int review,int cell,const char * reason);
   bool retryResidualLeg(uint64_t region,int review,const char * reason,uint64_t generation);
   bool preferIngressReview(bool ordinary_ready) const;
   void recordReviewCoverage(ProvisionalIngress &,const std::vector<int> &,int64_t);

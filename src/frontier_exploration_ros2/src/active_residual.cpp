@@ -384,6 +384,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
     out.stage="stance_filter";
     budgetCheck(deadline);
+    if(out.region.station_vetoes.count(cell))return false;
     if(alternate && cell==committed->cell)return false;
     if(continuation) {
       out.view_cell=cell;out.planned_visible=continuation->visible_cells;

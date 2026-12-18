@@ -121,6 +121,9 @@ struct ResidualCommitment {
  bool region_only{false},pending_refresh{false};
  unsigned stations{};
  static constexpr unsigned max_stations=6;
+ // Scoped to one supplementary observation. Never a visit or a map obstacle.
+ static constexpr unsigned max_reselections=3;
+ std::set<int> station_vetoes{};
  unsigned refresh_misses{0};
  enum class Binding {Ready,Pending,Expired,Retired,Terminal};
  Binding bind(bool accepted,bool pending,bool terminal,bool installed) {
@@ -161,6 +164,7 @@ struct ResidualCommitment {
  }
 };
 struct SpatialRegion {
+ std::set<int> station_vetoes{};
  // Only present in the worker copy. Consume before updating the region book.
  std::shared_ptr<const SpatialAttempt> continuation;
  bool alternate{};
