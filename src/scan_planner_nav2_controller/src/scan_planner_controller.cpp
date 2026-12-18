@@ -38,6 +38,16 @@ void ScanPlannerController::configure(
   plugin_name_ = std::move(name);
   replan_pub_=node_->create_publisher<std_msgs::msg::Header>(
     "/planning/go2_replan_request",rclcpp::QoS(1).reliable().transient_local());
+  blocked_pub_=node_->create_publisher<geometry_msgs::msg::PoseStamped>(
+    "/planning/go2_station_parked",rclcpp::QoS(4).reliable());
+  completed_sub_=node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+    "/planning/go2_station_completed",4,[this](geometry_msgs::msg::PoseStamped::ConstSharedPtr m){
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if(m->header.frame_id==planner_frame_ && progress_.valid &&
+         std::hypot(progress_.goal.x-m->pose.position.x,progress_.goal.y-m->pose.position.y)<.025 &&
+         std::abs(PosePathTracker::angle(progress_.goal.yaw-tf2::getYaw(m->pose.orientation)))<.03)
+        progress_={};
+    });
   failed_turn_pub_=node_->create_publisher<geometry_msgs::msg::PoseStamped>(
     "/planning/go2_failed_turn",rclcpp::QoS(8).reliable().transient_local());
   unsupported_pub_=node_->create_publisher<geometry_msgs::msg::PoseStamped>(
@@ -163,6 +173,7 @@ void ScanPlannerController::cleanup()
   reservations_sub_.reset();
   {std::lock_guard<std::mutex> lock(surface_mutex_); surface_map_.reset();reservations_.clear();}
   path_pub_.reset();
+  blocked_pub_.reset(); completed_sub_.reset();
   replan_pub_.reset();failed_turn_pub_.reset();unsupported_pub_.reset();
   command_sub_.reset();
   tf_.reset();
@@ -173,6 +184,7 @@ void ScanPlannerController::cleanup()
 void ScanPlannerController::activate()
 {
   path_pub_->on_activate();
+  blocked_pub_->on_activate();
   replan_pub_->on_activate();failed_turn_pub_->on_activate();unsupported_pub_->on_activate();
   std_msgs::msg::Header clear;clear.frame_id=planner_frame_;replan_pub_->publish(clear);
   clearance_recovery_active_=false;awaiting_replan_=false;
@@ -186,6 +198,7 @@ void ScanPlannerController::activate()
 void ScanPlannerController::deactivate()
 {
   path_pub_->on_deactivate();
+  blocked_pub_->on_deactivate();
   replan_pub_->on_deactivate();failed_turn_pub_->on_deactivate();unsupported_pub_->on_deactivate();
   std::lock_guard<std::mutex> lock(command_mutex_);
   latest_command_ = geometry_msgs::msg::Twist();
@@ -253,6 +266,7 @@ void ScanPlannerController::setPlan(const nav_msgs::msg::Path & path)
       }
     }
     pose_tracker_.setPlan(references);
+    progress_.bind(references.back());
     double low=references.front().z,high=low;
     for(const auto & p:references) {low=std::min(low,p.z);high=std::max(high,p.z);}
     stair_path_.store(high-low>.075);
@@ -462,14 +476,57 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     if(!recovery_open_)return;
     auto cfg=collision_config;cfg.preferred_clearance=.10;cfg.clearance_margin=0.;
     go2_surface_3d_planner::SurfaceGraph measure(*map,cfg);
-    trace(event,measure,start.value_or(go2_surface_3d_planner::SurfacePoint{p.x,p.y,stance_z,yaw}),{},NAN);
+    trace(event,measure,start.value_or(go2_surface_3d_planner::SurfacePoint{p.x,p.y,stance_z,yaw}),geometry_msgs::msg::Twist(),NAN);
     recovery_open_=false;
   };
+  const PoseReference measured{p.x,p.y,stance_z,yaw};
+  const bool ordinary=flat_motion && !stair_path_.load();
+  auto holding=[&]() {
+    geometry_msgs::msg::TwistStamped zero;
+    zero.header.stamp=node_->now();zero.header.frame_id=costmap_ros_->getBaseFrameID();
+    return zero;
+  };
+  bool parking=false;
+  if(ordinary) {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    progress_.observe(measured);
+    parking=progress_.blocked;
+  }
+  if(parking) {
+    // Never report a station failure before a supported collision-free stop.
+    const bool safe=start && graph.isWalkableSurface(*start);
+    bool ready=false;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      ready=progress_.parked(measured,safe,node_->now().seconds());
+    }
+    if(safe) {
+      if(ready) {
+        geometry_msgs::msg::PoseStamped event;
+        event.header.frame_id=planner_frame_;event.header.stamp=node_->now();
+        event.pose.position.x=final_pose.x;event.pose.position.y=final_pose.y;
+        event.pose.position.z=final_pose.z;
+        event.pose.orientation.z=std::sin(.5*final_pose.yaw);
+        event.pose.orientation.w=std::cos(.5*final_pose.yaw);
+        blocked_pub_->publish(event);
+      }
+      return holding();
+    }
+  }
   const auto request_replan = [&]() {
     std_msgs::msg::Header event;
     {
       std::lock_guard<std::mutex> lock(command_mutex_);
-      clearance_recovery_active_=false;awaiting_replan_=true;
+      clearance_recovery_active_=false;
+      if(ordinary && progress_.departure(measured)){
+        RCLCPP_INFO(node_->get_logger(),"Station progress cycles=%u stagnant=%u best=%.4f parking=%d",
+          progress_.cycles,progress_.stale,progress_.best,int(progress_.blocked));
+      }
+      if(ordinary && progress_.blocked && start) {
+        recovery_exit("exit_parking");
+        return holding();
+      }
+      awaiting_replan_=true;
       replan_stamp_=node_->now();event.stamp=replan_stamp_;
       replan_requested_at_=std::chrono::steady_clock::now();
     }
@@ -480,6 +537,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     stopped.header.stamp=node_->now();stopped.header.frame_id=costmap_ros_->getBaseFrameID();
     return stopped;
   };
+  if(parking)stalled_turn=false;
   if(stalled_turn) {
     using namespace go2_surface_3d_planner;
     PoseReference terminal;

@@ -12,6 +12,43 @@ namespace scan_planner_nav2_controller
 struct PoseReference {double x, y, z, yaw;};
 struct PoseCommand {double vx{0.0}, vy{0.0}, wz{0.0};};
 
+// Retain best complete-pose error across path replacements. One completed
+// departure per visit, never one strike per control tick or per path message.
+struct StationProgress {
+  PoseReference goal{},rest{};
+  bool valid{},near{},blocked{};
+  double best{INFINITY},last_cycle{INFINITY},since{-1.};
+  unsigned cycles{},stale{};
+  void bind(const PoseReference & g) {
+    if(!valid || std::hypot(g.x-goal.x,g.y-goal.y)>.025 ||
+       std::abs(g.z-goal.z)>.075 || std::abs(std::remainder(g.yaw-goal.yaw,2*M_PI))>.03){
+      *this={};valid=true;goal=g;
+    }
+  }
+  void observe(const PoseReference & p) {
+    const double xy=std::hypot(goal.x-p.x,goal.y-p.y);
+    if(xy<=.08)near=true;
+    best=std::min(best,xy+.21*std::abs(std::remainder(goal.yaw-p.yaw,2*M_PI)));
+  }
+  bool departure(const PoseReference & p) {
+    if(!near || std::hypot(goal.x-p.x,goal.y-p.y)<.10)return false;
+    ++cycles;near=false;
+    if(cycles>1 && best+.015<last_cycle)stale=0;
+    else ++stale;
+    last_cycle=best;
+    blocked=stale>=3;
+    return true;
+  }
+  bool parked(const PoseReference & p,bool safe,double now) {
+    if(!blocked || !safe){since=-1.;return false;}
+    if(since<0 || now<since || std::hypot(p.x-rest.x,p.y-rest.y)>.02 ||
+       std::abs(std::remainder(p.yaw-rest.yaw,2*M_PI))>.05){
+      since=now;rest=p;return false;
+    }
+    return now-since>=.6;
+  }
+};
+
 class PosePathTracker
 {
 public:

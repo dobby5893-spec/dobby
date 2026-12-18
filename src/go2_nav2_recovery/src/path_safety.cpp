@@ -9,6 +9,63 @@
 namespace go2_nav2_recovery
 {
 
+// Humble NavigateToPose does not propagate a custom error code. Fence the
+// parked notification by BT goal, frame and execution start before aborting.
+class StationExecution : public BT::DecoratorNode {
+  using Pose=geometry_msgs::msg::PoseStamped;
+  rclcpp::Node::SharedPtr node_;
+  rclcpp::CallbackGroup::SharedPtr group_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  rclcpp::Subscription<Pose>::SharedPtr sub_;
+  rclcpp::Publisher<Pose>::SharedPtr rejected_,completed_;
+  Pose event_,goal_;
+  int64_t start_{};
+  bool aborting_{};
+  std::chrono::steady_clock::time_point announced_;
+public:
+  StationExecution(const std::string & name,const BT::NodeConfiguration & cfg)
+  : BT::DecoratorNode(name,cfg) {
+    node_=cfg.blackboard->get<rclcpp::Node::SharedPtr>("node");
+    group_=node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive,false);
+    rclcpp::SubscriptionOptions opt;opt.callback_group=group_;
+    sub_=node_->create_subscription<Pose>("/planning/go2_station_parked",4,
+      [this](Pose::ConstSharedPtr p){event_=*p;},opt);
+    rejected_=node_->create_publisher<Pose>("/planning/go2_station_blocked",4);
+    completed_=node_->create_publisher<Pose>("/planning/go2_station_completed",4);
+    executor_.add_callback_group(group_,node_->get_node_base_interface());
+  }
+  static BT::PortsList providedPorts(){return {BT::InputPort<Pose>("goal")};}
+  BT::NodeStatus tick() override {
+    Pose g;
+    if(!getInput("goal",g))return BT::NodeStatus::FAILURE;
+    const auto now=node_->now().nanoseconds();
+    if(status()==BT::NodeStatus::IDLE || !(goal_.pose==g.pose) || now<start_){
+      start_=now;goal_=g;event_=Pose();aborting_=false;
+    }
+    // Keep the child halted while the reliable rejection notification travels
+    // to the action client. Never tick EscapeMove on this terminal result.
+    if(aborting_)return std::chrono::steady_clock::now()-announced_>=std::chrono::milliseconds(150)
+      ?BT::NodeStatus::FAILURE:BT::NodeStatus::RUNNING;
+    executor_.spin_some();
+    const auto t=rclcpp::Time(event_.header.stamp).nanoseconds();
+    const auto & a=g.pose;const auto & b=event_.pose;
+    const auto yaw=[](const auto & q){return 2.*std::atan2(q.z,q.w);};
+    if(t>start_ && t<=now && now-t<500000000 && event_.header.frame_id==g.header.frame_id &&
+      std::hypot(a.position.x-b.position.x,a.position.y-b.position.y)<.025 &&
+      std::abs(std::remainder(yaw(a.orientation)-yaw(b.orientation),2*M_PI))<.03){
+      haltChild();
+      RCLCPP_WARN(node_->get_logger(),"Station execution blocked after safe stop; bypassing escape");
+      g.header.stamp=node_->now();rejected_->publish(g);
+      announced_=std::chrono::steady_clock::now();aborting_=true;
+      return BT::NodeStatus::RUNNING;
+    }
+    const auto result=child_node_->executeTick();
+    if(result==BT::NodeStatus::SUCCESS)completed_->publish(g);
+    if(result!=BT::NodeStatus::RUNNING)haltChild();
+    return result;
+  }
+};
+
 class GoalMatches : public BT::ConditionNode
 {
 public:
@@ -108,6 +165,7 @@ private:
 
 BT_REGISTER_NODES(factory)
 {
+  factory.registerNodeType<go2_nav2_recovery::StationExecution>("StationExecution");
   factory.registerNodeType<go2_nav2_recovery::GoalMatches>("GoalMatches");
   factory.registerNodeType<go2_nav2_recovery::ValidateCurrentPath>("ValidateCurrentPath");
 }

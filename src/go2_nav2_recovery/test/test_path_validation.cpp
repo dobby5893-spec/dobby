@@ -87,6 +87,25 @@ int main(int argc, char ** argv)
     throw std::runtime_error("fresh planner result rejected after recovery");
   }
 
+  auto guard=engine.createTreeFromText(
+    "<root main_tree_to_execute='Check'><BehaviorTree ID='Check'>"
+    "<StationExecution goal='{goal}'><KeepRunningUntilFailure><AlwaysSuccess/>"
+    "</KeepRunningUntilFailure></StationExecution></BehaviorTree></root>",blackboard);
+  auto pub=node->create_publisher<geometry_msgs::msg::PoseStamped>("/planning/go2_station_parked",4);
+  blackboard->set("goal",goal);
+  if(guard.tickRoot()!=BT::NodeStatus::RUNNING)throw std::runtime_error("not active");
+  for(int i=0;i<15;++i){
+    changed_goal.header.stamp=node->now();pub->publish(changed_goal);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    if(guard.tickRoot()!=BT::NodeStatus::RUNNING)throw std::runtime_error("wrong goal veto");
+  }
+  bool stopped=false;
+  for(int i=0;i<100 && !stopped;++i){
+    goal.header.stamp=node->now();pub->publish(goal);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    stopped=guard.tickRoot()==BT::NodeStatus::FAILURE;
+  }
+  if(!stopped)throw std::runtime_error("station veto did not abort running subtree");
   std::cout <<
     "Path binding: valid path PASS, changed goal rejects stale path, empty path rejected\n";
   rclcpp::shutdown();

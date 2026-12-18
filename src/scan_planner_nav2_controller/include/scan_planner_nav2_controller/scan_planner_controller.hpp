@@ -97,6 +97,9 @@ private:
   bool follow_pose_path_{false};
   double max_yaw_speed_{0.35};
   PosePathTracker pose_tracker_;
+  StationProgress progress_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr blocked_pub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr completed_sub_;
   uint64_t live_generation_{},recovery_id_{};
   bool recovery_open_{},continued_{};
   const char * trigger_{"none"};

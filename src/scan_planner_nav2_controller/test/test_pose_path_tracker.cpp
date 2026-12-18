@@ -267,3 +267,18 @@ TEST(PosePathTracker, TerminalDriftKeepsBodyFeedbackAndPausesTurn) {
   EXPECT_DOUBLE_EQ(v.wz,0.);
   EXPECT_GT(t.command({.01,0,0,2.4},.2,.4,1.,true).wz,0.);
 }
+
+TEST(PosePathTracker, StationNoProgressSurvivesReplacementUntilSafePark) {
+  scan_planner_nav2_controller::StationProgress p;
+  for(int i=0;i<3;++i){
+    p.bind({1,0,.005*i,.5});
+    p.observe({.98,0,0,.2});
+    EXPECT_TRUE(p.departure({.87,0,0,.28}));
+    EXPECT_FALSE(p.departure({.87,0,0,.28}));
+    EXPECT_EQ(p.blocked,i==2);
+  }
+  EXPECT_FALSE(p.parked({.87,0,0,.28},false,4));
+  EXPECT_FALSE(p.parked({.87,0,0,.28},true,5));
+  EXPECT_TRUE(p.parked({.87,0,0,.28},true,6));
+  p.bind({1,0,0,1.});EXPECT_FALSE(p.blocked);
+}
