@@ -952,7 +952,8 @@ double SurfaceGraph::bodyClearanceAt(const SurfacePoint & point) const
 
 std::optional<SurfacePoint> SurfaceGraph::findClearanceRecovery(
   const SurfacePoint & start, double required_margin, double max_distance,
-  bool allow_partial, std::optional<double> direction_lock) const
+  bool allow_partial, std::optional<double> direction_lock,
+  std::optional<SurfacePoint> terminal) const
 {
   if (config_.clearance_margin > 1e-9 || !std::isfinite(required_margin) ||
     !std::isfinite(max_distance) || required_margin <= 0 || max_distance <= 0 ||
@@ -978,7 +979,21 @@ std::optional<SurfacePoint> SurfaceGraph::findClearanceRecovery(
       if(gap+1e-9<previous_gap)break;
       previous=*point;previous_gap=gap;
       // Keep even a short valid prefix if a longer movement later becomes blocked.
-      if((allow_partial || gap>=required_margin-1e-9) && gap>best_clearance) {
+      // Rank only validated monotone prefixes. Never give up a higher
+      // clearance tier to reduce goal error. Without a target keep old ranking.
+      const auto tier=[&](double value) {
+        if(value>=std::max(.04,required_margin)-1e-9)return 2;
+        return value>=.04?1:0;
+      };
+      bool better=gap>best_clearance;
+      if(terminal && best && tier(gap)>0 && tier(gap)==tier(best_clearance)){
+        const auto distance_to_goal=[&](const SurfacePoint & q){
+          return std::hypot(q.x-terminal->x,q.y-terminal->y);
+        };
+        const double delta=distance_to_goal(*point)-distance_to_goal(*best);
+        better=delta < -1e-8 || (std::abs(delta)<=1e-8 && better);
+      }
+      if((allow_partial || gap>=required_margin-1e-9) && gap>initial+minimum_gain && better) {
         best=previous;best_clearance=gap;
       }
     }

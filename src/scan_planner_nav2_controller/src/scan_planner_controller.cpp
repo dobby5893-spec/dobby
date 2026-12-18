@@ -428,7 +428,9 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       const double horizon=std::max(0.1,safety_prediction_time_);
       const double speed=std::min(0.06,std::max(0.0,motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load())));
       const auto escape=recovery_graph.findClearanceRecovery(
-        *stance,required_gap,speed*horizon,true);
+        *stance,required_gap,speed*horizon,true,{},
+          flat_motion && !stair_path_.load() ? std::optional<go2_surface_3d_planner::SurfacePoint>(
+            {final_pose.x,final_pose.y,final_pose.z,final_pose.yaw}) : std::nullopt);
       if(escape && (!flat_motion || go2_surface_3d_planner::boundary_reentry_step(
         {stance->x,stance->y},{escape->x,escape->y},exploration_boundary_))) {
         geometry_msgs::msg::TwistStamped command;

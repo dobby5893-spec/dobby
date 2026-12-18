@@ -591,6 +591,14 @@ TEST(SurfaceGraph, MarginRecoveryIncreasesGapWithoutAllowingCollisionOrUnsupport
   ASSERT_TRUE(end);EXPECT_LT(end->x,start.x);
   EXPECT_GE(graph.bodyClearanceAt(*end),.01);
   EXPECT_TRUE(graph.isMotionValid(start,*end));
+  const auto ranked=graph.findClearanceRecovery(start,.05,.06,true,{},start);
+  ASSERT_TRUE(ranked);
+  EXPECT_GE(graph.bodyClearanceAt(*ranked),.05-1e-8);
+  EXPECT_LT(std::hypot(ranked->x-start.x,ranked->y),.06);
+  EXPECT_TRUE(graph.isClearanceRecoveryMotionValid(start,*ranked));
+  const auto limited=graph.findClearanceRecovery(start,.05,.02,true,{},start);
+  ASSERT_TRUE(limited);
+  EXPECT_NEAR(start.x-limited->x,.02,1e-6);
   // A legal stance near a blocked turn may seek extra clearance proactively.
   const auto turn_space=graph.findClearanceRecovery({.10,0,0,0},.03,.06);
   ASSERT_TRUE(turn_space);EXPECT_GE(graph.bodyClearanceAt(*turn_space),.03);

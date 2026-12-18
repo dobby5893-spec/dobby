@@ -211,7 +211,8 @@ public:
   // introduce no new contact, and retain short improving prefixes.
   std::optional<SurfacePoint> findClearanceRecovery(
     const SurfacePoint & start, double required_margin, double max_distance,
-    bool allow_partial = false, std::optional<double> direction_lock = {}) const;
+    bool allow_partial = false, std::optional<double> direction_lock = {},
+    std::optional<SurfacePoint> terminal = {}) const;
   bool isMotionValid(const SurfacePoint & start, const SurfacePoint & end) const;
   size_t rejectedSweeps() const {return diagnostics_.sweeps;}
   const SearchDiagnostics & diagnostics() const {return diagnostics_;}
