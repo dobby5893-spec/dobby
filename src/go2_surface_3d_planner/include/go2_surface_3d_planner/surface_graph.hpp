@@ -113,6 +113,13 @@ struct SearchDiagnostics {
   size_t enlargements{}, guide_nodes{}, guide_reached{}, guide_limited{}, forward_nodes{};
   const char * stage{"surface_snap"};
   const char * first{nullptr};
+  SurfacePoint first_point{};
+  double first_margin{},last_margin{};
+  size_t turn_rejections{};
+  void rejectAt(const char * reason,const SurfacePoint & point,int i=-1) {
+    if(!first)first_point=point;
+    note(reason,i);
+  }
   int sample{-1};
   double start_gap{std::numeric_limits<double>::quiet_NaN()};
   void note(const char * stage,int point=-1) {

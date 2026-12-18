@@ -1168,3 +1168,23 @@ TEST(SurfaceGraph, NarrowPrefixReservesPoseSearchTime)
     EXPECT_EQ(d.timeouts,0u);
   }
 }
+
+#include "go2_surface_3d_planner/terminal_connection.hpp"
+TEST(SurfaceGraph, ExactTerminalTurnNeedsBothMapsAndCenterSupport) {
+ octomap::OcTree floor(.05),missing(.05);
+ for(int x=-6;x<=6;++x)for(int y=-6;y<=6;++y)addSupport(floor,x*.05,y*.05,0.);
+ floor.updateInnerOccupancy();
+ auto cfg=config();
+ const SurfacePoint a{0.,0.,0.,0.},b{.03,0.,0.,.35};
+ auto connect=[&](const auto & p,const auto & l){
+   return go2_surface_3d_planner::terminalConnection(a,b,p,l,cfg,cfg,{});
+ };
+ EXPECT_DOUBLE_EQ(.04,connect(floor,floor));
+ EXPECT_DOUBLE_EQ(0.,connect(floor,missing));
+ octomap::OcTree obstacle(floor);
+ obstacle.setNodeValue(octomap::point3d(.03,0,.25),3.f);obstacle.updateInnerOccupancy();
+ EXPECT_DOUBLE_EQ(0.,connect(obstacle,floor));
+ EXPECT_DOUBLE_EQ(0.,connect(floor,obstacle));
+ cfg.turn_exclusions.push_back({0.,0.,0.,0.,.25});
+ EXPECT_DOUBLE_EQ(0.,connect(floor,floor));
+}

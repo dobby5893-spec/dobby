@@ -285,6 +285,12 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
     throw nav2_core::PlannerException(ex.what());
   }
   if (points.empty()) {
+    const auto & d=graph.diagnostics();
+    const auto & v=d.first_point;
+    RCLCPP_WARN(node_->get_logger(),
+      "Floor3D empty goal_yaw=%.5f first_margin=%.3f last_margin=%.3f first_xyz=(%.4f,%.4f,%.4f) turn_rejects=%zu %s",
+      tf2::getYaw(goal_map.pose.orientation),d.first_margin,d.last_margin,v.x,v.y,v.z,
+      d.turn_rejections,d.summary().c_str());
     throw nav2_core::PlannerException(
             "Surface3DPlanner found no support-connected 3D path");
   }

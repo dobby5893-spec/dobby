@@ -162,6 +162,14 @@ public:
     const auto i=probe_++;
     return {i==index_?feet:path_[i-1],path_[i],path_.back()};
   }
+  PoseReference terminal()const {return path_.back();}
+  bool hasIntermediate()const {return index_+1<path_.size();}
+  // The caller has verified this exact connector on both maps. Leave the
+  // terminal yaw in the tracker and let Nav2 decide arrival independently.
+  void useVerifiedTerminal(const PoseReference & feet) {
+    const auto goal=terminal();
+    path_={feet,goal};index_=1;probe_=1;turn_watch_active_=false;
+  }
   PoseReference currentTarget() const {return path_.at(index_);}
   std::size_t index() const {return index_;}
   PoseCommand turnPositionCorrection(const PoseReference & measured,double max_speed,double horizon) const

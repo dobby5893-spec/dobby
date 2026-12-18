@@ -13,6 +13,14 @@
 
 namespace go2_nav2_recovery
 {
+// Called only after collision, progress, clearance and exit checks.
+inline double escapeScore(int directions,double clearance,double distance,
+                          double start_error,double end_error) {
+  const double original=100.*directions+10.*clearance-distance;
+  if(start_error>.15 || !std::isfinite(end_error))return original;
+  // Prefer the closest safe radial band, then preserve the old tie-breaker.
+  return original-1000.*std::floor(std::max(0.,end_error-start_error)/.10);
+}
 namespace detail
 {
 

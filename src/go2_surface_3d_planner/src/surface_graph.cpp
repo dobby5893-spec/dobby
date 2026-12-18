@@ -713,8 +713,11 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
   checkSearchBudget();
   auto reject=[&](MotionFailure reason) {
     if(details)details->failure=reason;
-    else if(reason==MotionFailure::Support){++diagnostics_.support;diagnostics_.note("edge_support");}
-    else diagnostics_.note(reason==MotionFailure::Turn?"turn":"height");
+    else if(reason==MotionFailure::Support){++diagnostics_.support;diagnostics_.rejectAt("edge_support",a);}
+    else {
+      if(reason==MotionFailure::Turn)++diagnostics_.turn_rejections;
+      diagnostics_.rejectAt(reason==MotionFailure::Turn?"turn":"height",a);
+    }
     return false;
   };
   for(const auto & region:config_.support_avoidance) {
@@ -748,10 +751,10 @@ bool SurfaceGraph::checkMotion(const SurfacePoint & a,const SurfacePoint & b,Mot
       ClearanceDetails info;
       if(!supported || !(bodyClearance(point,&info)>=config_.clearance_margin-1e-9)){
         if(i>0 && i<steps)++diagnostics_.sweeps;
-        if(!supported){++diagnostics_.support;diagnostics_.note("edge_support",i);}
-        else if(info.body_collision){++diagnostics_.collision;diagnostics_.note("edge_collision",i);}
-        else if(!info.known){++diagnostics_.unknown;diagnostics_.note("edge_unknown",i);}
-        else {++diagnostics_.clearance;diagnostics_.note("edge_clearance",i);}
+        if(!supported){++diagnostics_.support;diagnostics_.rejectAt("edge_support",point,i);}
+        else if(info.body_collision){++diagnostics_.collision;diagnostics_.rejectAt("edge_collision",point,i);}
+        else if(!info.known){++diagnostics_.unknown;diagnostics_.rejectAt("edge_unknown",point,i);}
+        else {++diagnostics_.clearance;diagnostics_.rejectAt("edge_clearance",point,i);}
         return false;
       }
       continue;
@@ -1005,7 +1008,8 @@ std::vector<SurfaceGraph::Key> SurfaceGraph::neighbors(
 void SearchDiagnostics::merge(const SearchDiagnostics & o)
 {
   stage=o.stage;
-  if(o.first)note(o.first,o.sample);
+  if(!first && o.first){first_margin=o.first_margin;rejectAt(o.first,o.first_point,o.sample);}
+  last_margin=o.last_margin;turn_rejections+=o.turn_rejections;
   if(std::isnan(start_gap))start_gap=o.start_gap;
   passes+=o.passes;start_snap+=o.start_snap;goal_snap+=o.goal_snap;
   sweeps+=o.sweeps;collision+=o.collision;support+=o.support;
@@ -1040,13 +1044,14 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     SurfaceGraph pass(tree_,config);
     auto & d=pass.diagnostics_;
     ++d.passes;
+    d.first_margin=d.last_margin=config.clearance_margin;
     try {
       auto path=pass.planAtMargin(start,goal);
-      if(path.empty() && !d.first){++d.no_path;d.note("no_path");}
+      if(path.empty() && !d.first){++d.no_path;d.rejectAt("no_path",goal);}
       diagnostics_.merge(d);
       return path;
     }catch(const SurfaceSearchTimeout &){
-      ++d.timeouts;d.note(d.stage);diagnostics_.merge(d);throw;
+      ++d.timeouts;d.rejectAt(d.stage,start);diagnostics_.merge(d);throw;
     }
   };
   if(!hard)return run(config_);
@@ -1098,12 +1103,12 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   auto stance_config = config_;
   stance_config.snap_radius = 0.0;
   const auto measured_start = SurfaceGraph(tree_, stance_config).snapToSurface(requested_start);
-  if (!measured_start) {++diagnostics_.start_snap;diagnostics_.note("start_snap",0);return {};}
+  if (!measured_start) {++diagnostics_.start_snap;diagnostics_.rejectAt("start_snap",requested_start,0);return {};}
   const auto snapped_start = snapToSurface(*measured_start);
   const auto snapped_goal = snapToSurface(requested_goal);
   if (!snapped_start.has_value() || !snapped_goal.has_value()) {
-    if(!snapped_start){++diagnostics_.start_snap;diagnostics_.note("start_snap",0);}
-    if(!snapped_goal){++diagnostics_.goal_snap;diagnostics_.note("goal_snap");}
+    if(!snapped_start){++diagnostics_.start_snap;diagnostics_.rejectAt("start_snap",requested_start,0);}
+    if(!snapped_goal){++diagnostics_.goal_snap;diagnostics_.rejectAt("goal_snap",requested_goal);}
     return {};
   }
 
@@ -1115,8 +1120,8 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
     !isMotionValid(*snapped_goal, actual_goal)) {return {};}
   const Key start = pointToKey(*snapped_start);
   const Key goal = pointToKey(*snapped_goal);
-  if(!walkable(start)){++diagnostics_.start_snap;diagnostics_.note("start_grid",0);return {};}
-  if(!walkable(goal)){++diagnostics_.goal_snap;diagnostics_.note("goal_grid");return {};}
+  if(!walkable(start)){++diagnostics_.start_snap;diagnostics_.rejectAt("start_grid",requested_start,0);return {};}
+  if(!walkable(goal)){++diagnostics_.goal_snap;diagnostics_.rejectAt("goal_grid",requested_goal);return {};}
   if(!isMotionValid(*snapped_start,keyToPoint(start)) ||
     !isMotionValid(keyToPoint(goal),*snapped_goal)) {return {};}
   const int pad_xy = static_cast<int>(std::ceil(config_.search_padding_xy / config_.xy_resolution));
@@ -1174,7 +1179,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
   std::priority_queue<DistanceEntry,std::vector<DistanceEntry>,DistanceGreater> distances_open;
   std::unordered_map<Key,double,KeyHash> distances;
   Key distance_goal=goal;distance_goal.yaw=0;
-  if(!traversable(distance_goal)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
+  if(!traversable(distance_goal)) {++diagnostics_.no_path;diagnostics_.rejectAt("relaxed_route",requested_goal);return {};}
   distances[distance_goal]=0;distances_open.push({0,distance_goal,toward_start(distance_goal)});
   const int vertical_steps=static_cast<int>(std::floor(config_.max_step_height/config_.z_resolution+1e-9));
   int distance_iterations=0;
@@ -1212,7 +1217,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
       }
     }
   }
-  if(!incomplete && distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.note("relaxed_route");return {};}
+  if(!incomplete && distances_open.empty() && !distances.count(distance_start)) {++diagnostics_.no_path;diagnostics_.rejectAt("relaxed_route",requested_goal);return {};}
 
   diagnostics_.stage="forward_expand";
   struct QueueEntry
@@ -1305,7 +1310,7 @@ std::vector<SurfacePoint> SurfaceGraph::planAtMargin(
 
   if (!success) {
     if(!open.empty())throw SurfaceSearchTimeout();
-    ++diagnostics_.no_path;diagnostics_.note("no_path");
+    ++diagnostics_.no_path;diagnostics_.rejectAt("no_path",requested_goal);
     return {};
   }
 

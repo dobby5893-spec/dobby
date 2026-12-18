@@ -3,6 +3,8 @@
 #include "scan_planner_nav2_controller/scan_planner_controller.hpp"
 
 #include <algorithm>
+#include "frontier_exploration_ros2/map_consistency.hpp"
+#include "go2_surface_3d_planner/terminal_connection.hpp"
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -120,6 +122,12 @@ void ScanPlannerController::configure(
     surface_config_.snap_vertical_range = 0.20;
     surface_config_.max_step_height = go2_surface_3d_planner::getOrDeclareParameter<double>(node_,plugin_name_ + ".max_step_height", 0.12);
     const auto topic = go2_surface_3d_planner::getOrDeclareParameter<std::string>(node_,plugin_name_ + ".octomap_topic", "/octomap_full");
+    // Keep the atomic input; decode only on a near-terminal stall.
+    pair_sub_=node_->create_subscription<Snapshot>("/map_floor/snapshot",
+      rclcpp::QoS(1).reliable().transient_local(),[this](Snapshot::ConstSharedPtr value) {
+        std::lock_guard<std::mutex> lock(surface_mutex_);
+        pair_=std::move(value);
+      });
     surface_sub_ = node_->create_subscription<octomap_msgs::msg::Octomap>(
       topic, rclcpp::QoS(1).reliable().transient_local(),
       [this](octomap_msgs::msg::Octomap::SharedPtr message) {
@@ -149,6 +157,8 @@ void ScanPlannerController::configure(
 
 void ScanPlannerController::cleanup()
 {
+  pair_sub_.reset();
+  {std::lock_guard<std::mutex> lock(surface_mutex_);pair_.reset();}
   surface_sub_.reset();
   reservations_sub_.reset();
   {std::lock_guard<std::mutex> lock(surface_mutex_); surface_map_.reset();reservations_.clear();}
@@ -436,6 +446,75 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     stopped.header.stamp=node_->now();stopped.header.frame_id=costmap_ros_->getBaseFrameID();
     return stopped;
   };
+  if(stalled_turn) {
+    using namespace go2_surface_3d_planner;
+    PoseReference terminal;
+    size_t index;
+    bool intermediate;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      terminal=pose_tracker_.terminal();index=pose_tracker_.index();
+      intermediate=pose_tracker_.hasIntermediate() && !clearance_recovery_active_;
+    }
+    const double distance=std::hypot(p.x-terminal.x,p.y-terminal.y);
+    Snapshot::ConstSharedPtr input;
+    {std::lock_guard<std::mutex> lock(surface_mutex_);input=pair_;}
+    double accepted=0.;
+    const char * reason="not_intermediate_or_distant";
+    if(start && intermediate && distance<=.10) {
+      reason="missing_or_stale_pair";
+      try {
+        if(input && input->octomap.header.frame_id==planner_frame_ &&
+           input->source_octomap_generation==input->octomap_generation &&
+           !input->floor_session_id.empty() && input->session_generation!=0) {
+          const auto pair=frontier_exploration_ros2::decodeFloorSnapshot(*input);
+          const double age=pair?node_->now().seconds()-pair->source_stamp:INFINITY;
+          if(pair && age>=-.1 && age<=1.5) {
+            auto a=collision_config,b=collision_config;
+            const auto & f=*pair->floor;
+            const auto & info=f.info;
+            for(int i=0;i<=10;++i) {
+              const double u=i*.1;
+              const int x=std::floor((p.x+(terminal.x-p.x)*u-info.origin.position.x)/info.resolution);
+              const int y=std::floor((p.y+(terminal.y-p.y)*u-info.origin.position.y)/info.resolution);
+              if(x<0 || y<0 || x>=int(info.width) || y>=int(info.height) ||
+                  f.data[y*info.width+x]!=0) {
+                a.require_known_clearance=b.require_known_clearance=true;
+                a.infer_flat_support=b.infer_flat_support=false;
+              }
+            }
+            reason="support_plane";
+            if(!a.infer_flat_support || configureSupportPlane(a,*pair->tree,{p.x,p.y,p.z,yaw})) {
+              reason="dual_motion";
+              accepted=terminalConnection(*start,{terminal.x,terminal.y,terminal.z,terminal.yaw},
+                *pair->tree,*map,a,b,exploration_boundary_);
+              if(accepted>0.) {
+                std::scoped_lock lock(command_mutex_,surface_mutex_);
+                if(pair_!=input || surface_map_!=map || pose_tracker_.index()!=index ||
+                   stair_mode_.load() || stair_path_.load() || clearance_recovery_active_ ||
+                   pose_tracker_.terminal().x!=terminal.x || pose_tracker_.terminal().y!=terminal.y ||
+                   pose_tracker_.terminal().z!=terminal.z || pose_tracker_.terminal().yaw!=terminal.yaw) {
+                  accepted=0.;reason="input_changed";
+                }else{
+                  pose_tracker_.useVerifiedTerminal({start->x,start->y,start->z,start->yaw});
+                  reason="accepted";
+                }
+              }
+            }
+          }
+        }
+      }catch(const std::exception &){accepted=0.;reason="invalid_pair";}
+    }
+    RCLCPP_INFO(node_->get_logger(),
+      "Terminal check index=%zu goal=(%.4f,%.4f,%.4f) yaw=%.5f xy_error=%.5f yaw_error=%.5f GoalChecker=%s pair=%lu live=%.6f result=%s margin=%.3f",
+      index,terminal.x,terminal.y,terminal.z,terminal.yaw,distance,std::remainder(terminal.yaw-yaw,2*M_PI),
+      goal_checker?"control_active":"absent",input?input->octomap_generation:0UL,surface_stamp,reason,accepted);
+    if(accepted>0.) {
+      geometry_msgs::msg::TwistStamped stopped;
+      stopped.header.stamp=node_->now();stopped.header.frame_id=costmap_ros_->getBaseFrameID();
+      return stopped;  // Re-enter normal live sweep and speed checks next control tick.
+    }
+  }
   if(stalled_turn) {
     geometry_msgs::msg::PoseStamped failure;
     failure.header.stamp=node_->now();failure.header.frame_id=planner_frame_;

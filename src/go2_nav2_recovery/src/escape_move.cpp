@@ -293,6 +293,36 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
       initial.hard_overlap_cells);
   }
 
+  const auto error=[&](double px,double py) {
+    return observation_?std::hypot(px-observation_->first,py-observation_->second):
+      std::numeric_limits<double>::infinity();
+  };
+  const double start_error=error(x,y);
+  // Only change near-goal rankings among supported, swept 3D moves.
+  std::shared_ptr<const octomap::OcTree> tree;
+  go2_surface_3d_planner::SurfaceSearchConfig cfg;
+  std::optional<go2_surface_3d_planner::SurfacePoint> feet;
+  if(start_error<=.15) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const double age=(clock_->now()-surface_stamp_).seconds();
+    if(age<0 || age>1.5 || !surface_map_)return false;
+    tree=surface_map_;cfg.excluded_regions=excluded_regions_;
+  }
+  if(tree) {
+    try {
+      const auto tf=tf_->lookupTransform(global_frame_,"base_footprint",tf2::TimePointZero);
+      const double age=(clock_->now()-rclcpp::Time(tf.header.stamp)).seconds();
+      if(age<-.1 || age>.5)return false;
+      cfg.infer_flat_support=true;cfg.snap_radius=0.;
+      cfg.continuous_floor_region=continuous_floor_region_;
+      cfg.clearance_margin=std::max(.01,surface_target_gap_);
+      cfg.support_reference_height=0.;
+      const go2_surface_3d_planner::SurfacePoint origin{x,y,tf.transform.translation.z,yaw};
+      if(!go2_surface_3d_planner::configureSupportPlane(cfg,*tree,origin))return false;
+      feet=go2_surface_3d_planner::SurfaceGraph(*tree,cfg).snapToSurface(origin);
+      if(!feet)return false;
+    }catch(const tf2::TransformException &){return false;}
+  }
   double best_score = -std::numeric_limits<double>::infinity();
   int best_directions = 0;
   double selected_x = x;
@@ -329,8 +359,13 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
           continue;
         }
 
-        const double score =
-          100.0 * free_directions + 10.0 * candidate_clearance - distance;
+        if(tree) {
+          go2_surface_3d_planner::SurfaceGraph graph(*tree,cfg);
+          auto end=graph.snapToSurface({candidate_x,candidate_y,feet->z,yaw});
+          if(!end || !graph.isMotionValid(*feet,*end))continue;
+        }
+        const double score=escapeScore(free_directions,candidate_clearance,distance,
+                                       start_error,error(candidate_x,candidate_y));
         if (score > best_score) {
           best_score = score;
           selected_x = candidate_x;
@@ -379,6 +414,9 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
   stopRobot();
   geometry_msgs::msg::PoseStamped pose;
   surface_mode_=false;
+  observation_.reset();
+  if(global_frame_=="map" && command->target.z==1.)
+    observation_=std::make_pair(command->target.x,command->target.y);
   const bool clearance_only=command->target.z<0.0;
   prefer_nominal_=clearance_only;
   recovery_direction_.reset();

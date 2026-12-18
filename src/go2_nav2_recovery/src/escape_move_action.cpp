@@ -1,6 +1,7 @@
 #include "go2_nav2_recovery/escape_move_action.hpp"
 
 #include <cmath>
+#include "geometry_msgs/msg/pose_stamped.hpp"
 #include <memory>
 #include <string>
 
@@ -27,6 +28,15 @@ void EscapeMoveAction::on_tick()
   getInput("speed", speed);
   getInput("time_allowance", time_allowance);
   goal_.target.z = 0.0;
+  // Supply the current BT goal only as a ranking hint, never as a movement command.
+  geometry_msgs::msg::PoseStamped observation;
+  if(config().blackboard && config().blackboard->get("goal",observation) &&
+     observation.header.frame_id=="map" &&
+     std::isfinite(observation.pose.position.x) && std::isfinite(observation.pose.position.y)) {
+    goal_.target.x=observation.pose.position.x;
+    goal_.target.y=observation.pose.position.y;
+    goal_.target.z=1.;
+  }
   goal_.speed = static_cast<float>(std::abs(speed));
   const auto duration = rclcpp::Duration::from_seconds(time_allowance);
   goal_.time_allowance.sec = static_cast<int32_t>(duration.nanoseconds() / 1000000000LL);

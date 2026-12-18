@@ -240,3 +240,19 @@ TEST(PosePathTracker, LongFlatLegCanUseRaisedCeilingWithoutSkippingTurns) {
  EXPECT_LE(std::hypot(near.vx,near.vy),.06+1e-9);
  EXPECT_LE(std::abs(near.wz),.35+1e-9);
 }
+
+TEST(PosePathTracker, VerifiedTerminalBypassesStalledGridButNotFinalYaw)
+{
+  PosePathTracker t;
+  t.setPlan({{0,0,0,0},{0,0,0,.2},{.03,0,0,.45}});
+  t.command({0,0,.21,0},.2,.35,1.);
+  EXPECT_FALSE(t.turnStalled({0,0,.21,0},1.));
+  ASSERT_TRUE(t.turnStalled({0,0,.21,0},9.1));
+  ASSERT_TRUE(t.hasIntermediate());
+  t.useVerifiedTerminal({0,0,0,0});
+  EXPECT_GT(t.command({0,0,.21,0},.2,.35,1.).wz,0.);
+  EXPECT_EQ(t.index(),1u);
+  EXPECT_DOUBLE_EQ(t.currentTarget().x,.03);
+  EXPECT_DOUBLE_EQ(t.command({.03,0,.21,.45},.2,.35,1.).wz,0.);
+  EXPECT_EQ(t.index(),2u);
+}

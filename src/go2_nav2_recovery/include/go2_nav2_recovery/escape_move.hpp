@@ -42,6 +42,7 @@ private:
   bool surface_mode_{false};
   bool prefer_nominal_{false};
   std::optional<double> recovery_direction_;
+  std::optional<std::pair<double,double>> observation_;
   double surface_target_gap_{0.01};
   double best_surface_gap_{0.0};
   double current_surface_gap_{0.0};

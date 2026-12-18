@@ -23,6 +23,7 @@
 #include "go2_surface_3d_planner/surface_graph.hpp"
 #include "go2_surface_3d_planner/exploration_boundary.hpp"
 #include "octomap_msgs/msg/octomap.hpp"
+#include "frontier_exploration_ros2/msg/floor_map_snapshot.hpp"
 
 namespace scan_planner_nav2_controller
 {
@@ -111,6 +112,9 @@ private:
   std::atomic<bool> stair_mode_{false},stair_path_{false};
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stair_mode_sub_;
   std::optional<go2_surface_3d_planner::SurfaceSearchConfig> last_support_plane_;
+  using Snapshot=frontier_exploration_ros2::msg::FloorMapSnapshot;
+  rclcpp::Subscription<Snapshot>::SharedPtr pair_sub_;
+  Snapshot::ConstSharedPtr pair_;
   std::mutex surface_mutex_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr reservations_sub_;
   std::vector<go2_surface_3d_planner::SurfaceExclusionRegion> reservations_;

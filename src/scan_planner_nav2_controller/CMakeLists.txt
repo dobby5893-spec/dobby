@@ -8,6 +8,7 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 
 find_package(ament_cmake REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(frontier_exploration_ros2 REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(nav2_core REQUIRED)
 find_package(go2_nav2_recovery REQUIRED)
@@ -29,6 +30,7 @@ target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(${PROJECT_NAME}
+  frontier_exploration_ros2
   go2_surface_3d_planner octomap_msgs go2_nav2_recovery geometry_msgs std_msgs nav2_core nav2_costmap_2d nav_msgs pluginlib rclcpp
   rclcpp_lifecycle tf2 tf2_geometry_msgs tf2_ros)
 
@@ -51,6 +53,7 @@ install(FILES scan_planner_controller.xml DESTINATION share/${PROJECT_NAME})
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME})
 ament_export_dependencies(
+  frontier_exploration_ros2
   geometry_msgs std_msgs nav2_core nav2_costmap_2d nav_msgs pluginlib rclcpp
   rclcpp_lifecycle tf2 tf2_geometry_msgs tf2_ros)
 ament_package()

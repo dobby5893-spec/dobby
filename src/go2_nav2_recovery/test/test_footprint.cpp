@@ -15,6 +15,11 @@ void check(bool condition, const char * message)
 
 int main()
 {
+  using go2_nav2_recovery::escapeScore;
+  check(escapeScore(2,.1,.1,.03,.09)>escapeScore(6,.3,.9,.03,.92),
+        "near observation pulled away");
+  check(escapeScore(2,.1,.1,2.,1.9)<escapeScore(6,.3,.9,2.,2.9),
+        "ordinary escape ranking changed");
   nav2_costmap_2d::Costmap2D map(100, 100, 0.02, -1.0, -1.0, 0);
   std::vector<geometry_msgs::msg::Point> footprint(4);
   footprint[0].x = 0.28; footprint[0].y = 0.18;
