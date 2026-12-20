@@ -265,7 +265,7 @@ struct ActiveResidualNodeTestAccess {
    EXPECT_FALSE(n.residual_commitment_);
    EXPECT_FALSE(n.preferIngressReview(true));
  }
- static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false,bool veto=false) {
+ static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false,bool veto=false,bool blocked=false) {
   struct ReviewDirectory {
    std::filesystem::path path=std::filesystem::temp_directory_path()/("go2-review-"+newSessionIdentity());
    ~ReviewDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
@@ -346,6 +346,19 @@ struct ActiveResidualNodeTestAccess {
    unsigned station=0;
    for(int cell:entrances) {
     ++station;
+    if(station==3 && blocked) {
+      const auto & r=n.floor_termination_.reviews().at(review_id);
+      const auto tried=r.tried;
+      ASSERT_EQ(r.observed.size(),2u);
+      n.residual_phase_=FrontierExplorerNode::ResidualPhase::Navigating;
+      n.residual_region_=41;n.residual_option_.emplace();
+      n.residual_option_->ingress_review=review_id;n.residual_option_->cell=17;
+      n.finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");
+      ASSERT_TRUE(n.residual_commitment_);
+      EXPECT_EQ(n.residual_commitment_->station_vetoes.count(17),1u);
+      EXPECT_EQ(n.residual_commitment_->execution_vetoes,1u);
+      EXPECT_EQ(r.tried,tried);EXPECT_EQ(r.observed.size(),2u);
+    }
     if(station==2 && veto) {
       const auto & r=n.floor_termination_.reviews().at(review_id);
       const auto tried=r.tried;const auto observed_before=r.observed;
@@ -600,6 +613,17 @@ protected:
  std::shared_ptr<rclcpp_action::ServerGoalHandle<Nav>> held;
  bool plan_ok=true,nav_ok=true,move_actual=true,hold_nav=false,snap_returned_height=false;int navigation_calls=0,cancel_calls=0;double x=.5,y=1.5;
 };
+TEST_F(ActiveResidualNode, ParkedExecutionVetoPreservesTwoEntrancesAndCertifiesOnce) {
+ A::reviewEntrance(*n,false,true,true,false,true);
+}
+TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
+ ResidualCommitment c;
+ EXPECT_FALSE(c.vetoExecution(17,false));
+ EXPECT_TRUE(c.station_vetoes.empty());
+ EXPECT_TRUE(c.vetoExecution(17,true));
+ EXPECT_TRUE(c.vetoExecution(18,true));
+ EXPECT_FALSE(c.vetoExecution(19,true));
+}
 TEST_F(ActiveResidualNode, PartialReviewReselectsAfterVetoAndCertifiesOnce) {
  A::reviewEntrance(*n,false,true,true,true);
 }

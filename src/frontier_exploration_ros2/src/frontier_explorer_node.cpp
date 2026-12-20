@@ -709,6 +709,11 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
         occupancyGridCallback(pair->floor);
       }
     });
+  station_blocked_sub_=create_subscription<geometry_msgs::msg::PoseStamped>(
+    "/planning/go2_station_blocked",4,[this](geometry_msgs::msg::PoseStamped::ConstSharedPtr event){
+      if(residual_phase_==ResidualPhase::Navigating && !residual_cancel_outcome_)
+        station_blocked_=*event;
+    });
   residual_compute_client_=rclcpp_action::create_client<ResidualCompute>(this,"/compute_path_to_pose");
   callbacks.residual_task_pending=[this]() {
     return runtime_state_==RuntimeState::RUNNING &&

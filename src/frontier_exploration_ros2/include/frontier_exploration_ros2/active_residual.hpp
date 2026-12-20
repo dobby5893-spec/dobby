@@ -124,6 +124,16 @@ struct ResidualCommitment {
  // Scoped to one supplementary observation. Never a visit or a map obstacle.
  static constexpr unsigned max_reselections=3;
  std::set<int> station_vetoes{};
+ unsigned execution_vetoes{};
+ bool vetoExecution(int cell,bool safe) {
+   if(!safe || cell<0 || pending_refresh || execution_vetoes>=2 ||
+      stations+execution_vetoes+1>=max_stations || station_vetoes.count(cell))return false;
+   const auto review=view.ingress_review;
+   view=SpatialAttempt{};view.ingress_review=review;region_only=true;
+   alternate=false;replans=0;
+   station_vetoes.insert(cell);++execution_vetoes;
+   return true;
+ }
  unsigned refresh_misses{0};
  enum class Binding {Ready,Pending,Expired,Retired,Terminal};
  Binding bind(bool accepted,bool pending,bool terminal,bool installed) {

@@ -175,7 +175,12 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   option.nav_checked=false;
   const unsigned reached=residual_commitment_?residual_commitment_->reached+1:1;
   const unsigned stations=residual_commitment_?residual_commitment_->stations:0;
+  auto previous=std::move(residual_commitment_);
   residual_commitment_=ResidualCommitment{residual_region_,option,reached,now};
+  if(previous && previous->matches(residual_region_,option.ingress_review)){
+    residual_commitment_->station_vetoes=std::move(previous->station_vetoes);
+    residual_commitment_->execution_vetoes=previous->execution_vetoes;
+  }
   residual_commitment_->stations=stations;
   RCLCPP_INFO(get_logger(),"Residual %s region=%lu review=%d cell=%d leg=%u remaining=%.3f",
     reached==1?"lock":"progress",residual_region_,option.ingress_review,option.cell,reached,option.remaining_arc);
@@ -187,6 +192,26 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   entrance_search_requested_=true;
   RCLCPP_INFO(get_logger(),"Residual prefix reached region=%lu review=%d cell=%d remaining=%.2f",
     residual_region_,option.ingress_review,option.cell,option.remaining_arc);
+ }else if(residual_option_ && residual_phase_==ResidualPhase::Navigating &&
+          outcome==SpatialOutcome::NavigationFailed && std::string_view(reason)=="station_execution_blocked"){
+  const int id=residual_option_->ingress_review;
+  auto review=floor_termination_.reviews().find(id);
+  if(id && review!=floor_termination_.reviews().end() && !review->second.covered() &&
+     !residual_option_->prefix && !residual_cancel_outcome_ &&
+     active_residual_epoch_==residual_context_ && runtime_state_==RuntimeState::RUNNING && !random_stair_mode_){
+    if(!residual_commitment_){
+      SpatialAttempt initial;initial.ingress_review=id;
+      residual_commitment_=ResidualCommitment{residual_region_,initial,0,now};
+    }
+    auto & c=*residual_commitment_;
+    if(c.matches(residual_region_,id) && c.vetoExecution(residual_option_->cell,true)){
+      review_cursors_.erase(id);review_remaining_.erase(id);
+      entrance_search_requested_=ingress_review_requested_=true;
+      RCLCPP_INFO(get_logger(),"Station execution retry id=%d cell=%d count=%u covered=%zu",
+        id,residual_option_->cell,c.execution_vetoes,review->second.observed.size());
+    }else releaseResidualCommitment("station_execution_budget_or_context");
+  }else releaseResidualCommitment("station_execution_not_eligible");
+  // Never persist this veto, credit a scan or record an executed visit.
  }else if(residual_option_ && residual_phase_==ResidualPhase::CheckingPath &&
     (outcome==SpatialOutcome::StaleMap || outcome==SpatialOutcome::MapInsufficient) &&
     (std::string_view(reason)=="returned_endpoint_support_or_clearance_changed" ||
@@ -280,6 +305,20 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
  if(dispatch!=residual_dispatch_ || residual_phase_!=ResidualPhase::Navigating || !residual_option_)return;
  if(residual_cancel_outcome_){finishResidualAttempt(*residual_cancel_outcome_,residual_cancel_reason_);return;}
  if(active_residual_epoch_!=residual_context_ || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_){finishResidualAttempt(SpatialOutcome::StaleMap,"navigation_context_changed");return;}
+ if(status==action_msgs::msg::GoalStatus::STATUS_ABORTED && station_blocked_ &&
+    residual_option_->ingress_review && !residual_option_->prefix){
+   const auto & e=*station_blocked_;
+   const auto & goal=residual_requested_goal_;
+   const double stamp=rclcpp::Time(e.header.stamp).seconds();
+   const double age=get_clock()->now().seconds()-stamp;
+   const auto & p=e.pose.position;const auto & g=goal.pose.position;
+   if(stamp>residual_nav_started_ && age>=0. && age<1. &&
+      e.header.frame_id==goal.header.frame_id && std::hypot(p.x-g.x,p.y-g.y)<.025 &&
+      std::abs(std::remainder(residualYaw(e.pose.orientation)-residualYaw(goal.pose.orientation),2*M_PI))<.03 &&
+      getCurrentPose() && measuredClearanceRestored(true)){
+     finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");return;
+   }
+ }
  if(status!=action_msgs::msg::GoalStatus::STATUS_SUCCEEDED){finishResidualAttempt(SpatialOutcome::NavigationFailed);return;}
  const auto actual=getCurrentPose();
  if(!actual || std::hypot(actual->position.x-residual_option_->destination().x,actual->position.y-residual_option_->destination().y)>surface_goal_config_.goal_tolerance ||
@@ -565,6 +604,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
    residual_region_,residual_option_->ingress_review,int(bool(residual_option_->prefix)),
    target.x,target.y,residual_option_->pose.x,residual_option_->pose.y);
  residual_option_->nav_checked=true;residual_phase_=ResidualPhase::Navigating;residual_dispatch_=core_->current_dispatch_id+1;
+ station_blocked_.reset();
  residual_nav_started_=get_clock()->now().seconds();
  residual_nav_watchdog_=create_wall_timer(std::chrono::seconds(1),[this] {
   if(residual_phase_==ResidualPhase::Navigating)serviceActiveResidual();

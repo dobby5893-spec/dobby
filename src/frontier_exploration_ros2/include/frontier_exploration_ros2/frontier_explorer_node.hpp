@@ -164,6 +164,8 @@ private:
   void dispatchResidualPath();
   std::optional<nav_msgs::msg::Path> residual_path_;
   geometry_msgs::msg::PoseStamped residual_requested_goal_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr station_blocked_sub_;
+  std::optional<geometry_msgs::msg::PoseStamped> station_blocked_;
   const char * residual_scan_gate_{"await_baseline"};
   const char * residual_wait_reason_{"await_path_result"};
   void considerResidualCompletion(const ResidualAudit &,const PairedFloorMap &,const octomap::OcTree *,double now);
