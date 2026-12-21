@@ -3,6 +3,8 @@
 #include "frontier_exploration_ros2/residual_region_audit.hpp"
 #include "frontier_exploration_ros2/floor_termination.hpp"
 
+#include "frontier_exploration_ros2/floor_ingress_diagnostics.hpp"
+#include <sstream>
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
 #include <thread>
@@ -378,7 +380,33 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   RCLCPP_INFO(logger,"Floor inventory ingress start generation=%lu",pair.version.octomap_generation);
   const OccupancyGrid2d grid(pair.floor);
   const auto model=floorIngressModel(config);
-  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition);
+  detail::StairEvidence trace;
+  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace);
+  int sx,sy;
+  if(transition && ingress.complete && ingress.has_stair_section && !trace.domains.empty() &&
+     grid.worldToMapNoThrow(start.first,start.second,sx,sy)) {
+    const int w=grid.getSizeX(),h=grid.getSizeY();
+    std::vector<uint8_t> inside(w*h);
+    for(int i=0;i<w*h;++i)
+      inside[i]=is_inside_exploration_boundary(grid.mapToWorld(i%w,i/w),boundary,margin);
+    const auto paths=diagnoseIngressSources(ingress,trace.domains,w,h,sy*w+sx,
+      pair.floor->info.origin.position.z,model.step,transition->data,inside,&trace);
+    int local=0,external=0,count=0,targets=0;
+    std::ostringstream gaps;
+    for(int i=0;i<w*h;++i)if(inside[i] && pair.floor->data[i]<0) {
+      count+=verifiedTransitionCell(*pair.floor,*transition,ingress,i);
+      if(transition->data[i]!=100)continue;
+      ++targets;
+      const bool a=paths.in_bounds_only[i],b=paths.out_of_bounds_bypass[i],c=paths.border_seed[i];
+      local+=a;external+=b || c;
+      if((a || b || c) && local+external<=12) {
+        const auto xy=grid.mapToWorld(i%w,i/w);
+        gaps<<i<<'('<<xy.first<<','<<xy.second<<')'<<(a?"inside":"")<<(b?"+return":"")<<(c?"+border":"")<<' ';
+      }
+    }
+    RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d in_bounds_blocked=%d bypass_reentry_blocked=%d transition_cells=%d gaps_sample=%s",
+      pair.version.octomap_generation,targets,targets && !local,targets && !external,count,gaps.str().c_str());
+  }
   report("ingress",begin,5000.);
   FloorInventory result;
   result.origin=start;

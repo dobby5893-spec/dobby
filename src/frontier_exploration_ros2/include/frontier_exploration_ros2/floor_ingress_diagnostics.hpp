@@ -17,7 +17,8 @@ struct IngressSources {
 };
 inline IngressSources diagnoseIngressSources(const FloorIngress & g,
   const detail::HeightDomains & domains,int w,int h,int start,double floor,double step,
-  const std::vector<int8_t> & hint,const std::vector<uint8_t> & inside)
+  const std::vector<int8_t> & hint,const std::vector<uint8_t> & inside,
+  const detail::StairEvidence * trace=nullptr)
 {
   const size_t n=domains.size();
   if(!g.complete || !g.bounded_complete || w<=0 || h<=0 || size_t(w)*h!=n ||
@@ -25,9 +26,12 @@ inline IngressSources diagnoseIngressSources(const FloorIngress & g,
      g.possible.size()!=n || g.ordinary_possible.size()!=n || g.nominal_possible.size()!=n)
     throw std::invalid_argument("Incomplete ingress diagnostics");
   auto allowed=[&](int i) {
+    if(trace)return g.possible[i] && trace->measured[i]!=2 &&
+      !(trace->measured[i] && !g.nominal_possible[i] && !g.ordinary_possible[i]);
     return g.possible[i] && hint[i]!=90 &&
       !(hint[i]==100 && !g.nominal_possible[i] && !g.ordinary_possible[i]);
   };
+  const auto * portals=trace && !trace->portals.blocked.empty()?&trace->portals:nullptr;
   // Track both histories per cell AND height. Subtracting two floods would
   // hide a bypass wherever a local route happens to exist too.
   detail::HeightDomains reached(2*n);
@@ -49,12 +53,17 @@ inline IngressSources diagnoseIngressSources(const FloorIngress & g,
     for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
       const int x=cell%w+dx,y=cell/w+dy;
       if((!dx && !dy) || x<0 || y<0 || x>=w || y>=h)continue;
-      for(auto z:reached[key])offer(y*w+x,key>=n,z.first-step-1e-8,z.second+step+1e-8);
+      for(auto z:reached[key])for(auto to:domains[y*w+x]) {
+        const double delta=step+1e-8;
+        if(portals && !portals->open(cell,dx,dy,z,to,delta))continue;
+        const double lo=std::max(z.first-delta,to.first),hi=std::min(z.second+delta,to.second);
+        if(lo<=hi)offer(y*w+x,key>=n,lo,hi);
+      }
     }
   }
   IngressSources result;
   result.border_seed=detail::floodFeet(domains,w,h,1,-1,floor,step,true,allowed,
-    std::chrono::steady_clock::time_point::max());
+    std::chrono::steady_clock::time_point::max(),portals);
   for(size_t i=0;i<n;++i) {
     result.in_bounds_only.push_back(inside[i] && !reached[i].empty());
     result.out_of_bounds_bypass.push_back(inside[start] && inside[i] && !reached[n+i].empty());
