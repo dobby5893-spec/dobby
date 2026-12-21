@@ -795,3 +795,13 @@ TEST(ActiveResidual, TemporaryVetoSkipsOnlyStationAndRetainsDualMapChecks) {
  EXPECT_EQ(next.region.attempts.count(first.selected->cell),0u);
  EXPECT_EQ(recheckReviewRoute(*p,*live,body,feet,*next.selected,next.selected_path,cfg,sensor(),{},0),nullptr);
 }
+
+TEST(ActiveResidual, DispatchTfUsesQueryCompletionTime) {
+ const int64_t early=1000000000, latest=1200000000, after=1230000000;
+ EXPECT_FALSE(dispatchTfFresh(early-latest));
+ EXPECT_TRUE(dispatchTfFresh(after-latest));
+ EXPECT_TRUE(dispatchTfFresh(-100000000));
+ EXPECT_TRUE(dispatchTfFresh(500000000));
+ EXPECT_FALSE(dispatchTfFresh(500000001));
+ EXPECT_FALSE(dispatchTfFresh(-100000001));
+}

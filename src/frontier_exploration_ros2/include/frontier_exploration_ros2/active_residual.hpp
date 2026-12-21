@@ -4,6 +4,9 @@
 #include <set>
 #include <deque>
 namespace frontier_exploration_ros2 {
+inline bool dispatchTfFresh(int64_t age_ns) {
+ return age_ns>=-100000000LL && age_ns<=500000000LL;
+}
 inline void sealSpatialDependency(AuditMapEvidence & evidence,MapDependency dependency,
  const PairedFloorMap & pair)
 {

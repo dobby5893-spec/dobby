@@ -167,6 +167,9 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr station_blocked_sub_;
   std::optional<geometry_msgs::msg::PoseStamped> station_blocked_;
   const char * residual_scan_gate_{"await_baseline"};
+  unsigned dispatch_ticks_{},wait_transitions_{};
+  std::map<std::string,unsigned> dispatch_counts_;
+  void traceDispatch(const char * reason);
   const char * residual_wait_reason_{"await_path_result"};
   void considerResidualCompletion(const ResidualAudit &,const PairedFloorMap &,const octomap::OcTree *,double now);
   using ResidualCompute=nav2_msgs::action::ComputePathToPose;
