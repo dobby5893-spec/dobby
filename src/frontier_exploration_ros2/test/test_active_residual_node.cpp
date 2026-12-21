@@ -265,7 +265,7 @@ struct ActiveResidualNodeTestAccess {
    EXPECT_FALSE(n.residual_commitment_);
    EXPECT_FALSE(n.preferIngressReview(true));
  }
- static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false,bool veto=false,bool blocked=false) {
+ static void reviewEntrance(FrontierExplorerNode & n,bool open,bool covered,bool multi=false,bool veto=false,bool blocked=false,bool restart=false) {
   struct ReviewDirectory {
    std::filesystem::path path=std::filesystem::temp_directory_path()/("go2-review-"+newSessionIdentity());
    ~ReviewDirectory() {std::error_code error;std::filesystem::remove_all(path,error);}
@@ -301,6 +301,10 @@ struct ActiveResidualNodeTestAccess {
   original->version.source_digest=digest(*tree);
   original->source_stamp_ns=n.now().nanoseconds()-100000000;
   const auto schema=floorSchemaDigest(*floor);
+  if(restart) {
+   for(int i=0;i<20;++i)floor->data[50+i*2]=-1;
+   original->version.floor_digest=floorDigest(*floor);
+  }
   const auto entrances=ingressReviewEntrances(OccupancyGrid2d(floor),cells);
   ASSERT_TRUE(inspectFloorIngress(*original,{.5,1.5},model,
     std::chrono::steady_clock::now()+std::chrono::seconds(1)).excludes(cells));
@@ -443,6 +447,26 @@ struct ActiveResidualNodeTestAccess {
    ASSERT_TRUE(saved);
    EXPECT_EQ(saved->cells,cells);
    EXPECT_TRUE(finalIngressSourceValid(*saved,{directory.path},"review-task",schema,model));
+   if(restart) {
+    for(int i=0;i<20;++i) {
+     auto provisional=witness;provisional.cells={50+i*2};provisional.entrances={51+i*2};
+     ASSERT_TRUE(writeFloorTermination(directory.path,provisional));
+     ProvisionalIngress pending;
+     pending.cells=provisional.cells;pending.entrances=provisional.entrances;
+     pending.source_digest=original->version.source_digest;
+     pending.source_generation=original->version.octomap_generation;
+     pending.witness=terminationRecordName(provisional);
+     ASSERT_GT(n.floor_termination_.provision(pending),0);
+    }
+    ASSERT_TRUE(n.floor_termination_.saveReviews(directory.path,model));
+    n.floor_termination_=FloorTerminationMask{};
+    n.restoreFloorTerminations(*current);
+    ASSERT_FALSE(n.ingress_record_fault_);
+    EXPECT_EQ(n.floor_termination_.reviews().size(),20u);
+    EXPECT_EQ(n.floor_termination_.finalized().size(),1u);
+    EXPECT_TRUE(n.floor_termination_.contains(cells.front()));
+    EXPECT_EQ(n.floor_termination_.reviewOf(cells.front()),0);
+   }
   }
  }
  static void pauseWithExistingProofs(FrontierExplorerNode & n) {
@@ -637,6 +661,9 @@ TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
  EXPECT_TRUE(c.vetoExecution(17,true));
  EXPECT_TRUE(c.vetoExecution(18,true));
  EXPECT_FALSE(c.vetoExecution(19,true));
+}
+TEST_F(ActiveResidualNode, RestartRestoresTwentyReviewsAndExcludesFinal) {
+ A::reviewEntrance(*n,false,true,true,false,false,true);
 }
 TEST_F(ActiveResidualNode, PartialReviewReselectsAfterVetoAndCertifiesOnce) {
  A::reviewEntrance(*n,false,true,true,true);

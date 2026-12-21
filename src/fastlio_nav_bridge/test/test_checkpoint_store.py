@@ -124,3 +124,34 @@ def test_exact_floor_identity_and_rotation(tmp_path):
     saved_path.write_text(json.dumps(bad))
     with pytest.raises(ValueError, match='bit mismatch'):
         restore_floor_state(saved_path)
+
+
+def test_final_snapshot_survives_restart_and_four_rotations(tmp_path):
+    """Storage contract only. The Explorer integration test verifies physical proofs."""
+    import hashlib
+    from frontier_exploration_ros2.msg import FloorMapSnapshot
+    from rclpy.serialization import deserialize_message, serialize_message
+    msg = FloorMapSnapshot()
+    msg.task_id, msg.floor_session_id = 'task', 'session'
+    msg.octomap_generation = 7
+    grid = msg.floor_map
+    grid.info.width, grid.info.height, grid.info.resolution = 50, 20, .1
+    prefix = f'go2-ingress-task_{_floor_schema(grid)}_'
+    final = prefix + 'final_21.cdr'
+    review = prefix + 'reviews.cdr'
+    payload = serialize_message(msg)
+    records = {prefix + f'provisional_{i}.cdr': payload for i in range(21)}
+    records.update({final: payload, review: ('20 1\n' + final).encode()})
+    digest = hashlib.sha256(payload).hexdigest()
+    metadata = dict(state(), floor=dict(task_id='task', active_floor_z=0.))
+    first = save_checkpoint(tmp_path, metadata, dict(records, **{'map.ot': b'm'}))
+    restore_ingress_files(tmp_path, first, json.loads((first / 'state.json').read_text()))
+    for _ in range(4):
+        entries = collect_ingress_witnesses(tmp_path, None, 'task')
+        latest = save_checkpoint(tmp_path, metadata, dict(entries, **{'map.ot': b'm'}))
+        assert load_checkpoint(tmp_path)[0] == latest
+        assert (latest / review).read_bytes() == records[review]
+        raw = (latest / final).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == digest
+        assert deserialize_message(raw, FloorMapSnapshot).octomap_generation == 7
+    assert not first.exists()

@@ -829,6 +829,44 @@ TEST(FloorIngress, UnmarkedUpperLandingRequiresEveryEntranceToCrossMeasuredStair
   g.possible[18]=1;g.complete=false;EXPECT_FALSE(landing());
 }
 
+TEST(FloorIngress, PortalNeedsMeasuredCollisionAcrossWholeHeightBand)
+{
+  detail::StairPortals gates;gates.reset(5,5);
+  // East and north cells meet at vertex (2,2); both centres may be free.
+  gates.add(12,.22,.22,.04,.04,.18*.18,-.3,.3);
+  EXPECT_FALSE(gates.open(7,-1,1,{0,0},{0,.1},.12));
+  EXPECT_FALSE(gates.open(11,1,-1,{0,0},{0,.1},.12));
+  EXPECT_TRUE(gates.open(7,-1,1,{.35,.4},{.4,.5},.12));
+  EXPECT_TRUE(gates.open(11,1,0,{0,0},{0,0},.12));
+}
+
+TEST(FloorIngress, MeasuredSectionAndSolidFacesKeepUnknownInteriorButNeverSealOpenRooms)
+{
+  for(int variant=0;variant<4;++variant) {
+    ObservedEntrance f(14,false);
+    for(int y=0;y<f.height;++y)for(int x=0;x<f.width;++x) {
+      if(x<20 || x>40 || y<9 || y>26)continue;
+      if(x!=40 && y!=9 && y!=26)continue;
+      if(variant==1 && x==40 && y>10 && y<25)continue;
+      if(variant==2 && y==26 && x>21 && x<39)continue;
+      if(variant==3 && x==40) {
+        f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,1.025),3.f);
+      }else f.wall(x,y,true);
+    }
+    auto hint=*f.floor;hint.data.assign(f.width*f.height,0);
+    for(int y=9;y<=26;++y)hint.data[y*f.width+20]=90;
+    const int landing=18*f.width+30;
+    hint.data[landing]=100;
+    auto check=[&] {
+      const auto g=inspectFloorIngress(f.pair(),f.start,f.model,Clock::time_point::max(),&hint);
+      EXPECT_TRUE(g.complete);
+      return verifiedTransitionCell(*f.floor,hint,g,landing);
+    };
+    EXPECT_EQ(check(),variant==0)<<variant;
+    EXPECT_EQ(f.floor->data[landing],-1);
+  }
+}
+
 TEST(FloorIngress, LowMeasuredSectionSeparatesLandingButNotFlatSidePassage)
 {
   FloorIngress g;
