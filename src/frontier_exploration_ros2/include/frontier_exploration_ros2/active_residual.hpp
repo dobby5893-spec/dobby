@@ -128,6 +128,15 @@ struct ResidualCommitment {
  static constexpr unsigned max_reselections=3;
  std::set<int> station_vetoes{};
  unsigned execution_vetoes{};
+ unsigned dispatch_retries{};
+ bool retryDispatch(bool healthy) {
+   if(!healthy || dispatch_retries>=2 || stations>=max_stations || reached>=max_prefixes)return false;
+   ++dispatch_retries;
+   const int id=view.ingress_review;
+   view=SpatialAttempt{};view.ingress_review=id;
+   region_only=true;alternate=false;
+   return true;
+ }
  bool vetoExecution(int cell,bool safe) {
    if(!safe || cell<0 || pending_refresh || execution_vetoes>=2 ||
       stations+execution_vetoes+1>=max_stations || station_vetoes.count(cell))return false;

@@ -180,6 +180,7 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   if(previous && previous->matches(residual_region_,option.ingress_review)){
     residual_commitment_->station_vetoes=std::move(previous->station_vetoes);
     residual_commitment_->execution_vetoes=previous->execution_vetoes;
+    residual_commitment_->dispatch_retries=previous->dispatch_retries;
   }
   residual_commitment_->stations=stations;
   RCLCPP_INFO(get_logger(),"Residual %s region=%lu review=%d cell=%d leg=%u remaining=%.3f",
@@ -212,6 +213,33 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
     }else releaseResidualCommitment("station_execution_budget_or_context");
   }else releaseResidualCommitment("station_execution_not_eligible");
   // Never persist this veto, credit a scan or record an executed visit.
+ }else if(residual_option_ && residual_phase_==ResidualPhase::CheckingPath &&
+          outcome==SpatialOutcome::Timeout && residual_commitment_ &&
+          residual_commitment_->matches(residual_region_,residual_option_->ingress_review)){
+   const int id=residual_option_->ingress_review;
+   auto review=floor_termination_.reviews().find(id);
+   const bool session=!managed_floor_sessions_ || (!floor_session_paused_ && !floor_session_fenced_ && !floor_clock_rewound_.load() &&
+     floor_session_.phase==msg::FloorSession::ACTIVE && floor_session_.generation &&
+     std::chrono::duration<double>(std::chrono::steady_clock::now()-floor_session_seen_).count()<floor_session_lease_s_);
+   bool fresh=false;
+   try {
+     const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+     fresh=dispatchTfFresh(get_clock()->now().nanoseconds()-rclcpp::Time(feet.header.stamp).nanoseconds());
+   }catch(const tf2::TransformException &) {}
+   const bool healthy=session && fresh && !residual_localization_missing_ &&
+     active_residual_epoch_==residual_context_ && runtime_state_==RuntimeState::RUNNING &&
+     !random_stair_mode_ && !residual_cancel_outcome_ && core_ && !core_->goal_in_progress &&
+     (id ? review!=floor_termination_.reviews().end() && !review->second.covered() :
+           region!=active_residual_.regions.end());
+   if(residual_commitment_->retryDispatch(healthy)){
+     review_cursors_.erase(id);review_remaining_.erase(id);
+     if(id && review->second.attempts){--review->second.attempts;saveIngressReviewProgress();}
+     entrance_search_requested_=true;
+     if(id)ingress_review_requested_=true;
+     RCLCPP_INFO(get_logger(),"Dispatch retry token=%lu region=%lu id=%d count=%u last=%s",
+       residual_token_,residual_region_,id,residual_commitment_->dispatch_retries,reason);
+   }else releaseResidualCommitment(!session?"dispatch_session_invalid":!fresh?"dispatch_tf_unhealthy":
+     !healthy?"dispatch_context_invalid":"dispatch_retry_limit");
  }else if(residual_option_ && residual_phase_==ResidualPhase::CheckingPath &&
     (outcome==SpatialOutcome::StaleMap || outcome==SpatialOutcome::MapInsufficient) &&
     (std::string_view(reason)=="returned_endpoint_support_or_clearance_changed" ||
@@ -249,8 +277,9 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   if(residual_option_->arrived && residual_option_->ingress_review && !residual_option_->fresh_cloud)
    RCLCPP_INFO(get_logger(),"Review settlement id=%d new=0 certificate=no_valid_paired_scan outcome=%s",
      residual_option_->ingress_review,spatialOutcomeName(outcome));
-  if(residual_option_->ingress_review) {
-   auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
+  if(v.ingress_review && v.arrived && v.fresh_cloud && !v.prefix &&
+     std::string_view(reason)=="paired_ingress_review_scan") {
+   auto review=floor_termination_.reviews().find(v.ingress_review);
    if(review!=floor_termination_.reviews().end()) {
     review->second.tried.insert(residual_option_->cell);
     saveIngressReviewProgress();

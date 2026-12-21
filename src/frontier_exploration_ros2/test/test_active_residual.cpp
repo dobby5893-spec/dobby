@@ -805,3 +805,11 @@ TEST(ActiveResidual, DispatchTfUsesQueryCompletionTime) {
  EXPECT_FALSE(dispatchTfFresh(500000001));
  EXPECT_FALSE(dispatchTfFresh(-100000001));
 }
+
+TEST(ActiveResidual, DispatchBudgetAndSafety) {
+ ResidualCommitment c;c.view.ingress_review=3;c.stations=1;
+ EXPECT_FALSE(c.retryDispatch(false));
+ EXPECT_TRUE(c.retryDispatch(true));EXPECT_TRUE(c.region_only);
+ EXPECT_EQ(c.view.ingress_review,3);
+ EXPECT_TRUE(c.retryDispatch(true));EXPECT_FALSE(c.retryDispatch(true));
+}

@@ -360,6 +360,20 @@ struct ActiveResidualNodeTestAccess {
       EXPECT_EQ(r.tried,tried);EXPECT_EQ(r.observed.size(),2u);
     }
     if(station==2 && veto) {
+      pose(n,.5,1.5);
+      n.residual_phase_=FrontierExplorerNode::ResidualPhase::CheckingPath;
+      n.residual_region_=41;n.residual_option_.emplace();
+      n.residual_option_->ingress_review=review_id;n.residual_option_->cell=17;
+      n.finishResidualAttempt(SpatialOutcome::Timeout,"observation_tf_stale");
+      ASSERT_TRUE(n.residual_commitment_);
+      EXPECT_EQ(n.residual_commitment_->dispatch_retries,1u);
+      EXPECT_EQ(n.floor_termination_.reviews().at(review_id).observed.size(),1u);
+      EXPECT_FALSE(n.floor_termination_.reviews().at(review_id).tried.count(17));
+      ASSERT_TRUE(n.floor_termination_.saveReviews(directory.path,model));
+      FloorTerminationMask restored;restored.reset("review-task",schema,floor->data.size());
+      ASSERT_TRUE(restored.loadReviews(directory.path/(terminationFilePrefix("review-task",schema)+"reviews.cdr"),model));
+      EXPECT_EQ(restored.reviews().begin()->second.tried,std::set<int>{1});
+      EXPECT_EQ(restored.reviews().begin()->second.observed.size(),1u);
       const auto & r=n.floor_termination_.reviews().at(review_id);
       const auto tried=r.tried;const auto observed_before=r.observed;
       ASSERT_TRUE(n.handleStationVeto(41,review_id,17,"visibility"));
