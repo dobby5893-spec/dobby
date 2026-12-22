@@ -139,10 +139,16 @@ public:
   // A projected hit is attributable only when the navigation cell and
   // the source slice describe exactly the same square and both mark it
   // occupied. Unknowns, inflation, and unmatched obstacle hits remain vetoes.
+  struct Conflict {
+    const char * reason="projection_input_invalid";
+    int x=-1,y=-1,cost=-1,observed=-1;
+    double wx=NAN,wy=NAN;
+    bool local=false;
+  };
   static bool projectionTransitCurrent(
     const OccupancyGrid2d & floor, const OccupancyGrid2d & global, const OccupancyGrid2d & local,
     const std::string & frame, const std::vector<go2_surface_3d_planner::SurfacePoint> & path,
-    const go2_surface_3d_planner::SurfaceSearchConfig & body,bool verified_unknown=false)
+    const go2_surface_3d_planner::SurfaceSearchConfig & body,bool verified_unknown=false,Conflict * conflict=nullptr)
   {
     if (!valid(floor,frame) || !valid(global,frame) || !valid(local,frame) || path.empty()) {
       return false;
@@ -180,6 +186,8 @@ public:
           const int observed=floor.getCost(fx,fy);
           const bool attributed_unknown=verified_unknown && observed<0 && (cost<0 || cost==0);
           if ((cost!=0 || observed!=0) && !(cost==100 && observed==100) && !attributed_unknown) {
+            if(conflict)*conflict={cost>0 && observed!=100?"dynamic_costmap_conflict":"projection_conflict",
+              x,y,cost,observed,position.first,position.second,rolling};
             return false;
           }
         }

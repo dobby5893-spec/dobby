@@ -344,6 +344,18 @@ struct ActiveResidualNodeTestAccess {
   ASSERT_GT(review_id,0);
   if(multi) {
    ASSERT_EQ(entrances.size(),4u);
+   ReviewMisses missed;
+   auto & sight=missed.views[9];sight.origin={.5f,1.5f,.32f};sight.targets={entrances.front()};
+   auto copy=*current;auto local=std::make_shared<octomap::OcTree>(*copy.tree);copy.tree=local;
+   sight.evidence=sight.digest(copy,model);
+   auto changed=n.floor_termination_.reviews().at(review_id);
+   changed.recordScan({entrances.back()});
+   ++copy.version.octomap_generation;
+   std::set<int> vetoed;
+   missed.refresh(copy,model,vetoed);EXPECT_TRUE(vetoed.count(9));
+   auto * node=local->search(sight.origin);
+   local->setNodeValue(sight.origin,node && local->isNodeOccupied(node)?-2.f:2.f);
+   vetoed.clear();missed.refresh(copy,model,vetoed);EXPECT_TRUE(vetoed.empty());
    n.active_residual_epoch_=n.residual_context_;
    n.paired_floor_map_=current;
    n.active_layout_.projection_complete=n.active_layout_.complete=true;
@@ -386,7 +398,9 @@ struct ActiveResidualNodeTestAccess {
       EXPECT_EQ(restored.reviews().begin()->second.observed.size(),1u);
       const auto & r=n.floor_termination_.reviews().at(review_id);
       const auto tried=r.tried;const auto observed_before=r.observed;
-      ASSERT_TRUE(n.handleStationVeto(41,review_id,17,"visibility"));
+      n.residual_phase_=FrontierExplorerNode::ResidualPhase::CheckingPath;
+      n.residual_option_.emplace();n.residual_option_->ingress_review=review_id;n.residual_option_->cell=17;
+      n.finishResidualAttempt(SpatialOutcome::StaleMap,"dynamic_costmap_conflict");
       ASSERT_TRUE(n.residual_commitment_);
       EXPECT_TRUE(n.preferIngressReview(true));
       EXPECT_EQ(n.residual_commitment_->station_vetoes.count(17),1u);
@@ -674,8 +688,7 @@ TEST(StationRetry, IndependentEmptyScansAndEvidenceChange) {
  EXPECT_FALSE(fast.observe(2,false));EXPECT_STREQ(fast.observe(3,false),"visibility_lost");
  for(int i=1;i<=8;i++)EXPECT_FALSE(slow.observe(i*1000000000LL,true));
  EXPECT_STREQ(slow.observe(11000000000LL,true),"empty_scan_limit");
- ReviewMisses m;m.bind(1);m.cells.insert(9);m.bind(1);EXPECT_TRUE(m.cells.count(9));
- m.bind(2);EXPECT_TRUE(m.cells.empty());
+
 }
 TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
  ResidualCommitment c;
@@ -1002,6 +1015,6 @@ TEST_F(ActiveResidualNode, ProjectedBarrierCannotMaskUnattributedLocalObstacle)
  A::beginProjectedTransit(*n,true);
  wait([&]{return A::phase(*n)==0;});
  EXPECT_EQ(navigation_calls,0);
- EXPECT_EQ(A::lastVisit(*n).terminal_reason,"projection_or_dynamic_costmap_conflict");
+ EXPECT_EQ(A::lastVisit(*n).terminal_reason,"dynamic_costmap_conflict");
 }
 }

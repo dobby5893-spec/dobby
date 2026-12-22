@@ -125,9 +125,44 @@ struct EmptyReviewWindow {
  }
 };
 struct ReviewMisses {
- uint64_t evidence{};
- std::set<int> cells;
- void bind(uint64_t key){if(key!=evidence){cells.clear();evidence=key;}}
+ struct Sight {
+   octomap::point3d origin;
+   std::vector<int> targets;
+   uint64_t evidence{};
+   // Only the actual beams up to first obstruction matter. Other observed
+   // entrances, log odds and octree subdivision never invalidate a miss.
+   uint64_t digest(const PairedFloorMap & pair,const FloorIngressModel & body) const {
+     uint64_t h=floorSchemaDigest(*pair.floor);
+     const OccupancyGrid2d grid(pair.floor);
+     mapHashDouble(h,pair.tree->getResolution());
+     thread_local octomap::KeyRay ray;
+     for(int cell:targets){
+       if(cell<0 || size_t(cell)>=pair.floor->data.size())return 0;
+       const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+       mapHashMix(h,cell);mapHashMix(h,uint8_t(pair.floor->data[cell]));
+       for(double f:{0.,.5,1.}){
+         const double z=grid.map().info.origin.position.z+body.bottom+f*(body.height-body.bottom);
+         const octomap::point3d end(x,y,z);
+         if(!pair.tree->computeRayKeys(origin,end,ray))return 0;
+         auto sample=[&](const auto & key){
+           const auto * n=pair.tree->search(key);
+           const bool hit=n && pair.tree->isNodeOccupied(n);
+           mapHashMix(h,hit?2:n?1:0);return hit;
+         };
+         if(!std::any_of(ray.begin(),ray.end(),sample))sample(pair.tree->coordToKey(end));
+       }
+     }
+     return h;
+   }
+ };
+ std::map<int,Sight> views;
+ void refresh(const PairedFloorMap & pair,const FloorIngressModel & body,std::set<int> & excluded){
+   for(auto it=views.begin();it!=views.end();){
+     if(!it->second.evidence || it->second.digest(pair,body)!=it->second.evidence)
+       it=views.erase(it);
+     else {excluded.insert(it->first);++it;}
+   }
+ }
 };
 struct ResidualCommitment {
  static constexpr unsigned max_prefixes=16;

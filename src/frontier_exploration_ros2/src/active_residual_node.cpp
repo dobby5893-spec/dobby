@@ -246,6 +246,8 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
     (outcome==SpatialOutcome::StaleMap || outcome==SpatialOutcome::MapInsufficient) &&
     (std::string_view(reason)=="returned_endpoint_support_or_clearance_changed" ||
      std::string_view(reason)=="route_swept_volume_changed" ||
+     std::string_view(reason)=="projection_conflict" ||
+     std::string_view(reason)=="dynamic_costmap_conflict" ||
      std::string_view(reason)=="observation_visibility_changed" ||
      std::string_view(reason)=="return_sweep_unverified" ||
      std::string_view(reason)=="spatial_revalidation_timeout") &&
@@ -676,9 +678,12 @@ void FrontierExplorerNode::dispatchResidualPath() {
  }
  if(projection_transit) {
   auto projection_config=config;projection_config.clearance_margin=*verified.effective_margin;
+  ConnectedDispatch::Conflict conflict;
   if(!ConnectedDispatch::projectionTransitCurrent(grid,*core_->costmap,*core_->local_costmap,
-     params_.global_frame,points,projection_config,true)) {
-   reject("projection_or_dynamic_costmap_conflict");return;
+     params_.global_frame,points,projection_config,true,&conflict)) {
+   RCLCPP_WARN(get_logger(),"Residual projection token=%lu reason=%s local=%d cell=(%d,%d) xy=(%.3f,%.3f) cost=%d floor=%d",
+     residual_token_,conflict.reason,int(conflict.local),conflict.x,conflict.y,conflict.wx,conflict.wy,conflict.cost,conflict.observed);
+   reject(conflict.reason);return;
   }
   RCLCPP_INFO(get_logger(),"Residual transit verified with attributed static projection token=%lu",residual_token_);
  }
@@ -893,10 +898,12 @@ void FrontierExplorerNode::serviceActiveResidual() {
           scan.rays,scan.filtered,scan.outside_band,scan.outside_grid,empty_review_.empty);
         if(stop){
           auto & misses=missed_stations_[review->first];
-          misses.bind(reviewInputs(*pair,r,floorIngressModel(surface_goal_config_)).columns);
-          misses.cells.insert(residual_option_->cell);
+          auto & sight=misses.views[residual_option_->cell];
+          sight.origin=octomap::point3d(t.x,t.y,t.z);
+          sight.targets=residual_option_->visible_cells;
+          sight.evidence=sight.digest(*pair,floorIngressModel(surface_goal_config_));
           RCLCPP_INFO(get_logger(),"StationMiss id=%d cell=%d evidence=%lu reason=%s elapsed=%.3f",
-            review->first,residual_option_->cell,misses.evidence,stop,now-residual_arrived_at_);
+            review->first,residual_option_->cell,sight.evidence,stop,now-residual_arrived_at_);
           finishResidualAttempt(SpatialOutcome::ObservedNoGain,stop);return;
         }
       }catch(const tf2::TransformException &){return;}
@@ -1848,8 +1855,7 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  task.cursor=review_start_cursor_=review_cursors_[id];
  if(residual_commitment_ && residual_commitment_->matches(task.region.id,id))
    task.station_vetoes=residual_commitment_->station_vetoes;
- auto & misses=missed_stations_[id];misses.bind(review_inputs_.columns);
- task.station_vetoes.insert(misses.cells.begin(),misses.cells.end());
+ missed_stations_[id].refresh(*pair,floorIngressModel(surface_goal_config_),task.station_vetoes);
  if(review_remaining_.count(id))task.scan_remaining=review_remaining_.at(id);
  review_remaining_.erase(id);
  std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),

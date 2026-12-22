@@ -295,8 +295,14 @@ TEST(ConnectedDispatch, VerifiedSpatialUnknownStillRejectsAnUnattributedObstacle
  EXPECT_TRUE(ConnectedDispatch::projectionTransitCurrent(
    OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,true));
  local.data[cell]=100;
+ ConnectedDispatch::Conflict conflict;
  EXPECT_FALSE(ConnectedDispatch::projectionTransitCurrent(
-   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,true));
+   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,true,&conflict));
+ EXPECT_STREQ(conflict.reason,"dynamic_costmap_conflict");
+ EXPECT_TRUE(conflict.local);EXPECT_EQ(conflict.x,10);EXPECT_EQ(conflict.y,20);
+ EXPECT_FALSE(ConnectedDispatch::projectionTransitCurrent(
+   OccupancyGrid2d(floor),OccupancyGrid2d(floor),OccupancyGrid2d(local),"map",route,body,false,&conflict));
+ EXPECT_STREQ(conflict.reason,"projection_conflict");
  EXPECT_EQ(floor.data[cell],-1);
 }
 
