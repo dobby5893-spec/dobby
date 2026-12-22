@@ -1192,11 +1192,14 @@ TEST(SurfaceGraph, ExactTerminalTurnNeedsBothMapsAndCenterSupport) {
    return go2_surface_3d_planner::terminalConnection(a,b,p,l,cfg,cfg,{});
  };
  EXPECT_DOUBLE_EQ(.04,connect(floor,floor));
+ const SurfacePoint prefix{.04,0.,0.,.35};
+ EXPECT_DOUBLE_EQ(.04,go2_surface_3d_planner::terminalConnection(a,prefix,floor,floor,cfg,cfg,{}));
  EXPECT_DOUBLE_EQ(0.,connect(floor,missing));
  octomap::OcTree obstacle(floor);
  obstacle.setNodeValue(octomap::point3d(.03,0,.25),3.f);obstacle.updateInnerOccupancy();
  EXPECT_DOUBLE_EQ(0.,connect(obstacle,floor));
  EXPECT_DOUBLE_EQ(0.,connect(floor,obstacle));
+ EXPECT_DOUBLE_EQ(0.,go2_surface_3d_planner::terminalConnection(a,prefix,floor,obstacle,cfg,cfg,{}));
  cfg.turn_exclusions.push_back({0.,0.,0.,0.,.25});
  EXPECT_DOUBLE_EQ(0.,connect(floor,floor));
 }

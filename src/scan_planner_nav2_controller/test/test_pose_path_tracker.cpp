@@ -301,3 +301,16 @@ TEST(StationProgress, RejectRepeatedPathsOnlyAfterSafeParking)
     EXPECT_FALSE(p.blocked);
   }
 }
+
+TEST(StationProgress, LastNodeCanRetryExactYawButNotForever)
+{
+  scan_planner_nav2_controller::StationProgress p;
+  p.bind({.04,0,0,.35});
+  EXPECT_FALSE(p.permitTerminalRetry(.04,true));
+  EXPECT_TRUE(p.permitTerminalRetry(.04,false));
+  p.bind({.04,0,0,.35});
+  EXPECT_TRUE(p.permitTerminalRetry(.04,false));
+  EXPECT_FALSE(p.permitTerminalRetry(.04,false));
+  EXPECT_TRUE(p.blocked);
+  EXPECT_FALSE(p.parked({},false,1.));
+}

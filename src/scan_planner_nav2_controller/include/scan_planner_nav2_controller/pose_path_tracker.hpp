@@ -19,7 +19,13 @@ struct StationProgress {
   enum class Reject { None, Goal, Sweep };
   Reject last_reject{Reject::None};
   PoseReference anchor{};
-  unsigned repeats{};
+  unsigned repeats{},terminal_attempts{};
+  bool permitTerminalRetry(double distance,bool recovering) {
+    if(recovering || distance>.10)return false;
+    if(terminal_attempts>=2){blocked=true;return false;}
+    ++terminal_attempts;
+    return true;
+  }
   bool path_blocked{};
   void reject(Reject kind,const PoseReference & p) {
     if(kind!=last_reject || std::hypot(p.x-anchor.x,p.y-anchor.y)>=.025 ||

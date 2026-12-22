@@ -544,18 +544,24 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     using namespace go2_surface_3d_planner;
     PoseReference terminal;
     size_t index;
-    bool intermediate;
+    bool intermediate,active_recovery,eligible=false,exhausted=false;
     {
       std::lock_guard<std::mutex> lock(command_mutex_);
       terminal=pose_tracker_.terminal();index=pose_tracker_.index();
-      intermediate=pose_tracker_.hasIntermediate() && !clearance_recovery_active_;
+      intermediate=pose_tracker_.hasIntermediate();
+      active_recovery=clearance_recovery_active_;
+      if(start && ordinary){
+        eligible=progress_.permitTerminalRetry(std::hypot(p.x-terminal.x,p.y-terminal.y),active_recovery);
+        exhausted=progress_.blocked;
+      }
     }
     const double distance=std::hypot(p.x-terminal.x,p.y-terminal.y);
     Snapshot::ConstSharedPtr input;
     {std::lock_guard<std::mutex> lock(surface_mutex_);input=pair_;}
     double accepted=0.;
-    const char * reason="not_intermediate_or_distant";
-    if(start && intermediate && distance<=.10) {
+    const char * reason=!start?"start_invalid":active_recovery?"recovery_active":
+      exhausted?"terminal_retry_limit":!ordinary?"non_floor":"distant";
+    if(eligible) {
       reason="missing_or_stale_pair";
       try {
         if(input && input->octomap.header.frame_id==planner_frame_ &&
@@ -600,9 +606,14 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       }catch(const std::exception &){accepted=0.;reason="invalid_pair";}
     }
     RCLCPP_INFO(node_->get_logger(),
-      "Terminal check index=%zu goal=(%.4f,%.4f,%.4f) yaw=%.5f xy_error=%.5f yaw_error=%.5f GoalChecker=%s pair=%lu live=%.6f result=%s margin=%.3f",
-      index,terminal.x,terminal.y,terminal.z,terminal.yaw,distance,std::remainder(terminal.yaw-yaw,2*M_PI),
+      "Terminal check intermediate=%d index=%zu goal=(%.4f,%.4f,%.4f) yaw=%.5f xy_error=%.5f yaw_error=%.5f GoalChecker=%s pair=%lu live=%.6f result=%s margin=%.3f",
+      int(intermediate),index,terminal.x,terminal.y,terminal.z,terminal.yaw,distance,std::remainder(terminal.yaw-yaw,2*M_PI),
       goal_checker?"control_active":"absent",input?input->octomap_generation:0UL,surface_stamp,reason,accepted);
+    // Do not broadcast a translation-only exclusion around the goal itself.
+    // A rejected connector is never executed; use a fresh plan or park.
+    if(exhausted)return holding();
+    if(ordinary && distance<=.10 && !active_recovery && start && !(accepted>0.))
+      return request_replan();
     if(accepted>0.) {
       geometry_msgs::msg::TwistStamped stopped;
       stopped.header.stamp=node_->now();stopped.header.frame_id=costmap_ros_->getBaseFrameID();
