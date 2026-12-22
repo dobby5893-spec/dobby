@@ -27,6 +27,27 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
   const auto g=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,&trace,stage);
   const auto done=Clock::now();
   if(trace.domains.empty() || !g.complete || !inv.layout.complete)return 4;
+  std::ofstream times("times.csv");
+  times<<"masked_ms,plain_ms\n";
+  for(int rep=0;rep<5;++rep){
+    const auto a=Clock::now();
+    const auto check=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,nullptr,stage);
+    const auto b=Clock::now();
+    const auto plain=inspectFloorIngress(pair,start,model,Clock::time_point::max());
+    const auto c=Clock::now();
+    if(!plain.complete || !check.complete || check.behind_stairs!=g.behind_stairs)return 5;
+    times<<std::chrono::duration<double,std::milli>(b-a).count()<<','
+         <<std::chrono::duration<double,std::milli>(c-b).count()<<std::endl;
+  }
+  std::ofstream bits("bits.csv");
+  bits<<"cell,possible,nominal,ordinary,behind,blocked,raised\n";
+  for(int i=0;i<n;++i)bits<<i<<','<<int(g.possible.at(i))<<','<<int(g.nominal_possible.at(i))<<','
+    <<int(g.ordinary_possible.at(i))<<','<<int(g.behind_stairs.at(i))<<','<<int(g.blocked.at(i))
+    <<','<<int(g.elevation_context.at(i))<<'\n';
+  std::ofstream layout("regions.csv");
+  layout<<"cell,state,proof,stair,projection\n";
+  for(const auto & row:inv.layout.work)for(int i:row.region.cells)
+    layout<<i<<','<<row.region.state<<','<<row.proof<<','<<row.stair<<','<<row.projection_only<<'\n';
   std::vector<uint8_t> inside(n),target(n),explorer(n),edges(n);
   for(auto & work:inv.layout.work)if(work.stair)for(int i:work.region.cells)explorer[i]=1;
   std::vector<int> queue;
