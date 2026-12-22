@@ -247,12 +247,104 @@ struct StairPortals {
     return true;
   }
 };
-struct StairEvidence { StairPortals portals;HeightDomains domains;std::vector<uint8_t> measured; };
+// Stair-only relaxation. A sector covers every intermediate heading,
+// not just its sampled centre. For each cylinder, use the farthest possible
+// XY in the cell and subtract its maximum angular displacement. A failed
+// centre sample alone can never remove a sector.
+enum class StairStage {Baseline, Stance, Sweep, Isolation};
+struct StairMotion {
+  HeightDomains support, barriers;
+  struct Box {double x,y,r,lo,hi;};
+  std::vector<std::vector<Box>> nearby;
+  explicit StairMotion(size_t n):support(n),barriers(n),nearby(n){}
+  bool refine(HeightDomains & domains,int width,double resolution,const FloorIngressModel & body,
+    StairStage stage,std::chrono::steady_clock::time_point deadline) {
+    constexpr int sectors=8;
+    const double margin=go2_surface_3d_planner::SurfaceSearchConfig{}.clearance_margin;
+    const double r=body.radius+margin-2*std::abs(body.offset)*std::sin(M_PI/(4*sectors))-1e-6;
+    std::array<std::pair<double,double>,sectors> shifts{};
+    for(int j=0;j<sectors;++j)
+      shifts[j]={body.offset*std::cos(j*M_PI/sectors),body.offset*std::sin(j*M_PI/sectors)};
+    const int n=int(domains.size());
+    for(int i=0;i<n;++i){
+      if((i%128)==0 && std::chrono::steady_clock::now()>=deadline)return false;
+      if(domains[i].empty())continue;
+      auto & cell=domains[i];
+      if(!nearby[i].empty() && r>0){
+        std::array<std::vector<HeightInterval>,sectors> blocked;
+        for(const auto & b:nearby[i]){
+          for(int j=0;j<sectors;++j){
+            const auto [x,y]=shifts[j];
+            for(int sign:{-1,1}){
+              const double dx=std::max(0.,std::abs(b.x+sign*x)+resolution*.5-b.r);
+              const double dy=std::max(0.,std::abs(b.y+sign*y)+resolution*.5-b.r);
+              if(dx*dx+dy*dy<r*r){addReachableHeight(blocked[j],b.lo,b.hi);break;}
+            }
+          }
+        }
+        auto & all=barriers[i];all=std::move(blocked[0]);
+        for(int j=1;j<sectors && !all.empty();++j){
+          std::vector<HeightInterval> both;
+          for(auto a:all)for(auto b:blocked[j])
+            addReachableHeight(both,std::max(a.first,b.first),std::min(a.second,b.second));
+          all.swap(both);
+        }
+        std::vector<HeightInterval> kept;
+        for(auto [lo,hi]:cell){
+          for(auto b:all){
+            if(b.second<=lo || b.first>=hi)continue;
+            if(b.first>=lo)kept.emplace_back(lo,b.first);
+            lo=std::max(lo,b.second);
+          }
+          if(lo<=hi)kept.emplace_back(lo,hi);
+        }
+        cell.swap(kept);
+      }
+      if(stage==StairStage::Stance || cell.empty())continue;
+      // Centre is already mandatory. Each offset probe may use either
+      // overlapping neighbour, including unknowns. Never infer a void
+      // outside the map or from a neighbour's clipped height domain.
+      const double shift=.55*body.radius/resolution;
+      const int near=int(std::floor(shift)),far=int(std::ceil(shift));
+      if(i%width<far || i%width+far>=width || i<far*width || i+far*width>=n)continue;
+      std::vector<HeightInterval> supported;
+      for(auto band:cell){
+        std::array<std::vector<HeightInterval>,4> sides;
+        int k=0;
+        for(int stride:{1,-1,width,-width}){
+          for(int off=near;off<=far;++off)
+            for(auto b:support[i+stride*off])
+              addReachableHeight(sides[k],std::max(band.first,b.first),std::min(band.second,b.second));
+          ++k;
+        }
+        for(int a=0;a<4;++a)for(int b=0;b<a;++b)
+          for(auto l:sides[a])for(auto u:sides[b])
+            addReachableHeight(supported,std::max(l.first,u.first),std::min(l.second,u.second));
+      }
+      cell.swap(supported);
+    }
+    return true;
+  }
+};
+// A continuous step confined to two adjacent cells cannot cross any height
+// blocked for all poses in BOTH cells. Preserve each connected component.
+template<class Offer>
+inline void sweepBands(const HeightDomains * barriers,int i,int j,HeightInterval from,
+ double lo,double hi,Offer offer){
+  if(barriers)for(auto a:(*barriers)[i])for(auto b:(*barriers)[j]){
+    const double l=std::max(a.first,b.first),h=std::min(a.second,b.second);
+    if(l>=h)continue;
+    if(from.second<=l)hi=std::min(hi,l);
+    if(from.first>=h)lo=std::max(lo,h);
+  }
+  if(lo<=hi)offer(lo,hi);
+}
+struct StairEvidence { StairPortals portals;HeightDomains domains;std::vector<uint8_t> measured;HeightDomains barriers; };
 
 template<class Allowed>
 inline std::vector<uint8_t> floodFeet(const HeightDomains & free,int w,int h,int bins,
   int start,double floor,double step,bool external,Allowed allowed,
-  std::chrono::steady_clock::time_point deadline,const StairPortals * portals=nullptr)
+  std::chrono::steady_clock::time_point deadline,const StairPortals * portals=nullptr,const HeightDomains * barriers=nullptr)
 {
   HeightDomains reached(free.size());
   std::vector<uint8_t> possible(w*h),queued(free.size());
@@ -295,7 +387,8 @@ inline std::vector<uint8_t> floodFeet(const HeightDomains & free,int w,int h,int
           if(!portals){offer(next,z.first-delta,z.second+delta);continue;}
           for(auto target:free[next]) {
             const double lo=std::max(target.first,z.first-delta),hi=std::min(target.second,z.second+delta);
-            if(lo<=hi && portals->open(cell,dx,dy,z,target,delta))offer(next,lo,hi);
+            if(lo<=hi && portals->open(cell,dx,dy,z,target,delta))
+              sweepBands(barriers,cell,next/bins,z,lo,hi,[&](double l,double h){offer(next,l,h);});
           }
         }
       }
@@ -308,7 +401,8 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   IngressHeightBand feet,
   std::chrono::steady_clock::time_point deadline,bool allow_external_start=false,int yaw_bins=1,
-  const std::vector<RaisedSupport> & supports={},HeightDomains * retained=nullptr,StairPortals * portals=nullptr)
+  const std::vector<RaisedSupport> & supports={},HeightDomains * retained=nullptr,StairPortals * portals=nullptr,
+  StairMotion * motion=nullptr)
 {
   FloorIngress result;
   if(!body.valid() || !pair.floor || !pair.tree)return result;
@@ -324,7 +418,8 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   const double radius=std::sqrt(body.radius*body.radius-body.offset*body.offset)-1e-6;
   if(radius<=0 || !std::isfinite(floor) || res<=0)return result;
   const double voxel=pair.tree->getResolution();
-  const double reach=yaw_bins==1?radius:body.radius+std::abs(body.offset);
+  const double extra=motion?go2_surface_3d_planner::SurfaceSearchConfig{}.clearance_margin:0.;
+  const double reach=yaw_bins==1 && !motion?radius:body.radius+std::abs(body.offset)+extra;
   // The two symmetric cylinders swap at pi. The quotient graph keeps
   // every continuous heading and both wrap-around edges.
   if(portals)portals->reset(width,height);
@@ -345,7 +440,7 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
   std::vector<std::vector<HeightInterval>> blocked_heights(states);
 
   const octomap::point3d low(ox-reach,oy-reach,feet_low-body.step-body.support_probe-3*voxel);
-  const octomap::point3d high(ox+width*res+reach,oy+height*res+reach,feet_high+body.height);
+  const octomap::point3d high(ox+width*res+reach,oy+height*res+reach,feet_high+body.height+extra);
   for(auto it=pair.tree->begin_leafs_bbx(low,high),end=pair.tree->end_leafs_bbx();it!=end;++it) {
     if(expired())return result;
     const double half=it.getSize()*.5;
@@ -356,7 +451,7 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
     const double z_max=std::min(feet_high,rz-body.bottom-1e-8);
     const bool void_column=!occupied && lz<=feet_low-body.step-body.support_probe-3*voxel &&
       rz>=feet_high+voxel;
-    if((occupied && z_min>z_max) || (!occupied && !void_column))continue;
+    if((occupied && z_min-extra>z_max) || (!occupied && !void_column))continue;
     const int min_x=std::max(0,int(std::floor((lx-reach-ox)/res)));
     const int max_x=std::min(width-1,int(std::floor((rx+reach-ox)/res)));
     const int min_y=std::max(0,int(std::floor((ly-reach-oy)/res)));
@@ -371,6 +466,10 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
       const int cell=y*width+x;
       if(void_column && dx==0 && dy==0)result.blocked[cell]=FloorIngress::ObservedDrop;
       if(!occupied)continue;
+      if(motion && dx*dx+dy*dy<reach*reach)
+        motion->nearby[cell].push_back({ox+(x+.5)*res-it.getX(),oy+(y+.5)*res-it.getY(),half,
+          lz-body.height-extra+1e-8,rz-body.bottom-1e-8});
+      if(z_min>z_max)continue;
       if(portals) {
         const double px=ox+x*res,py=oy+y*res;
         portals->add(cell,dx,dy,std::max({lx-px,px-rx,0.}),std::max({ly-py,py-ry,0.}),
@@ -423,6 +522,11 @@ inline FloorIngress inspectFloorIngressBand(const PairedFloorMap & pair,
     if(expired())return result;
     const auto support=potentialFeet(*pair.tree,ox+(cell%width)*res,
       oy+(cell/width)*res,res,limits[cell],body.support_probe);
+    if(motion){
+      auto & s=motion->support[cell];s=support;
+      if(limits[cell].low>feet_low)addReachableHeight(s,feet_low,limits[cell].low);
+      if(limits[cell].high<feet_high)addReachableHeight(s,limits[cell].high,feet_high);
+    }
     // No support in this band is distinct from a measured deep drop.
     if(support.empty() && !result.blocked[cell])
       result.blocked[cell]=FloorIngress::NoPotentialSupport;
@@ -467,7 +571,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   const std::vector<uint8_t> & measured,
   const detail::HeightDomains * domains=nullptr,double floor=0.,double step=0.,
   std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max(),
-  const detail::StairPortals * portals=nullptr)
+  const detail::StairPortals * portals=nullptr,const detail::HeightDomains * barriers=nullptr)
 {
   const int n=width*height;
   if(width<=0 || height<=0 || start<0 || start>=n || !ingress.complete || !ingress.bounded_complete ||
@@ -487,7 +591,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   auto flood=[&](bool cut) {
     return detail::floodFeet(*domains,width,height,1,start,floor,step,cut,[&](int i){
       return ingress.possible[i] && !(cut && (measured[i]==2 || (measured[i] && exclusive(i))));
-    },deadline,portals);
+    },deadline,portals,barriers);
   };
   if(exclusive(start) || measured[start]==2)return {};
   auto from_robot=flood(false);
@@ -500,7 +604,8 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
 inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   std::chrono::steady_clock::time_point deadline,
-  const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,detail::StairEvidence * trace=nullptr)
+  const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,detail::StairEvidence * trace=nullptr,
+  detail::StairStage stage=detail::StairStage::Sweep)
 {
   if(!body.valid() || !pair.floor || !pair.tree)return {};
   const double floor=pair.floor->info.origin.position.z;
@@ -511,11 +616,14 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   detail::HeightDomains domains;
   detail::StairPortals portals;
   const bool section=stair_hint && std::find(stair_hint->data.begin(),stair_hint->data.end(),90)!=stair_hint->data.end();
+  std::unique_ptr<detail::StairMotion> motion;
+  if(section && stage!=detail::StairStage::Baseline)
+    motion=std::make_unique<detail::StairMotion>(pair.floor->data.size());
   auto nominal=detail::inspectFloorIngressBand(pair,robot,body,band,deadline,false,1,{},
-    stair_hint && supports.empty()?&domains:nullptr,section && supports.empty()?&portals:nullptr);
+    stair_hint && supports.empty()?&domains:nullptr,section && supports.empty()?&portals:nullptr,supports.empty()?motion.get():nullptr);
   if(!nominal.bounded_complete)return {};
   const bool extended=!supports.empty();
-  auto result=extended?detail::inspectFloorIngressBand(pair,robot,body,expanded,deadline,false,1,supports,stair_hint?&domains:nullptr,section?&portals:nullptr):FloorIngress{};
+  auto result=extended?detail::inspectFloorIngressBand(pair,robot,body,expanded,deadline,false,1,supports,stair_hint?&domains:nullptr,section?&portals:nullptr,motion.get()):FloorIngress{};
   if(!extended)result=std::move(nominal);
   if(!result.bounded_complete)return {};
   result.complete=true;
@@ -555,9 +663,11 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
              !result.ordinary_possible[i])measured[i]=1;
         }
       }
+      if(motion && !motion->refine(domains,grid.getSizeX(),pair.floor->info.resolution,body,stage,deadline))return {};
+      const auto * barriers=motion && stage>=detail::StairStage::Sweep?&motion->barriers:nullptr;
       result.behind_stairs=stairCut(result,grid.getSizeX(),grid.getSizeY(),y*grid.getSizeX()+x,measured,
-        &domains,floor,body.step,deadline,section?&portals:nullptr);
-      if(trace)*trace={std::move(portals),std::move(domains),std::move(measured)};
+        &domains,floor,body.step,deadline,section?&portals:nullptr,barriers);
+      if(trace)*trace={std::move(portals),std::move(domains),std::move(measured),barriers?std::move(motion->barriers):detail::HeightDomains{}};
       if(std::chrono::steady_clock::now()>=deadline)return {};
     }
   }

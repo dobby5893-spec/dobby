@@ -1070,3 +1070,48 @@ TEST(FloorIngress, LoopCannotGainHeightOverMeasuredAir)
   EXPECT_EQ(detail::potentialFeet(tree,0.,0.,.1,{0.,.75},.16),domains.front());
 }
 }
+
+namespace frontier_exploration_ros2 {
+TEST(StairGeometry, WideBypassStepAndSuspendedProjectionRemainOpen)
+{
+  for(int variant=0;variant<3;++variant){
+    ObservedEntrance f(14,false);
+    const int gap=variant==1?14:13;
+    for(int x=0;x<f.width;++x)for(int y=0;y<f.height;++y){
+      if(y==8 || y==9+gap)f.wall(x,y,true);
+      if(y<9 || y>=9+gap)continue;
+      const double top=variant==1 && x>=22?.10:0.;
+      f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,top-.025),3.f);
+      if(variant==2){
+        f.floor->data[y*f.width+x]=100;
+        for(int k=0;k<12;++k)
+          f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,.05*k+.025),-2.f);
+        f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,.625),3.f);
+      }
+    }
+    auto hint=*f.floor;hint.data.assign(f.width*f.height,0);
+    const int target=15*f.width+36;
+    f.floor->data[target]=-1;hint.data[target]=100;
+    hint.data[7*f.width+19]=90;
+    detail::StairEvidence trace;
+    auto g=inspectFloorIngress(f.pair(),f.start,f.model,Clock::time_point::max(),&hint,&trace);
+    ASSERT_TRUE(g.complete);
+    const auto reachable=detail::floodFeet(trace.domains,f.width,f.height,1,17*f.width+9,
+      0.,f.model.step,false,[](int){return true;},Clock::time_point::max(),&trace.portals,&trace.barriers);
+    ASSERT_TRUE(reachable[target])<<variant;
+    EXPECT_FALSE(verifiedTransitionCell(*f.floor,hint,g,target));
+    const auto again=inspectFloorIngress(f.pair(),f.start,f.model,Clock::time_point::max(),&hint);
+    EXPECT_EQ(g.behind_stairs,again.behind_stairs);
+  }
+}
+TEST(StairGeometry, NoLeapThroughKnownSweptBarrier)
+{
+  detail::HeightDomains forbidden(2,{{.03,.07}});
+  bool open=false;
+  detail::sweepBands(&forbidden,0,1,{0.,.01},.09,.11,[&](double,double){open=true;});
+  EXPECT_FALSE(open);
+  forbidden[1].clear();
+  detail::sweepBands(&forbidden,0,1,{0.,.01},.09,.11,[&](double,double){open=true;});
+  EXPECT_TRUE(open);
+}
+}
