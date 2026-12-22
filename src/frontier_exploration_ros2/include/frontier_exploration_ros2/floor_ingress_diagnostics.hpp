@@ -26,6 +26,7 @@ inline IngressSources diagnoseIngressSources(const FloorIngress & g,
      g.possible.size()!=n || g.ordinary_possible.size()!=n || g.nominal_possible.size()!=n)
     throw std::invalid_argument("Incomplete ingress diagnostics");
   auto allowed=[&](int i) {
+    if(!g.withinStairDomain(i))return false;
     if(trace)return g.possible[i] && trace->measured[i]!=2 &&
       !(trace->measured[i] && !g.nominal_possible[i] && !g.ordinary_possible[i]);
     return g.possible[i] && hint[i]!=90 &&
@@ -68,6 +69,17 @@ inline IngressSources diagnoseIngressSources(const FloorIngress & g,
   for(size_t i=0;i<n;++i) {
     result.in_bounds_only.push_back(inside[i] && !reached[i].empty());
     result.out_of_bounds_bypass.push_back(inside[start] && inside[i] && !reached[n+i].empty());
+  }
+  if(trace && trace->coupling){
+    const auto & graph=*trace->coupling;
+    const auto local=graph.flood(start,false,[&](int i){return inside[i] && allowed(i);});
+    const auto robot=graph.flood(start,false,allowed);
+    const auto border=graph.flood(-1,true,allowed);
+    for(size_t i=0;i<n;++i){
+      result.in_bounds_only[i]&=local[i];
+      result.out_of_bounds_bypass[i]&=robot[i];
+      result.border_seed[i]&=border[i];
+    }
   }
   return result;
 }

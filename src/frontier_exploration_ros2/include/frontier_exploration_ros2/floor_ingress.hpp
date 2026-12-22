@@ -51,6 +51,10 @@ struct FloorIngress
   bool has_stair_section{false};
   bool border_isolated{false};
   std::vector<int> reachable_border;
+  std::vector<uint8_t> stair_domain;
+  bool withinStairDomain(int cell) const {
+    return stair_domain.empty() || stair_domain[cell];
+  }
 
   bool excludes(const std::vector<int> & cells) const
   {
@@ -600,6 +604,27 @@ struct StairCoupling {
     return result;
   }
 };
+// A task contract constrains stair bypasses only. The raw occupancy grid,
+// physical ingress evidence and the graph for ordinary goals stay untouched.
+// A margin column may re-enter if it contains observed air or an exposed
+// supporting return in at least one feasible body/feet interval.
+inline bool measuredMargin(const IngressColumns & cache,double x,double y,double size,
+  const std::vector<HeightInterval> & bands,const FloorIngressModel & body){
+  const double v=cache.v;
+  for(auto [lo,hi]:bands){
+    const int lower=int(std::floor((lo-body.support_probe)/v));
+    const int upper=int(std::ceil((hi+body.height)/v));
+    for(int ix=int(std::floor(x/v));ix<int(std::ceil((x+size)/v));++ix)
+      for(int iy=int(std::floor(y/v));iy<int(std::ceil((y+size)/v));++iy)
+        for(int iz=lower;iz<upper;++iz){
+          int state=cache.state(ix,iy,iz);
+          if(state==1 && (iz+1)*v>=lo)return true;
+          if(state==2 && (iz+1)*v<=hi+1e-8 && cache.state(ix,iy,iz+1)!=2)return true;
+        }
+  }
+  return false;
+}
+
 struct StairEvidence { StairPortals portals;HeightDomains domains;std::vector<uint8_t> measured;StairBarriers barriers;std::shared_ptr<const StairCoupling> coupling; };
 
 template<class Allowed>
@@ -894,12 +919,13 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   detail::HeightDomains flat;
   if(!domains){flat.resize(n,{{floor,floor}});domains=&flat;}
   if(domains->size()!=size_t(n))return {};
+  const auto eligible=[&](int i){return ingress.possible[i] && ingress.withinStairDomain(i);};
   auto flood=[&](bool cut) {
     return detail::floodFeet(*domains,width,height,1,start,floor,step,cut,[&](int i){
-      return ingress.possible[i] && !(cut && (measured[i]==2 || (measured[i] && exclusive(i))));
+      return eligible(i) && !(cut && (measured[i]==2 || (measured[i] && exclusive(i))));
     },deadline,portals,barriers);
   };
-  if(exclusive(start) || measured[start]==2)return {};
+  if(!eligible(start) || exclusive(start) || measured[start]==2)return {};
   const auto policy=n>8192 ? std::launch::async|std::launch::deferred : std::launch::deferred;
   auto uncut=std::async(policy,[&]{return flood(false);});
   auto cut=std::async(policy,[&]{return flood(true);});
@@ -907,10 +933,10 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   auto bypass=cut.get();
   if(from_robot.empty() || bypass.empty())return {};
   if(coupling){
-    auto allowed=[&](int i){return ingress.possible[i] && measured[i]!=2 &&
+    auto allowed=[&](int i){return eligible(i) && measured[i]!=2 &&
       !(measured[i] && exclusive(i));};
     const auto linked=coupling->flood(start,true,allowed);
-    const auto unbroken=coupling->flood(start,false,[&](int i){return ingress.possible[i];});
+    const auto unbroken=coupling->flood(start,false,[&](int i){return eligible(i);});
     if(!unbroken[start])return {};
     for(int i=0;i<n;++i){
       from_robot[i]&=unbroken[i];
@@ -923,15 +949,17 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   std::vector<uint8_t> indoor;
   if(isolation && hint && hint->size()==size_t(n) && section && from_robot[start]){
     indoor=detail::floodFeet(*domains,width,height,1,start,floor,step,false,
-      [&](int i){return ingress.possible[i] && measured[i]!=2;},deadline,portals,barriers);
+      [&](int i){return eligible(i) && measured[i]!=2;},deadline,portals,barriers);
     if(indoor.empty())return {};
     for(int i=0;i<n;++i)if(indoor[i] &&
         (i<width || i>=n-width || i%width==0 || i%width==width-1))
       isolation->reachable_border.push_back(i);
-    isolation->border_isolated=indoor[start] && isolation->reachable_border.empty();
+    // With a bounded task, only pure-unknown exterior seeds were removed.
+    // Never suppress a surviving measured border route by global isolation.
+    isolation->border_isolated=ingress.stair_domain.empty() && indoor[start] && isolation->reachable_border.empty();
   }
   for(int i=0;i<n;++i){
-    const bool exterior_only=isolation && isolation->border_isolated &&
+    const bool exterior_only=ingress.stair_domain.empty() && isolation && isolation->border_isolated &&
       (*hint)[i]==100 && !indoor[i];
     from_robot[i]=from_robot[i] && (!bypass[i] || exterior_only) && (section || exclusive(i));
   }
@@ -942,7 +970,8 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
   std::pair<double,double> robot, const FloorIngressModel & body,
   std::chrono::steady_clock::time_point deadline,
   const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,detail::StairEvidence * trace=nullptr,
-  detail::StairStage stage=detail::StairStage::Isolation)
+  detail::StairStage stage=detail::StairStage::Isolation,
+  const ExplorationBoundaryPolygon & boundary={},double margin=0.)
 {
   if(!body.valid() || !pair.floor || !pair.tree)return {};
   const double floor=pair.floor->info.origin.position.z;
@@ -1023,6 +1052,19 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
         if(!coupling->build(cache,*motion,domains,body,*stair_hint,deadline))return {};
       }
       const auto * barriers=motion && stage>=detail::StairStage::Sweep?&motion->barriers:nullptr;
+      if(result.has_stair_section && stage==detail::StairStage::Isolation && !boundary.empty()){
+        if(boundary.size()<3 || !std::isfinite(margin) || margin<0)return {};
+        const auto & info=pair.floor->info;
+        const double res=info.resolution;
+        result.stair_domain.resize(domains.size());
+        for(size_t i=0;i<domains.size();++i){
+          if(!(i%128) && std::chrono::steady_clock::now()>=deadline)return {};
+          const int ix=i%info.width,iy=i/info.width;
+          result.stair_domain[i]=is_inside_exploration_boundary(grid.mapToWorld(ix,iy),boundary,margin) ||
+            detail::measuredMargin(cache,info.origin.position.x+ix*res,info.origin.position.y+iy*res,
+                                   res,domains[i],body);
+        }
+      }
       result.behind_stairs=stairCut(result,grid.getSizeX(),grid.getSizeY(),y*grid.getSizeX()+x,measured,
         &domains,floor,body.step,deadline,section?&portals:nullptr,barriers,
         stage==detail::StairStage::Isolation?&result:nullptr,&stair_hint->data,coupling.get());

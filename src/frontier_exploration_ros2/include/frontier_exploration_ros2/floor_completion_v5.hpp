@@ -151,6 +151,18 @@ inline FloorIngressModel completionIngressModel(const msg::FloorCompletion & rep
   return {report.ingress_radius,report.ingress_offset,report.ingress_bottom,report.ingress_height,report.ingress_step,report.ingress_support_probe};
 }
 
+inline FloorIngress replayCompletionIngress(const msg::FloorCompletion & report,
+  const PairedFloorMap & pair,const FloorIngressModel & model,
+  std::chrono::steady_clock::time_point deadline,const nav_msgs::msg::OccupancyGrid * hint)
+{
+  if(report.boundary_x.size()!=report.boundary_y.size())return {};
+  ExplorationBoundaryPolygon boundary;
+  for(size_t i=0;i<report.boundary_x.size();++i)
+    boundary.emplace_back(report.boundary_x[i],report.boundary_y[i]);
+  return inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline,hint,
+    nullptr,detail::StairStage::Isolation,boundary,report.boundary_margin);
+}
+
 inline bool completionIngressCurrent(const msg::FloorCompletion & report,const PairedFloorMap & pair,
   const FloorIngressModel & model,std::chrono::steady_clock::time_point deadline,
   const nav_msgs::msg::OccupancyGrid * stair_hint=nullptr,
@@ -166,7 +178,7 @@ inline bool completionIngressCurrent(const msg::FloorCompletion & report,const P
      report.boundary_x.size()!=report.boundary_y.size())return false;
   const bool needs_current_ingress=report.transition_area>0. || !terminated;
   const auto inspected=measured_ingress || !needs_current_ingress?FloorIngress{}:
-    inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline,stair_hint);
+    replayCompletionIngress(report,pair,model,deadline,stair_hint);
   const auto & ingress=measured_ingress?*measured_ingress:inspected;
   if(needs_current_ingress && (!ingress.bounded_complete ||
      (!terminated && hasInaccessibleResiduals(report) && !ingress.complete)))return false;
@@ -259,7 +271,7 @@ inline bool floorAuthorizationCurrent(const msg::FloorCompletion & report,const 
   const std::function<bool(int)> & terminated={},bool verified_spatial_start=false)
 {
   const auto model=floorIngressModel(body);
-  const auto ingress=inspectFloorIngress(pair,{report.start_x,report.start_y},model,deadline,stair_hint);
+  const auto ingress=replayCompletionIngress(report,pair,model,deadline,stair_hint);
   if(!completionIngressCurrent(report,pair,model,deadline,stair_hint,&ingress,terminated))return false;
   const auto excluded=[&](int cell) {
     return (terminated && terminated(cell)) ||

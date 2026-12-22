@@ -1,4 +1,5 @@
 #pragma once
+#include "frontier_exploration_ros2/floor_completion_v5.hpp"
 // Frozen-pair audit only. Replay the production inventory and independently
 // reconstruct the geometry used by the authorization side on that pair.
 namespace frontier_exploration_ros2 {
@@ -24,14 +25,23 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
     logger,std::chrono::milliseconds(100),{},stage);
   const auto split=Clock::now();
   detail::StairEvidence trace;
-  const auto g=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,&trace,stage);
+  const auto g=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,&trace,stage,boundary,.15);
   const auto done=Clock::now();
   if(trace.domains.empty() || !g.complete || !inv.layout.complete)return 4;
+  msg::FloorCompletion report;
+  report.start_x=start.first;report.start_y=start.second;report.boundary_margin=.15;
+  for(const auto & p:boundary){report.boundary_x.push_back(p.first);report.boundary_y.push_back(p.second);}
+  if(stage==detail::StairStage::Isolation){
+    const auto auth=replayCompletionIngress(report,pair,model,Clock::time_point::max(),&hint);
+    if(!auth.complete || auth.behind_stairs!=g.behind_stairs || auth.stair_domain!=g.stair_domain ||
+       auth.possible!=g.possible || auth.ordinary_possible!=g.ordinary_possible ||
+       auth.nominal_possible!=g.nominal_possible)return 6;
+  }
   std::ofstream times("times.csv");
   times<<"masked_ms,plain_ms\n";
   for(int rep=0;rep<5;++rep){
     const auto a=Clock::now();
-    const auto check=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,nullptr,stage);
+    const auto check=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,nullptr,stage,boundary,.15);
     const auto b=Clock::now();
     const auto plain=inspectFloorIngress(pair,start,model,Clock::time_point::max());
     const auto c=Clock::now();
@@ -44,6 +54,9 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
   for(int i=0;i<n;++i)bits<<i<<','<<int(g.possible.at(i))<<','<<int(g.nominal_possible.at(i))<<','
     <<int(g.ordinary_possible.at(i))<<','<<int(g.behind_stairs.at(i))<<','<<int(g.blocked.at(i))
     <<','<<int(g.elevation_context.at(i))<<'\n';
+  std::ofstream contract("domain.csv");
+  contract<<"cell,allowed\n";
+  for(int i=0;i<n;++i)contract<<i<<','<<g.withinStairDomain(i)<<'\n';
   std::ofstream layout("regions.csv");
   layout<<"cell,state,proof,stair,projection\n";
   for(const auto & row:inv.layout.work)for(int i:row.region.cells)
@@ -63,7 +76,7 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
   }
   const auto d=diagnoseIngressSources(g,trace.domains,w,h,seed,z,model.step,hint.data,inside,&trace);
   const auto * barriers=trace.barriers.empty()?nullptr:&trace.barriers;
-  auto allowed=[&](int i){return g.possible[i] && trace.measured[i]!=2 &&
+  auto allowed=[&](int i){return g.withinStairDomain(i) && g.possible[i] && trace.measured[i]!=2 &&
     !(trace.measured[i] && !g.nominal_possible[i] && !g.ordinary_possible[i]);};
   detail::HeightDomains reached(3*n);
   std::vector<int> wave;
@@ -134,7 +147,7 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
     }
   }
   auto robot=detail::floodFeet(trace.domains,w,h,1,seed,z,model.step,false,
-    [&](int i){return g.possible[i] && trace.measured[i]!=2;},Clock::time_point::max(),&trace.portals,barriers);
+    [&](int i){return g.withinStairDomain(i) && g.possible[i] && trace.measured[i]!=2;},Clock::time_point::max(),&trace.portals,barriers);
   std::ofstream out("cells.csv");
   out<<"cell,x,y,inside,floor,mask,local,bypass,border,transition,explorer,proof,target,edge_bits,robot_border\n";
   int local=0,external=0,border=0,trans=0,diff=0,overlap=0;

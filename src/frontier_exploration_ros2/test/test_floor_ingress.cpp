@@ -1206,3 +1206,48 @@ TEST(StairCoupling, SolidRiserCannotGenerateIntermediateSupport)
   }
 }
 }
+
+namespace frontier_exploration_ros2 {
+TEST(StairContract, OpenExteriorDoorDoesNotOverrideInternalOrMeasuredBypasses)
+{
+  for(int variant=0;variant<5;++variant){
+    ObservedEntrance f(14,false);
+    f.floor->data.assign(f.width*f.height,-1);
+    auto hint=*f.floor;hint.data.assign(f.width*f.height,0);
+    // Open west side. The east platform touches the task limit; its rear
+    // and the exterior canvas have no returns. The divider meets both
+    // task edges except for a directly observed, low entrance section.
+    const ExplorationBoundaryPolygon task{{.1,.1},{2.1,.1},{2.1,1.5},{.1,1.5}};
+    for(int y=2;y<30;++y){
+      if(y>=3 && y<15){hint.data[y*f.width+24]=90;continue;}
+      if(variant==1 && y>=16 && y<28)continue;
+      if(variant==2 && y>=16)continue;
+      if(variant==3 && y>=16){
+        f.floor->data[y*f.width+24]=100;
+        for(int k=0;k<=12;++k)f.tree->setNodeValue(
+          octomap::point3d(1.225,(y+.5)*.05,(k+.5)*.05),k==12?3.f:-2.f);
+        continue;
+      }
+      f.wall(24,y,true);
+    }
+    if(variant==4)for(int y=26;y<36;++y)for(int x=9;x<40;++x)
+      for(int k=-1;k<12;++k)f.tree->setNodeValue(
+        octomap::point3d((x+.5)*.05,(y+.5)*.05,(k+.5)*.05),k<0?3.f:-2.f);
+    int target=17*f.width+41;hint.data[target]=100;
+    detail::StairEvidence trace;
+    const auto pair=f.pair();
+    const auto g=inspectFloorIngress(pair,f.start,f.model,Clock::time_point::max(),
+      &hint,&trace,detail::StairStage::Isolation,task,0.);
+    ASSERT_TRUE(g.complete);
+    ASSERT_FALSE(g.stair_domain.empty());
+    EXPECT_FALSE(g.withinStairDomain(17*f.width));
+    EXPECT_TRUE(g.withinStairDomain(target));
+    EXPECT_EQ(verifiedTransitionCell(*f.floor,hint,g,target),variant==0)<<variant;
+    msg::FloorCompletion report;report.start_x=f.start.first;report.start_y=f.start.second;
+    for(auto p:task){report.boundary_x.push_back(p.first);report.boundary_y.push_back(p.second);}
+    auto manager=replayCompletionIngress(report,pair,f.model,Clock::time_point::max(),&hint);
+    EXPECT_EQ(g.behind_stairs,manager.behind_stairs);
+    EXPECT_EQ(g.stair_domain,manager.stair_domain);
+  }
+}
+}

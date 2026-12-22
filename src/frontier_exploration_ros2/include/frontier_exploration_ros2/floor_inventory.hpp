@@ -381,7 +381,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   const OccupancyGrid2d grid(pair.floor);
   const auto model=floorIngressModel(config);
   detail::StairEvidence trace;
-  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace,stage);
+  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace,stage,boundary,margin);
   int sx,sy;
   if(transition && ingress.complete && ingress.has_stair_section && !trace.domains.empty() &&
      grid.worldToMapNoThrow(start.first,start.second,sx,sy)) {
