@@ -363,7 +363,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   const nav_msgs::msg::OccupancyGrid * transition,const std::vector<int> & proofs,
   bool verified_spatial_start,const rclcpp::Logger & logger,
   std::chrono::steady_clock::duration refinement_slice=std::chrono::seconds(5),
-  const FloorInventoryRefinements & previous={})
+  const FloorInventoryRefinements & previous={},detail::StairStage stage=detail::StairStage::Isolation)
 {
   using Clock=std::chrono::steady_clock;
   // Work on an immutable snapshot, off the executor. Wall-time allowances
@@ -381,7 +381,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   const OccupancyGrid2d grid(pair.floor);
   const auto model=floorIngressModel(config);
   detail::StairEvidence trace;
-  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace);
+  const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace,stage);
   int sx,sy;
   if(transition && ingress.complete && ingress.has_stair_section && !trace.domains.empty() &&
      grid.worldToMapNoThrow(start.first,start.second,sx,sy)) {
@@ -398,14 +398,14 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
       if(transition->data[i]!=100)continue;
       ++targets;
       const bool a=paths.in_bounds_only[i],b=paths.out_of_bounds_bypass[i],c=paths.border_seed[i];
-      local+=a;external+=b || c;
-      if((a || b || c) && local+external<=12) {
+      local+=a;external+=b || (c && !ingress.border_isolated);
+      if((a || b || (c && !ingress.border_isolated)) && local+external<=12) {
         const auto xy=grid.mapToWorld(i%w,i/w);
         gaps<<i<<'('<<xy.first<<','<<xy.second<<')'<<(a?"inside":"")<<(b?"+return":"")<<(c?"+border":"")<<' ';
       }
     }
-    RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d in_bounds_blocked=%d bypass_reentry_blocked=%d transition_cells=%d gaps_sample=%s",
-      pair.version.octomap_generation,targets,targets && !local,targets && !external,count,gaps.str().c_str());
+    RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d in_bounds_blocked=%d bypass_reentry_blocked=%d transition_cells=%d map_border=%zu isolated=%d gaps_sample=%s",
+      pair.version.octomap_generation,targets,targets && !local,targets && !external,count,ingress.reachable_border.size(),int(ingress.border_isolated),gaps.str().c_str());
   }
   report("ingress",begin,5000.);
   FloorInventory result;

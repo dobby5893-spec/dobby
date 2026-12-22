@@ -1,0 +1,100 @@
+#pragma once
+// Frozen-pair audit only. Replay the production inventory and independently
+// reconstruct the geometry used by the authorization side on that pair.
+namespace frontier_exploration_ros2 {
+inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,double> start,
+ const go2_surface_3d_planner::SurfaceSearchConfig & config,const ExplorationBoundaryPolygon & boundary,
+ const nav_msgs::msg::OccupancyGrid & hint,const rclcpp::Logger & logger,int level)
+{
+  using Clock=std::chrono::steady_clock;
+  if(level<0 || level>3)return 2;
+  const auto stage=static_cast<detail::StairStage>(level);
+  const OccupancyGrid2d grid(pair.floor);
+  const int w=grid.getSizeX(),h=grid.getSizeY(),n=w*h;
+  const auto & floor=*pair.floor;const double z=floor.info.origin.position.z;
+  const auto model=floorIngressModel(config);
+  int x,y;
+  if(!grid.worldToMapNoThrow(start.first,start.second,x,y))return 3;
+  const int seed=y*w+x;
+  std::vector<int> proofs(n);
+  std::ifstream pre("proofs");int cell,proof;
+  while(pre>>cell>>proof)proofs.at(cell)=proof;
+  const auto begin=Clock::now();
+  const auto inv=buildFloorInventory(pair,start,config,boundary,.15,&hint,proofs,false,
+    logger,std::chrono::milliseconds(100),{},stage);
+  const auto split=Clock::now();
+  detail::StairEvidence trace;
+  const auto g=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,&trace,stage);
+  const auto done=Clock::now();
+  if(trace.domains.empty() || !g.complete || !inv.layout.complete)return 4;
+  std::vector<uint8_t> inside(n),target(n),explorer(n),edges(n);
+  for(auto & work:inv.layout.work)if(work.stair)for(int i:work.region.cells)explorer[i]=1;
+  std::vector<int> queue;
+  for(int i=0;i<n;++i){
+    inside[i]=is_inside_exploration_boundary(grid.mapToWorld(i%w,i/w),boundary,.15);
+    if(inside[i] && floor.data[i]<0 && hint.data[i]>=90){target[i]=1;queue.push_back(i);}
+  }
+  for(size_t k=0;k<queue.size();++k)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+    int i=queue[k]+dy*w+dx;
+    if(i>=0 && i<n && std::abs(i%w-queue[k]%w)<=1 && inside[i] && floor.data[i]<0 && !target[i]){
+      target[i]=1;queue.push_back(i);
+    }
+  }
+  const auto d=diagnoseIngressSources(g,trace.domains,w,h,seed,z,model.step,hint.data,inside,&trace);
+  const auto * barriers=trace.barriers.empty()?nullptr:&trace.barriers;
+  auto allowed=[&](int i){return g.possible[i] && trace.measured[i]!=2 &&
+    !(trace.measured[i] && !g.nominal_possible[i] && !g.ordinary_possible[i]);};
+  detail::HeightDomains reached(3*n);
+  std::vector<int> wave;
+  auto offer=[&](int i,int src,double l,double u) {
+    if(!allowed(i) || target[i])return;
+    if(!inside[i] && !src)src=1;
+    for(auto b:trace.domains[i])if(detail::addReachableHeight(reached[i+n*src],
+      std::max(l,b.first),std::min(u,b.second)))wave.push_back(i+n*src);
+  };
+  offer(seed,0,z,z);if(wave.empty())offer(seed,0,-INFINITY,INFINITY);
+  for(int i=0;i<n;++i)if(! (i%w) || i%w==w-1 || i<w || i>=n-w)offer(i,2,-INFINITY,INFINITY);
+  std::ofstream exits("crossings.csv");exits<<"from,to,x,y,x2,y2\n";
+  std::set<std::pair<int,int>> crosses;
+  for(size_t j=0;j<wave.size();++j) {
+    int i=wave[j]%n,src=wave[j]/n;
+    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+      int v=i+dy*w+dx;
+      if(v==i || v<0 || v>=n || std::abs(v%w-i%w)>1 || !allowed(v))continue;
+      for(auto a:reached[wave[j]])for(auto b:trace.domains[v]){
+        const double delta=model.step+1e-8;
+        double l=std::max(a.first-delta,b.first),u=std::min(a.second+delta,b.second);
+        if(l>u || !trace.portals.open(i,dx,dy,a,b,delta))continue;
+        detail::sweepBands(barriers,i,v,a,l,u,[&](double low,double high){
+          if(target[v]){edges[i]|=1<<src;return;}
+          if(!src && !inside[v] && crosses.emplace(i,v).second){
+            const auto p=grid.mapToWorld(i%w,i/w),q=grid.mapToWorld(v%w,v/w);
+            exits<<i<<','<<v<<','<<p.first<<','<<p.second<<','<<q.first<<','<<q.second<<'\n';
+          }
+          offer(v,src,low,high);
+        });
+      }
+    }
+  }
+  auto robot=detail::floodFeet(trace.domains,w,h,1,seed,z,model.step,false,
+    [&](int i){return g.possible[i] && trace.measured[i]!=2;},Clock::time_point::max(),&trace.portals,barriers);
+  std::ofstream out("cells.csv");
+  out<<"cell,x,y,inside,floor,mask,local,bypass,border,transition,explorer,proof,target,edge_bits,robot_border\n";
+  int local=0,external=0,border=0,trans=0,diff=0,overlap=0;
+  for(int i=0;i<n;++i){
+    auto p=grid.mapToWorld(i%w,i/w);
+    bool t=inside[i] && verifiedTransitionCell(floor,hint,g,i);
+    bool rb=robot[i] && (! (i%w) || i%w==w-1 || i<w || i>=n-w);
+    border+=rb;trans+=t;diff+=inside[i] && t!=bool(explorer[i]);overlap+=t && proofs[i];
+    local+=bool(edges[i]&1);external+=!(edges[i]&1) && ((edges[i]&2) || ((edges[i]&4) && !g.border_isolated));
+    out<<i<<','<<p.first<<','<<p.second<<','<<int(inside[i])<<','<<int(floor.data[i])<<','<<int(hint.data[i])
+      <<','<<int(d.in_bounds_only[i])<<','<<int(d.out_of_bounds_bypass[i])<<','<<int(d.border_seed[i])
+      <<','<<t<<','<<int(explorer[i])<<','<<proofs[i]<<','<<int(target[i])<<','<<int(edges[i])<<','<<rb<<'\n';
+  }
+  std::cout<<"audit "<<level<<" local="<<local<<" crossings="<<crosses.size()<<" border="<<border
+    <<" external="<<external<<" transition="<<trans<<" diff="<<diff<<" overlap="<<overlap
+    <<" inventory_ms="<<std::chrono::duration<double,std::milli>(split-begin).count()
+    <<" geometry_ms="<<std::chrono::duration<double,std::milli>(done-split).count()<<"\n";
+  return 0;
+}
+}

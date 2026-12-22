@@ -8,10 +8,11 @@
 #include <iostream>
 #include <rclcpp/rclcpp.hpp>
 
+#include "stair_audit.hpp"
 int main(int argc,char **argv)
 {
   // map.ot x y floor_z [expected_tasks] or map.ot x y floor_z feet_z yaw
-  if(argc!=5 && argc!=6 && argc!=7)return 2;
+  if(argc!=5 && argc!=6 && argc!=7 && argc!=8)return 2;
   using namespace frontier_exploration_ros2;
   using Clock=std::chrono::steady_clock;
   std::shared_ptr<octomap::AbstractOcTree> raw(octomap::AbstractOcTree::read(argv[1]));
@@ -40,7 +41,7 @@ int main(int argc,char **argv)
   if(!grid.worldToMapNoThrow(start.first,start.second,sx,sy))return 4;
   std::cout<<"tree_nodes="<<tree->size()<<" robot_start_cell="<<int(grid.getCost(sx,sy))<<"\n";
   std::optional<nav_msgs::msg::OccupancyGrid> hint;
-  if(argc==7) {
+  if(argc>=7) {
     using namespace go2_multifloor_exploration;
     auto detection=config;
     detection.search_deadline=Clock::time_point::max();
@@ -48,7 +49,10 @@ int main(int argc,char **argv)
     const SurfacePoint feet{start.first,start.second,std::stod(argv[5]),std::stod(argv[6])};
     const auto scan=detectStairs(*tree,detection,feet,StairOptions{});
     std::vector<StairCandidate> entries;
-    mergeStairEntries(entries,scan.candidates);
+    std::string history;
+    if(argc==8)std::getline(std::ifstream("history"),history);
+    if(history.empty())mergeStairEntries(entries,scan.candidates);
+    else entries=restoredStairs(history);
     const auto mask=transitionFootprint(*tree,entries,data.width,data.height,
       data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max());
     if(scan.timed_out || !mask.complete)return 6;
@@ -57,6 +61,10 @@ int main(int argc,char **argv)
   }
   rclcpp::init(0,nullptr);
   auto node=std::make_shared<rclcpp::Node>("floor_inventory_replay");
+  if(argc==8){
+    int rc=auditStairSnapshot(pair,start,config,boundary,*hint,node->get_logger(),std::stoi(argv[7]));
+    rclcpp::shutdown();return rc;
+  }
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
   unsigned ticks=0;

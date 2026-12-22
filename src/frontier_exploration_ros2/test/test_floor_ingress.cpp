@@ -1106,7 +1106,7 @@ TEST(StairGeometry, WideBypassStepAndSuspendedProjectionRemainOpen)
 }
 TEST(StairGeometry, NoLeapThroughKnownSweptBarrier)
 {
-  detail::HeightDomains forbidden(2,{{.03,.07}});
+  detail::StairBarriers forbidden(2,{{.03,.07}});
   bool open=false;
   detail::sweepBands(&forbidden,0,1,{0.,.01},.09,.11,[&](double,double){open=true;});
   EXPECT_FALSE(open);
@@ -1114,4 +1114,55 @@ TEST(StairGeometry, NoLeapThroughKnownSweptBarrier)
   detail::sweepBands(&forbidden,0,1,{0.,.01},.09,.11,[&](double,double){open=true;});
   EXPECT_TRUE(open);
 }
+}
+
+namespace frontier_exploration_ros2 {
+TEST(StairGeometry, ExteriorSeedCanOnlyBeDiscountedBehindMeasuredIndoorShell)
+{
+  for(int variant=0;variant<4;++variant){
+    ObservedEntrance f(14,false);
+    f.floor->data.assign(f.width*f.height,-1);
+    auto hint=*f.floor;hint.data.assign(f.width*f.height,0);
+    // The far side of the partition and the platform interior remain unknown.
+    for(int y=0;y<f.height;++y)for(int x=0;x<f.width;++x){
+      if(x<2 || x>24 || y<2 || y>33)continue;
+      if(x==24 && y>=10 && y<26){hint.data[y*f.width+x]=90;continue;}
+      if(x!=2 && x!=24 && y!=2 && y!=33)continue;
+      if(variant==1 && x==2 && y>=11 && y<23)continue;
+      if(variant==2 && y==33 && x>=5 && x<21)continue;
+      if(variant==3 && x==2 && y>=8 && y<28){
+        f.floor->data[y*f.width+x]=100;
+        f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,.625),3.f);
+        continue;
+      }
+      f.wall(x,y,true);
+    }
+    int target=18*f.width+32;hint.data[target]=100;
+    auto check=[&](auto stage){
+      return inspectFloorIngress(f.pair(),f.start,f.model,Clock::time_point::max(),&hint,nullptr,stage);
+    };
+    auto before=check(detail::StairStage::Sweep);
+    EXPECT_FALSE(verifiedTransitionCell(*f.floor,hint,before,target));
+    auto g=check(detail::StairStage::Isolation);
+    ASSERT_TRUE(g.complete);EXPECT_EQ(g.border_isolated,variant==0)<<variant;
+    EXPECT_EQ(verifiedTransitionCell(*f.floor,hint,g,target),variant==0)<<variant;
+    EXPECT_FALSE(verifiedTransitionCell(*f.floor,hint,g,target+1));
+    EXPECT_EQ(g.behind_stairs,check(detail::StairStage::Isolation).behind_stairs);
+  }
+}
+}
+
+TEST(StairSweep, OppositeDisconnectedHeadingIntervalsCannotJump)
+{
+  namespace fd=frontier_exploration_ros2::detail;
+  fd::StairBarriers b(2);b.constrained={1,1};
+  for(unsigned j=0;j<8;++j){
+    if(j!=0)b.headings[0][j].emplace_back(-1.,1.);
+    if(j!=4)b.headings[1][j].emplace_back(-1.,1.);
+  }
+  bool open=false;
+  auto probe=[&]{fd::sweepBands(&b,0,1,{0.,.01},.06,.10,[&](double,double){open=true;});};
+  probe();EXPECT_FALSE(open);
+  for(int j=1;j<4;++j)b.headings[0][j].clear();
+  probe();EXPECT_TRUE(open);
 }
