@@ -112,6 +112,23 @@ struct SpatialAttempt {
 };
 // Measured prefixes and partial ingress scans can retain a region. The retained pose is
 // a request for fresh planning, never a reusable clearance or visibility proof.
+struct EmptyReviewWindow {
+ int64_t last{},first{};
+ unsigned empty{},hidden{};
+ const char * observe(int64_t stamp,bool predicted) {
+   if(stamp<=last)return nullptr;
+   if(!empty)first=stamp;
+   last=stamp;++empty;hidden=predicted?0:hidden+1;
+   if(hidden>=3)return "visibility_lost";
+   if(empty>=8 && stamp-first>=10000000000LL)return "empty_scan_limit";
+   return nullptr;
+ }
+};
+struct ReviewMisses {
+ uint64_t evidence{};
+ std::set<int> cells;
+ void bind(uint64_t key){if(key!=evidence){cells.clear();evidence=key;}}
+};
 struct ResidualCommitment {
  static constexpr unsigned max_prefixes=16;
  static constexpr double minimum_progress=.15;
@@ -608,7 +625,8 @@ struct ObservationRay {
  std::optional<octomap::OcTreeKey> first_occupied{};
 };
 bool ingressReviewRay(const octomap::OcTree &,const ResidualPose &,const OccupancyGrid2d &,
- int,const VisibilitySensor &,const go2_surface_3d_planner::SurfaceSearchConfig &);
+ int,const VisibilitySensor &,const go2_surface_3d_planner::SurfaceSearchConfig &,
+ std::optional<octomap::point3d> * blocker=nullptr);
 ObservationRay traceObservationRay(
  const octomap::OcTree &,const ResidualPose &,const octomap::point3d &,const VisibilitySensor &);
 bool hasObservationRay(const octomap::OcTree &,const ResidualPose &,std::pair<double,double>,

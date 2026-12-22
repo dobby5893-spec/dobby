@@ -365,6 +365,12 @@ struct ActiveResidualNodeTestAccess {
     }
     if(station==2 && veto) {
       pose(n,.5,1.5);
+      n.residual_phase_=FrontierExplorerNode::ResidualPhase::AwaitBaseline;
+      n.residual_option_.emplace();n.residual_option_->arrived=true;
+      n.residual_option_->ingress_review=review_id;n.residual_option_->cell=16;
+      n.finishResidualAttempt(SpatialOutcome::ObservedNoGain,"visibility_lost");
+      ASSERT_TRUE(n.residual_commitment_);EXPECT_TRUE(n.residual_commitment_->region_only);
+      EXPECT_FALSE(n.floor_termination_.reviews().at(review_id).tried.count(16));
       n.residual_phase_=FrontierExplorerNode::ResidualPhase::CheckingPath;
       n.residual_region_=41;n.residual_option_.emplace();
       n.residual_option_->ingress_review=review_id;n.residual_option_->cell=17;
@@ -420,7 +426,8 @@ struct ActiveResidualNodeTestAccess {
     n.finishResidualAttempt(SpatialOutcome::ObservedNoGain,"paired_ingress_review_scan");
     if(station<4) {
      ASSERT_TRUE(n.residual_commitment_);EXPECT_TRUE(n.residual_commitment_->region_only);
-     EXPECT_TRUE(n.preferIngressReview(true));EXPECT_EQ(n.residual_commitment_->stations,station);
+     EXPECT_TRUE(n.preferIngressReview(true));// The no-gain stop consumes a station, but never counts as coverage.
+     EXPECT_EQ(n.residual_commitment_->stations,station+unsigned(veto && station>=2));
     }else EXPECT_FALSE(n.residual_commitment_);
    }
    n.ingress_review_requested_=false;
@@ -653,6 +660,15 @@ protected:
 };
 TEST_F(ActiveResidualNode, ParkedExecutionVetoPreservesTwoEntrancesAndCertifiesOnce) {
  A::reviewEntrance(*n,false,true,true,false,true);
+}
+TEST(StationRetry, IndependentEmptyScansAndEvidenceChange) {
+ EmptyReviewWindow fast,slow;
+ EXPECT_FALSE(fast.observe(1,false));EXPECT_FALSE(fast.observe(1,false));
+ EXPECT_FALSE(fast.observe(2,false));EXPECT_STREQ(fast.observe(3,false),"visibility_lost");
+ for(int i=1;i<=8;i++)EXPECT_FALSE(slow.observe(i*1000000000LL,true));
+ EXPECT_STREQ(slow.observe(11000000000LL,true),"empty_scan_limit");
+ ReviewMisses m;m.bind(1);m.cells.insert(9);m.bind(1);EXPECT_TRUE(m.cells.count(9));
+ m.bind(2);EXPECT_TRUE(m.cells.empty());
 }
 TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
  ResidualCommitment c;

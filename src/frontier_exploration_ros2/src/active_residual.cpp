@@ -44,7 +44,8 @@ ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPo
  return {RayOpportunity::Unresolved,{}};
 }
 bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,const OccupancyGrid2d & grid,
- int cell,const VisibilitySensor & sensor,const SurfaceSearchConfig & body)
+ int cell,const VisibilitySensor & sensor,const SurfaceSearchConfig & body,
+ std::optional<octomap::point3d> * blocker)
 {
  const int width=grid.getSizeX();
  const auto [x,y]=grid.mapToWorld(cell%width,cell/width);
@@ -52,10 +53,12 @@ bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,con
  for(double fraction:{0.,.5,1.}) {
   const double z=floor+body.body_bottom+fraction*(body.body_height-body.body_bottom);
   const auto ray=traceObservationRay(tree,view,{float(x),float(y),float(z)},sensor);
-  if(ray.opportunity==RayOpportunity::Unresolved || ray.opportunity==RayOpportunity::Direct)return true;
+  if(ray.opportunity==RayOpportunity::Unresolved)return true;
   const auto key=ray.first_occupied?ray.first_occupied:ray.first_unknown;
   if(!key)continue;
   const auto point=tree.keyToCoord(*key);
+  if(blocker && !*blocker && ray.first_occupied)*blocker=point;
+  if(point.z()<floor+body.body_bottom || point.z()>floor+body.body_height)continue;
   int mx,my;
   if(grid.worldToMapNoThrow(point.x(),point.y(),mx,my) && my*width+mx==cell)return true;
  }

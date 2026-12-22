@@ -18,7 +18,7 @@ void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
  const auto & task=pair.version.scope.task;
  const auto schema=floorSchemaDigest(*pair.floor);
  if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
- review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_inputs_={};review_cursor_inputs_.clear();releaseResidualCommitment("floor_changed");
+ missed_stations_.clear();review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_inputs_={};review_cursor_inputs_.clear();releaseResidualCommitment("floor_changed");
  ingress_review_requested_=false;
  floor_termination_.reset(task,schema,pair.floor->data.size());
  if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
@@ -261,8 +261,12 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   const bool progress=v.arrived && v.fresh_cloud && v.new_coverage && it!=floor_termination_.reviews().end()
     && !it->second.covered() && outcome==SpatialOutcome::ObservedNoGain &&
     active_residual_epoch_==residual_context_ && runtime_state_==RuntimeState::RUNNING;
+  const bool missed=v.arrived && !v.fresh_cloud && v.ingress_review &&
+    (std::string_view(reason)=="visibility_lost" || std::string_view(reason)=="empty_scan_limit") &&
+    it!=floor_termination_.reviews().end() && !it->second.covered() && it->second.attempts<3 &&
+    active_residual_epoch_==residual_context_ && runtime_state_==RuntimeState::RUNNING && !random_stair_mode_;
   const unsigned stations=1+(residual_commitment_?residual_commitment_->stations:0);
-  if(progress && stations<ResidualCommitment::max_stations) {
+  if((progress || missed) && stations<ResidualCommitment::max_stations) {
     // Keep identity only. A different entrance needs a fresh, unconstrained
     // choice of stance, start and route, not the last station's prefix.
     SpatialAttempt next;next.ingress_review=v.ingress_review;
@@ -316,7 +320,7 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
  }
  if(residual_nav_watchdog_)residual_nav_watchdog_->cancel();
  residual_nav_watchdog_.reset();
- ++residual_token_;residual_phase_=ResidualPhase::Idle;residual_option_.reset();residual_unknown_window_={};
+ empty_review_={};++residual_token_;residual_phase_=ResidualPhase::Idle;residual_option_.reset();residual_unknown_window_={};
  active_observation_window_.clear();residual_input_scans_.clear();residual_evicted_through_=-1;residual_unmatched_map_=0;residual_cancel_outcome_.reset();residual_cancel_reason_="";residual_compute_handle_.reset();residual_path_.reset();residual_dispatch_=-1;
 }
 void FrontierExplorerNode::cancelResidualNavigation(SpatialOutcome outcome,const char * reason) {
@@ -822,7 +826,43 @@ void FrontierExplorerNode::serviceActiveResidual() {
     if(review==floor_termination_.reviews().end()) {
      finishResidualAttempt(SpatialOutcome::StaleMap,"review_retired");return;
     }
-    if(!projectIngressScan(scan,pair->source_stamp_ns,*pair)) {
+    const auto stamp=pair->source_stamp_ns;
+    const bool received=projectIngressScan(scan,stamp,*pair);
+    if(scan.covered && scan.rays && stamp>empty_review_.last && live && now-live_stamp>=-.1 && now-live_stamp<=1.5) {
+      const auto & r=review->second;
+      try {
+        const auto tf=tf_buffer_->lookupTransform(params_.global_frame,scan.frame,
+          rclcpp::Time(stamp,get_clock()->get_clock_type()));
+        const auto & t=tf.transform.translation;const auto & q=tf.transform.rotation;
+        VisibilitySensor sensor{};
+        sensor.x=sensor.y=sensor.z=0;
+        sensor.qx=q.x;sensor.qy=q.y;sensor.qz=q.z;sensor.qw=q.w;
+        sensor.min_pitch=visibility_min_pitch_*M_PI/180.;sensor.max_pitch=visibility_max_pitch_*M_PI/180.;
+        const ResidualPose origin{t.x,t.y,t.z,0.};
+        const OccupancyGrid2d grid(pair->floor);
+        std::optional<octomap::point3d> hit;
+        std::vector<int> predicted;
+        for(int cell:r.entrances)if(!r.observed.count(cell) &&
+          ingressReviewRay(*pair->tree,origin,grid,cell,sensor,surface_goal_config_,&hit) &&
+          ingressReviewRay(*live,origin,grid,cell,sensor,surface_goal_config_,&hit))
+          predicted.push_back(cell);
+        const auto stop=received?nullptr:empty_review_.observe(stamp,!predicted.empty());
+        RCLCPP_INFO(get_logger(),"StationScan id=%d cell=%d stamp=%ld pair=%lu live=%lu planned=%s predicted=%s received=%s first_occ=(%.3f,%.3f,%.3f) rays=%zu filtered=%zu outside_band=%zu outside_grid=%zu empty=%u",
+          review->first,residual_option_->cell,stamp,pair->version.octomap_generation,live_sequence,
+          reviewCells(residual_option_->visible_cells).c_str(),reviewCells(predicted).c_str(),
+          reviewCells(*scan.covered).c_str(),hit?hit->x():NAN,hit?hit->y():NAN,hit?hit->z():NAN,
+          scan.rays,scan.filtered,scan.outside_band,scan.outside_grid,empty_review_.empty);
+        if(stop){
+          auto & misses=missed_stations_[review->first];
+          misses.bind(reviewInputs(*pair,r,floorIngressModel(surface_goal_config_)).columns);
+          misses.cells.insert(residual_option_->cell);
+          RCLCPP_INFO(get_logger(),"StationMiss id=%d cell=%d evidence=%lu reason=%s elapsed=%.3f",
+            review->first,residual_option_->cell,misses.evidence,stop,now-residual_arrived_at_);
+          finishResidualAttempt(SpatialOutcome::ObservedNoGain,stop);return;
+        }
+      }catch(const tf2::TransformException &){return;}
+    }
+    if(!received) {
      RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),5000,
        "Review awaiting scan id=%d stamp=%ld remaining=%zu withheld=%s",
        residual_option_->ingress_review,pair->source_stamp_ns,
@@ -1575,20 +1615,21 @@ bool FrontierExplorerNode::projectIngressScan(ObservationScan & sample,int64_t s
   const octomap::point3d origin(t.x(),t.y(),t.z());
   std::set<int> covered;
   auto mark=[&](const octomap::point3d & point) {
-   if(point.z()<low || point.z()>high)return;
+   if(point.z()<low || point.z()>high){++sample.outside_band;return;}
    int x,y;
-   if(!grid.worldToMapNoThrow(point.x(),point.y(),x,y))return;
+   if(!grid.worldToMapNoThrow(point.x(),point.y(),x,y)){++sample.outside_grid;return;}
    const int cell=y*width+x;
    if(std::binary_search(targets.begin(),targets.end(),cell))covered.insert(cell);
   };
   sensor_msgs::PointCloud2ConstIterator<float> x(cloud,"x"),y(cloud,"y"),z(cloud,"z");
   octomap::KeyRay ray;
   for(size_t i=0;x!=x.end() && i<params_.geometry_max_points;++x,++y,++z,++i) {
-   if(!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z))continue;
+   if(!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z)){++sample.filtered;continue;}
    const auto p=sensor*tf2::Vector3(*x,*y,*z);
    const octomap::point3d end(p.x(),p.y(),p.z());
    const auto delta=end-origin;
-   if(delta.norm()<.1)continue;
+   if(delta.norm()<.1){++sample.filtered;continue;}
+   ++sample.rays;
    const auto truncated=delta.norm()>4.?origin+delta*(4./delta.norm()):end;
    mark(truncated);
    if(pair.tree->computeRayKeys(origin,truncated,ray))
@@ -1768,6 +1809,8 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  task.cursor=review_start_cursor_=review_cursors_[id];
  if(residual_commitment_ && residual_commitment_->matches(task.region.id,id))
    task.station_vetoes=residual_commitment_->station_vetoes;
+ auto & misses=missed_stations_[id];misses.bind(review_inputs_.columns);
+ task.station_vetoes.insert(misses.cells.begin(),misses.cells.end());
  if(review_remaining_.count(id))task.scan_remaining=review_remaining_.at(id);
  review_remaining_.erase(id);
  std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),

@@ -202,6 +202,7 @@ private:
     std::string frame;
     sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud;
     std::optional<std::vector<int>> covered;
+    size_t rays{},filtered{},outside_band{},outside_grid{};
   };
   // One observation owns its exact-time input and any derived intersection.
   std::map<int64_t,ObservationScan> residual_input_scans_;
@@ -222,6 +223,8 @@ private:
   int ingress_review_worker_{0};
   bool review_yield_{false};
   ReviewInputs review_inputs_;
+  EmptyReviewWindow empty_review_;
+  std::map<int,ReviewMisses> missed_stations_;
   std::map<int,uint64_t> review_cursor_inputs_;
   std::optional<ResidualCommitment> residual_commitment_;
   void releaseResidualCommitment(const char * reason);
