@@ -1099,6 +1099,8 @@ TEST(StairGeometry, WideBypassStepAndSuspendedProjectionRemainOpen)
     const auto reachable=detail::floodFeet(trace.domains,f.width,f.height,1,17*f.width+9,
       0.,f.model.step,false,[](int){return true;},Clock::time_point::max(),&trace.portals,&trace.barriers);
     ASSERT_TRUE(reachable[target])<<variant;
+    ASSERT_TRUE(trace.coupling);
+    EXPECT_TRUE(trace.coupling->flood(17*f.width+9,false,[&](int i){return hint.data[i]!=90;})[target])<<variant;
     EXPECT_FALSE(verifiedTransitionCell(*f.floor,hint,g,target));
     const auto again=inspectFloorIngress(f.pair(),f.start,f.model,Clock::time_point::max(),&hint);
     EXPECT_EQ(g.behind_stairs,again.behind_stairs);
@@ -1165,4 +1167,42 @@ TEST(StairSweep, OppositeDisconnectedHeadingIntervalsCannotJump)
   probe();EXPECT_FALSE(open);
   for(int j=1;j<4;++j)b.headings[0][j].clear();
   probe();EXPECT_TRUE(open);
+}
+
+namespace frontier_exploration_ros2 {
+TEST(StairCoupling, SolidRiserCannotGenerateIntermediateSupport)
+{
+  for(const int layers:{5,18,21}){
+    ObservedEntrance f(14,false);
+    f.tree=std::make_shared<octomap::OcTree>(.02);
+    const double rise=layers*.02;
+    // A single riser spans the entire raster. Both ground and deck have
+    // observed overhead air. The low riser is a required positive route.
+    for(int x=0;x<125;++x)for(int y=0;y<90;++y)
+      for(int k=-2;k<36;++k)
+        f.tree->setNodeValue(octomap::point3d((x+.5)*.02,(y+.5)*.02,(k+.5)*.02),
+          k<(x<60?0:layers)?3.f:-2.f,true);
+    f.tree->updateInnerOccupancy();
+    auto hint=*f.floor;
+    hint.data.assign(f.width*f.height,0);
+    for(int i=0;i<f.width*f.height;++i)if(i%f.width>=24)hint.data[i]=100;
+    const auto pair=f.pair();
+    const auto deadline=Clock::time_point::max();
+    detail::IngressColumns cache(pair,f.model,deadline);
+    detail::HeightDomains domains;
+    detail::StairMotion motion(hint.data.size());
+    std::vector<RaisedSupport> deck;
+    for(int x=24;x<f.width;++x)for(int y=0;y<f.height;++y)
+      deck.push_back({(x+.5)*.05,(y+.5)*.05,.025,rise});
+    auto g=detail::inspectFloorIngressBand(pair,f.start,f.model,{-.24,.65},deadline,
+      false,1,deck,&domains,nullptr,&motion,&cache);
+    ASSERT_TRUE(g.bounded_complete);
+    detail::StairCoupling coupled;
+    ASSERT_TRUE(coupled.build(cache,motion,domains,f.model,hint,deadline));
+    const int end=f.width*16+36;
+    ASSERT_FALSE(coupled.cells[end].empty());
+    const auto reachable=coupled.flood(f.width*16+9,false,[](int){return true;});
+    EXPECT_EQ(bool(reachable[end]),layers==5)<<rise;
+  }
+}
 }
