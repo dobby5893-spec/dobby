@@ -358,7 +358,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   if(flat_motion && (surface_stamp<0. || map_age<-.1 || map_age>3.)) {
     throw nav2_core::PlannerException("Pose safety stop: live OctoMap is stale");
   }
-  PoseCommand requested; PoseReference final_pose{};
+  PoseCommand requested,feedback; PoseReference final_pose{};
   bool stalled_turn=false;PoseReference failed_target{};
   double height_offset = 0.0;
   const auto & p = mapped.pose.position;
@@ -366,7 +366,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   {
     std::lock_guard<std::mutex> lock(command_mutex_);
     requested = pose_tracker_.command({p.x, p.y, p.z, yaw},
-      motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load()), max_yaw_speed_, safety_prediction_time_,flat_motion && !stair_path_.load());
+      motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load()), max_yaw_speed_, safety_prediction_time_,flat_motion && !stair_path_.load(),&feedback);
     final_pose=pose_tracker_.terminal();
     if(!stair_mode_.load() && !stair_path_.load()) {
       stalled_turn=pose_tracker_.turnStalled({p.x,p.y,p.z,yaw},node_->now().seconds());
@@ -709,6 +709,37 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   }
 
   std::optional<go2_surface_3d_planner::SurfacePoint> unsupported_next;
+  const bool terminal_control=ordinary && (feedback.wz!=0. || std::hypot(final_pose.x-p.x,final_pose.y-p.y)<=.15) &&
+    std::abs(PosePathTracker::angle(final_pose.yaw-yaw))>.035;
+  const auto raw=feedback.wz!=0.?feedback:requested;
+  std::shared_ptr<const frontier_exploration_ros2::PairedFloorMap> paired;
+  auto paired_cfg=collision_config;
+  if(terminal_control){
+    Snapshot::ConstSharedPtr input;
+    {std::lock_guard<std::mutex> lock(surface_mutex_);input=pair_;}
+    if(!input || input->octomap.header.frame_id!=planner_frame_ ||
+       input->floor_session_id.empty() || !input->session_generation)return holding();
+    if(input!=decoded_input_){
+      decoded_terminal_=frontier_exploration_ros2::decodeFloorSnapshot(*input);
+      decoded_input_=input;
+    }
+    paired=decoded_terminal_;
+    const double age=paired?node_->now().seconds()-paired->source_stamp:INFINITY;
+    if(!paired || age<-.1 || age>1.5 ||
+       (paired_cfg.infer_flat_support && !go2_surface_3d_planner::configureSupportPlane(
+        paired_cfg,*paired->tree,{p.x,p.y,p.z,yaw}))){
+      RCLCPP_WARN_THROTTLE(node_->get_logger(),*node_->get_clock(),1000,"JointControl waiting for supported fresh pair");
+      return holding();
+    }
+  }
+  const char * rejected_map="none";
+  auto report_joint=[&](const PoseCommand & v,const char * status){
+    if(terminal_control)RCLCPP_INFO(node_->get_logger(),
+      "JointControl pair=%lu live=%lu xy=%.4f yaw=%.4f raw=(%.5f,%.5f,%.5f) cmd=(%.5f,%.5f,%.5f) status=%s first=%s step=%d sample=%d xyz=(%.4f,%.4f,%.4f)",
+      paired->version.octomap_generation,live_gen,std::hypot(final_pose.x-p.x,final_pose.y-p.y),
+      PosePathTracker::angle(final_pose.yaw-yaw),raw.vx,raw.vy,raw.wz,v.vx,v.vy,v.wz,
+      status,rejected_map,rejected_step,rejected_sample,rejected.x,rejected.y,rejected.z);
+  };
   const auto valid = [&](const PoseCommand & command) {
       auto previous = *start;
       const int steps = std::max({1,
@@ -722,11 +753,14 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
           previous.y + dt * (std::sin(mid_yaw) * command.vx + std::cos(mid_yaw) * command.vy),
           previous.z, previous.yaw + dt * command.wz};
         if(flat_motion && !go2_surface_3d_planner::boundary_reentry_step(
-          {previous.x,previous.y},{next.x,next.y},exploration_boundary_))return false;
+          {previous.x,previous.y},{next.x,next.y},exploration_boundary_)){
+          if(rejected_step<0){rejected_map="boundary";rejected_step=i+1;rejected=next;}
+          return false;
+        }
         const auto surface = graph.snapToSurface(next);
         if (!surface || !graph.isMotionValid(previous, *surface)) {
           if(rejected_step<0) {
-            rejected_step=i+1;rejected=next;
+            rejected_map="live";rejected_step=i+1;rejected=next;
             if(surface) {
               const auto report=graph.inspectMotion(previous,*surface);
               rejected_sample=report.sample;rejected=report.point;
@@ -735,6 +769,17 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
           const auto state=graph.diagnosePose(next);
           if(!state.surface || !state.support)unsupported_next=next;
           return false;
+        }
+        if(paired){
+          go2_surface_3d_planner::SurfaceGraph check(*paired->tree,paired_cfg);
+          if(!check.isMotionValid(previous,*surface)){
+            if(rejected_step<0){
+              const auto failure=check.inspectMotion(previous,*surface);
+              rejected_map="paired";rejected_step=i+1;rejected_sample=failure.sample;
+              rejected=failure.sample<0?next:failure.point;
+            }
+            return false;
+          }
         }
         previous = *surface;
       }
@@ -766,7 +811,8 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   }
   for (double scale : {1.0, 0.75, 0.5, 0.25}) {
     const PoseCommand candidate{scale * requested.vx, scale * requested.vy, scale * requested.wz};
-    if (!valid(candidate)) {continue;}
+    if (!valid(candidate)) {report_joint(candidate,"rejected");continue;}
+    report_joint(candidate,"accepted");
     output.twist.linear.x = candidate.vx;
     output.twist.linear.y = candidate.vy;
     output.twist.angular.z = candidate.wz;
@@ -779,6 +825,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       std::min(.03,speed_cap),safety_prediction_time_);
   }
   if(std::hypot(correction.vx,correction.vy)>1e-4 && valid(correction)) {
+    report_joint(correction,"translation_only");
     output.twist.linear.x=correction.vx;output.twist.linear.y=correction.vy;
     RCLCPP_INFO_THROTTLE(node_->get_logger(),*node_->get_clock(),2000,
       "Verified turn-position correction before rotation");

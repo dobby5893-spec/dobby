@@ -257,14 +257,14 @@ TEST(PosePathTracker, VerifiedTerminalBypassesStalledGridButNotFinalYaw)
   EXPECT_EQ(t.index(),2u);
 }
 
-TEST(PosePathTracker, TerminalDriftKeepsBodyFeedbackAndPausesTurn) {
+TEST(PosePathTracker, TerminalDriftKeepsBodyAndYawFeedback) {
   PosePathTracker t;
   t.setPlan({{0,0,0,2.4},{.01,0,0,2.76}});
   t.useVerifiedTerminal({0,0,0,2.4});
   const auto v=t.command({.08,-.06,0,2.4},.2,.4,1.,true);
   EXPECT_NEAR(std::cos(2.4)*v.vx-std::sin(2.4)*v.vy,-.07,1e-6);
   EXPECT_NEAR(std::sin(2.4)*v.vx+std::cos(2.4)*v.vy,.06,1e-6);
-  EXPECT_DOUBLE_EQ(v.wz,0.);
+  EXPECT_GT(v.wz,0.);
   EXPECT_GT(t.command({.01,0,0,2.4},.2,.4,1.,true).wz,0.);
 }
 
@@ -313,4 +313,23 @@ TEST(StationProgress, LastNodeCanRetryExactYawButNotForever)
   EXPECT_FALSE(p.permitTerminalRetry(.04,false));
   EXPECT_TRUE(p.blocked);
   EXPECT_FALSE(p.parked({},false,1.));
+}
+
+TEST(PosePathTracker, JointTerminalFeedbackConvergesFrom45mm)
+{
+  PosePathTracker tracker;
+  tracker.setPlan({{0,0,0,0},{.045,0,0,.4}});
+  tracker.useVerifiedTerminal({0,0,0,0});
+  scan_planner_nav2_controller::PoseReference p{};
+  for(int i=0;i<100 && .4-p.yaw>.035;i++){
+    scan_planner_nav2_controller::PoseCommand raw;
+    auto v=tracker.command(p,.2,.4,1.,true,&raw);
+    if(i==0){EXPECT_DOUBLE_EQ(raw.wz,.4);EXPECT_LT(v.wz,raw.wz);}
+    ASSERT_GT(v.wz,0.);
+    p.x+=.1*(v.vx*cos(p.yaw)-v.vy*sin(p.yaw));
+    p.y+=.1*(v.vx*sin(p.yaw)+v.vy*cos(p.yaw));
+    p.yaw+=.1*v.wz;
+  }
+  EXPECT_NEAR(p.yaw,.4,.035);
+  EXPECT_LT(hypot(p.x-.045,p.y),.01);
 }
