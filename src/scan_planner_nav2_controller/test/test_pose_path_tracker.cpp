@@ -282,3 +282,22 @@ TEST(PosePathTracker, StationNoProgressSurvivesReplacementUntilSafePark) {
   EXPECT_TRUE(p.parked({.87,0,0,.28},true,6));
   p.bind({1,0,0,1.});EXPECT_FALSE(p.blocked);
 }
+
+TEST(StationProgress, RejectRepeatedPathsOnlyAfterSafeParking)
+{
+  using P=scan_planner_nav2_controller::StationProgress;
+  for(auto kind:{P::Reject::Goal,P::Reject::Sweep}){
+    P p;
+    for(int i=0;i<4;++i){
+      p.bind({1,0,0,0});p.reject(kind,{i*.002,0,0,0});
+      EXPECT_EQ(p.blocked,i==3);
+    }
+    EXPECT_TRUE(p.path_blocked);
+    EXPECT_FALSE(p.parked({},false,1));
+    EXPECT_FALSE(p.parked({},true,2));
+    EXPECT_TRUE(p.parked({},true,2.7));
+    p.bind({2,0,0,0});EXPECT_FALSE(p.blocked);
+    for(int i=0;i<8;++i)p.reject(kind,{i*.04,0,0,0});
+    EXPECT_FALSE(p.blocked);
+  }
+}

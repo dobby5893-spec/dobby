@@ -164,8 +164,8 @@ private:
   void dispatchResidualPath();
   std::optional<nav_msgs::msg::Path> residual_path_;
   geometry_msgs::msg::PoseStamped residual_requested_goal_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr station_blocked_sub_;
-  std::optional<geometry_msgs::msg::PoseStamped> station_blocked_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr station_blocked_sub_,path_blocked_sub_;
+  std::optional<geometry_msgs::msg::PoseStamped> station_blocked_,path_blocked_;
   const char * residual_scan_gate_{"await_baseline"};
   unsigned dispatch_ticks_{},wait_transitions_{};
   std::map<std::string,unsigned> dispatch_counts_;

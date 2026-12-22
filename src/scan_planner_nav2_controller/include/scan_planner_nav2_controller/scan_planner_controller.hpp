@@ -98,7 +98,7 @@ private:
   double max_yaw_speed_{0.35};
   PosePathTracker pose_tracker_;
   StationProgress progress_;
-  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr blocked_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr blocked_pub_,path_parked_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr completed_sub_;
   uint64_t live_generation_{},recovery_id_{};
   bool recovery_open_{},continued_{};

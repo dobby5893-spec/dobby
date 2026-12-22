@@ -334,9 +334,9 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
  if(dispatch!=residual_dispatch_ || residual_phase_!=ResidualPhase::Navigating || !residual_option_)return;
  if(residual_cancel_outcome_){finishResidualAttempt(*residual_cancel_outcome_,residual_cancel_reason_);return;}
  if(active_residual_epoch_!=residual_context_ || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_){finishResidualAttempt(SpatialOutcome::StaleMap,"navigation_context_changed");return;}
- if(status==action_msgs::msg::GoalStatus::STATUS_ABORTED && station_blocked_ &&
-    residual_option_->ingress_review && !residual_option_->prefix){
-   const auto & e=*station_blocked_;
+ if(status==action_msgs::msg::GoalStatus::STATUS_ABORTED && (path_blocked_ ||
+    (station_blocked_ && residual_option_->ingress_review && !residual_option_->prefix))){
+   const auto & e=path_blocked_?*path_blocked_:*station_blocked_;
    const auto & goal=residual_requested_goal_;
    const double stamp=rclcpp::Time(e.header.stamp).seconds();
    const double age=get_clock()->now().seconds()-stamp;
@@ -345,6 +345,11 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
       e.header.frame_id==goal.header.frame_id && std::hypot(p.x-g.x,p.y-g.y)<.025 &&
       std::abs(std::remainder(residualYaw(e.pose.orientation)-residualYaw(goal.pose.orientation),2*M_PI))<.03 &&
       getCurrentPose() && measuredClearanceRestored(true)){
+     if(path_blocked_){
+       const char * why=residual_option_->prefix?"prefix_execution_blocked":"path_execution_blocked";
+       RCLCPP_WARN(get_logger(),"Residual failure=%s dispatch=%d",why,dispatch);
+       finishResidualAttempt(SpatialOutcome::NavigationFailed,why);return;
+     }
      finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");return;
    }
  }
@@ -664,7 +669,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
    residual_region_,residual_option_->ingress_review,int(bool(residual_option_->prefix)),
    target.x,target.y,residual_option_->pose.x,residual_option_->pose.y);
  residual_option_->nav_checked=true;residual_phase_=ResidualPhase::Navigating;residual_dispatch_=core_->current_dispatch_id+1;
- station_blocked_.reset();
+ station_blocked_.reset();path_blocked_.reset();
  residual_nav_started_=get_clock()->now().seconds();
  residual_nav_watchdog_=create_wall_timer(std::chrono::seconds(1),[this] {
   if(residual_phase_==ResidualPhase::Navigating)serviceActiveResidual();

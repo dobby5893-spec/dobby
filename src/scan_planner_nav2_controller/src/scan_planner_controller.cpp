@@ -40,6 +40,7 @@ void ScanPlannerController::configure(
     "/planning/go2_replan_request",rclcpp::QoS(1).reliable().transient_local());
   blocked_pub_=node_->create_publisher<geometry_msgs::msg::PoseStamped>(
     "/planning/go2_station_parked",rclcpp::QoS(4).reliable());
+  path_parked_=node_->create_publisher<geometry_msgs::msg::PoseStamped>("/planning/go2_path_parked",4);
   completed_sub_=node_->create_subscription<geometry_msgs::msg::PoseStamped>(
     "/planning/go2_station_completed",4,[this](geometry_msgs::msg::PoseStamped::ConstSharedPtr m){
       std::lock_guard<std::mutex> lock(command_mutex_);
@@ -173,7 +174,7 @@ void ScanPlannerController::cleanup()
   reservations_sub_.reset();
   {std::lock_guard<std::mutex> lock(surface_mutex_); surface_map_.reset();reservations_.clear();}
   path_pub_.reset();
-  blocked_pub_.reset(); completed_sub_.reset();
+  blocked_pub_.reset();path_parked_.reset(); completed_sub_.reset();
   replan_pub_.reset();failed_turn_pub_.reset();unsupported_pub_.reset();
   command_sub_.reset();
   tf_.reset();
@@ -184,7 +185,7 @@ void ScanPlannerController::cleanup()
 void ScanPlannerController::activate()
 {
   path_pub_->on_activate();
-  blocked_pub_->on_activate();
+  blocked_pub_->on_activate();path_parked_->on_activate();
   replan_pub_->on_activate();failed_turn_pub_->on_activate();unsupported_pub_->on_activate();
   std_msgs::msg::Header clear;clear.frame_id=planner_frame_;replan_pub_->publish(clear);
   clearance_recovery_active_=false;awaiting_replan_=false;
@@ -198,7 +199,7 @@ void ScanPlannerController::activate()
 void ScanPlannerController::deactivate()
 {
   path_pub_->on_deactivate();
-  blocked_pub_->on_deactivate();
+  blocked_pub_->on_deactivate();path_parked_->on_deactivate();
   replan_pub_->on_deactivate();failed_turn_pub_->on_deactivate();unsupported_pub_->on_deactivate();
   std::lock_guard<std::mutex> lock(command_mutex_);
   latest_command_ = geometry_msgs::msg::Twist();
@@ -495,9 +496,10 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
   if(parking) {
     // Never report a station failure before a supported collision-free stop.
     const bool safe=start && graph.isWalkableSurface(*start);
-    bool ready=false;
+    bool ready=false,path_failure=false;
     {
       std::lock_guard<std::mutex> lock(command_mutex_);
+      path_failure=progress_.path_blocked;
       ready=progress_.parked(measured,safe,node_->now().seconds());
     }
     if(safe) {
@@ -508,7 +510,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
         event.pose.position.z=final_pose.z;
         event.pose.orientation.z=std::sin(.5*final_pose.yaw);
         event.pose.orientation.w=std::cos(.5*final_pose.yaw);
-        blocked_pub_->publish(event);
+        (path_failure?path_parked_:blocked_pub_)->publish(event);
       }
       return holding();
     }
@@ -672,9 +674,25 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     const auto point=[](const PoseReference & v) {
       return go2_surface_3d_planner::SurfacePoint{v.x,v.y,v.z,v.yaw};
     };
-    if(!graph.isWalkableSurface(point(probe.goal)) ||
-       !graph.isMotionValid(point(probe.from),point(probe.to))) {
-      RCLCPP_WARN(node_->get_logger(),"Live 3D stance or remaining sweep invalid; stopping for replan");
+    const bool bad_goal=!graph.isWalkableSurface(point(probe.goal));
+    if(bad_goal || !graph.isMotionValid(point(probe.from),point(probe.to))) {
+      const auto a=point(bad_goal?probe.goal:probe.from);
+      const auto b=point(bad_goal?probe.goal:probe.to);
+      const auto check=graph.inspectMotion(a,b);
+      const auto q=check.sample<0?a:check.point;
+      unsigned strikes=0;
+      if(ordinary) {
+        std::lock_guard<std::mutex> lock(command_mutex_);
+        progress_.reject(bad_goal?StationProgress::Reject::Goal:StationProgress::Reject::Sweep,measured);
+        strikes=progress_.repeats;
+      }
+      const auto & turns=collision_config.turn_exclusions;
+      RCLCPP_WARN(node_->get_logger(),
+        "PathReject stage=%s pair=%lu live=%lu stamp=%.9f reason=%d sample=%d xyz=(%.4f,%.4f,%.4f) probes=%d center=%d gap=%.5f margin=%.3f turn_xy=(%.3f,%.3f) strikes=%u",
+        bad_goal?"terminal_stance":"forward_sweep",paired_gen,live_gen,surface_stamp,
+        int(check.sample<0?check.failure:check.first_failure),check.sample,q.x,q.y,q.z,
+        check.probes,int(check.center),graph.bodyClearanceAt(q),collision_config.clearance_margin,
+        turns.empty()?NAN:turns.back().x,turns.empty()?NAN:turns.back().y,strikes);
       return request_replan();
     }
   }

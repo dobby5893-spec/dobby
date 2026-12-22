@@ -16,6 +16,18 @@ struct PoseCommand {double vx{0.0}, vy{0.0}, wz{0.0};};
 // departure per visit, never one strike per control tick or per path message.
 struct StationProgress {
   PoseReference goal{},rest{};
+  enum class Reject { None, Goal, Sweep };
+  Reject last_reject{Reject::None};
+  PoseReference anchor{};
+  unsigned repeats{};
+  bool path_blocked{};
+  void reject(Reject kind,const PoseReference & p) {
+    if(kind!=last_reject || std::hypot(p.x-anchor.x,p.y-anchor.y)>=.025 ||
+       std::abs(std::remainder(p.yaw-anchor.yaw,2*M_PI))>=.05) {
+      anchor=p;last_reject=kind;repeats=0;
+    }
+    if(++repeats>=4)blocked=path_blocked=true;
+  }
   bool valid{},near{},blocked{};
   double best{INFINITY},last_cycle{INFINITY},since{-1.};
   unsigned cycles{},stale{};
@@ -36,7 +48,7 @@ struct StationProgress {
     if(cycles>1 && best+.015<last_cycle)stale=0;
     else ++stale;
     last_cycle=best;
-    blocked=stale>=3;
+    blocked=path_blocked || stale>=3;
     return true;
   }
   bool parked(const PoseReference & p,bool safe,double now) {

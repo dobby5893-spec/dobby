@@ -16,8 +16,9 @@ class StationExecution : public BT::DecoratorNode {
   rclcpp::Node::SharedPtr node_;
   rclcpp::CallbackGroup::SharedPtr group_;
   rclcpp::executors::SingleThreadedExecutor executor_;
-  rclcpp::Subscription<Pose>::SharedPtr sub_;
-  rclcpp::Publisher<Pose>::SharedPtr rejected_,completed_;
+  rclcpp::Subscription<Pose>::SharedPtr sub_,path_sub_;
+  bool path_failure_{};
+  rclcpp::Publisher<Pose>::SharedPtr rejected_,completed_,path_failed_;
   Pose event_,goal_;
   int64_t start_{};
   bool aborting_{};
@@ -29,7 +30,10 @@ public:
     group_=node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive,false);
     rclcpp::SubscriptionOptions opt;opt.callback_group=group_;
     sub_=node_->create_subscription<Pose>("/planning/go2_station_parked",4,
-      [this](Pose::ConstSharedPtr p){event_=*p;},opt);
+      [this](Pose::ConstSharedPtr p){event_=*p;path_failure_=false;},opt);
+    path_sub_=node_->create_subscription<Pose>("/planning/go2_path_parked",4,
+      [this](Pose::ConstSharedPtr p){event_=*p;path_failure_=true;},opt);
+    path_failed_=node_->create_publisher<Pose>("/planning/go2_path_blocked",4);
     rejected_=node_->create_publisher<Pose>("/planning/go2_station_blocked",4);
     completed_=node_->create_publisher<Pose>("/planning/go2_station_completed",4);
     executor_.add_callback_group(group_,node_->get_node_base_interface());
@@ -54,8 +58,8 @@ public:
       std::hypot(a.position.x-b.position.x,a.position.y-b.position.y)<.025 &&
       std::abs(std::remainder(yaw(a.orientation)-yaw(b.orientation),2*M_PI))<.03){
       haltChild();
-      RCLCPP_WARN(node_->get_logger(),"Station execution blocked after safe stop; bypassing escape");
-      g.header.stamp=node_->now();rejected_->publish(g);
+      RCLCPP_WARN(node_->get_logger(),"%s execution blocked after safe stop; bypassing escape",path_failure_?"Path":"Station");
+      g.header.stamp=node_->now();(path_failure_?path_failed_:rejected_)->publish(g);
       announced_=std::chrono::steady_clock::now();aborting_=true;
       return BT::NodeStatus::RUNNING;
     }
