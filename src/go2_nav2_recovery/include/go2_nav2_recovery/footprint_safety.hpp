@@ -13,6 +13,10 @@
 
 namespace go2_nav2_recovery
 {
+inline constexpr double clearanceCap = 0.60;
+inline double escapeMinimum(double gap,bool overlap) {
+  return overlap ? 0. : std::min(clearanceCap,gap+.02);
+}
 // Called only after collision, progress, clearance and exit checks.
 inline double escapeScore(int directions,double clearance,double distance,
                           double start_error,double end_error) {
@@ -221,7 +225,7 @@ inline FootprintSafety assessFootprint(
     maximum_y = std::max(maximum_y, world.y);
   }
 
-  constexpr double search_distance = 0.60;
+  constexpr double search_distance = clearanceCap;
   int low_x;
   int low_y;
   int high_x;

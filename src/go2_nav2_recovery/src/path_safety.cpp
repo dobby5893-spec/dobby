@@ -19,6 +19,7 @@ class StationExecution : public BT::DecoratorNode {
   rclcpp::Subscription<Pose>::SharedPtr sub_,path_sub_;
   bool path_failure_{};
   rclcpp::Publisher<Pose>::SharedPtr rejected_,completed_,path_failed_;
+  std::vector<BT::TreeNode::StatusChangeSubscriber> traces_;
   Pose event_,goal_;
   int64_t start_{};
   bool aborting_{};
@@ -62,6 +63,16 @@ public:
       g.header.stamp=node_->now();(path_failure_?path_failed_:rejected_)->publish(g);
       announced_=std::chrono::steady_clock::now();aborting_=true;
       return BT::NodeStatus::RUNNING;
+    }
+    if(traces_.empty()){
+      BT::applyRecursiveVisitor(child_node_,[this](BT::TreeNode * child){
+        traces_.push_back(child->subscribeToStatusChange(
+          [logger=node_->get_logger()](auto,const BT::TreeNode & n,auto,auto status){
+            if(status==BT::NodeStatus::FAILURE)
+              RCLCPP_WARN(logger,"BT node=%s name=%s uid=%u status=FAILURE",
+                n.registrationName().c_str(),n.name().c_str(),unsigned(n.UID()));
+          }));
+      });
     }
     const auto result=child_node_->executeTick();
     if(result==BT::NodeStatus::SUCCESS)completed_->publish(g);
@@ -127,26 +138,33 @@ public:
   {
     nav_msgs::msg::Path candidate;
     geometry_msgs::msg::PoseStamped goal;
-    if (!getInput("candidate", candidate) ||
-        !getInput("goal", goal) ||
-        candidate.poses.empty() ||
-        candidate.header.frame_id.empty() ||
-        candidate.header.frame_id != goal.header.frame_id)
-    {
+    const auto fail=[&](const char * why){
+      const auto & g=goal.pose.position;
+      const auto end=candidate.poses.empty()?geometry_msgs::msg::Point{}:candidate.poses.back().pose.position;
+      RCLCPP_WARN(node_->get_logger(),
+        "ValidateCurrentPath uid=%u status=FAILURE reason=%s frames=%s/%s stamp=%.9f cutoff=%.9f size=%zu end=(%.4f,%.4f) goal=(%.4f,%.4f) delta=%.4f",
+        unsigned(UID()),why,candidate.header.frame_id.c_str(),goal.header.frame_id.c_str(),
+        rclcpp::Time(candidate.header.stamp).seconds(),rclcpp::Time(replan_.stamp).seconds(),
+        candidate.poses.size(),candidate.poses.empty()?NAN:end.x,candidate.poses.empty()?NAN:end.y,
+        g.x,g.y,candidate.poses.empty()?NAN:std::hypot(end.x-g.x,end.y-g.y));
       return BT::NodeStatus::FAILURE;
-    }
+    };
+    if(!getInput("candidate",candidate)||!getInput("goal",goal))return fail("missing_input");
+    if(candidate.poses.empty())return fail("empty");
+    if(candidate.header.frame_id.empty()||candidate.header.frame_id!=goal.header.frame_id)
+      return fail("frame");
 
     executor_.spin_some();
     const rclcpp::Time cutoff(replan_.stamp);
     if(replan_.frame_id==candidate.header.frame_id && cutoff.nanoseconds()>0 &&
       rclcpp::Time(candidate.header.stamp)<=cutoff) {
-      return BT::NodeStatus::FAILURE;
+      return fail("stale_stamp");
     }
     const auto & end = candidate.poses.back().pose.position;
     const double dx = end.x - goal.pose.position.x;
     const double dy = end.y - goal.pose.position.y;
     if (std::hypot(dx, dy) > 0.25) {
-      return BT::NodeStatus::FAILURE;
+      return fail("endpoint");
     }
 
     // The planner already uses the global costmap, the smoother checks its

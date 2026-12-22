@@ -15,6 +15,10 @@ void check(bool condition, const char * message)
 
 int main()
 {
+  using go2_nav2_recovery::escapeMinimum;
+  check(escapeMinimum(.60,false)==.60,"saturated clearance");
+  check(escapeMinimum(.039,false)>.0589,"near obstacle gain");
+  check(escapeMinimum(-1,true)==0,"overlap requires clear endpoint");
   using go2_nav2_recovery::escapeScore;
   check(escapeScore(2,.1,.1,.03,.09)>escapeScore(6,.3,.9,.03,.92),
         "near observation pulled away");

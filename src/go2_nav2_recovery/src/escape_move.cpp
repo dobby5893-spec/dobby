@@ -1,6 +1,7 @@
 #include "go2_nav2_recovery/escape_move.hpp"
 
 #include <cmath>
+#include <sstream>
 #include <limits>
 #include "octomap_msgs/conversions.h"
 #include "go2_surface_3d_planner/surface_graph.hpp"
@@ -302,26 +303,31 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
   std::shared_ptr<const octomap::OcTree> tree;
   go2_surface_3d_planner::SurfaceSearchConfig cfg;
   std::optional<go2_surface_3d_planner::SurfacePoint> feet;
-  if(start_error<=.15) {
+  // Newly admitted saturated candidates always need the 3D endpoint and sweep.
+  if(start_error<=.15 || initial.clearance+.02>clearanceCap) {
     std::lock_guard<std::mutex> lock(mutex_);
     const double age=(clock_->now()-surface_stamp_).seconds();
-    if(age<0 || age>1.5 || !surface_map_)return false;
+    if(age<0 || age>1.5 || !surface_map_){
+      RCLCPP_WARN(logger_,"EscapeReject precheck=map_age age=%.4f",age);return false;
+    }
     tree=surface_map_;cfg.excluded_regions=excluded_regions_;
   }
   if(tree) {
     try {
       const auto tf=tf_->lookupTransform(global_frame_,"base_footprint",tf2::TimePointZero);
       const double age=(clock_->now()-rclcpp::Time(tf.header.stamp)).seconds();
-      if(age<-.1 || age>.5)return false;
+      if(age<-.1 || age>.5){RCLCPP_WARN(logger_,"EscapeReject precheck=tf_age age=%.4f",age);return false;}
       cfg.infer_flat_support=true;cfg.snap_radius=0.;
       cfg.continuous_floor_region=continuous_floor_region_;
       cfg.clearance_margin=std::max(.01,surface_target_gap_);
       cfg.support_reference_height=0.;
       const go2_surface_3d_planner::SurfacePoint origin{x,y,tf.transform.translation.z,yaw};
-      if(!go2_surface_3d_planner::configureSupportPlane(cfg,*tree,origin))return false;
+      if(!go2_surface_3d_planner::configureSupportPlane(cfg,*tree,origin)){
+        RCLCPP_WARN(logger_,"EscapeReject precheck=support_plane");return false;
+      }
       feet=go2_surface_3d_planner::SurfaceGraph(*tree,cfg).snapToSurface(origin);
-      if(!feet)return false;
-    }catch(const tf2::TransformException &){return false;}
+      if(!feet){RCLCPP_WARN(logger_,"EscapeReject precheck=start_snap");return false;}
+    }catch(const tf2::TransformException &){RCLCPP_WARN(logger_,"EscapeReject precheck=tf");return false;}
   }
   double best_score = -std::numeric_limits<double>::infinity();
   int best_directions = 0;
@@ -329,6 +335,7 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
   double selected_y = y;
   double selected_angle = yaw;
 
+  std::ostringstream rejects;
   // The first pass excludes directions that produced no physical motion.
   // If every geometrically viable direction has been tried, clear the short
   // failure memory and make one fresh pass against the latest costmap.
@@ -336,33 +343,38 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
     best_score = -std::numeric_limits<double>::infinity();
     for (int direction = 0; direction < 8; ++direction) {
       const double angle = yaw + direction * M_PI_4;
-      if (directionFailed(angle)) {
-        continue;
-      }
+      const bool banned=directionFailed(angle);
       for (double distance = step_; distance <= radius_ + 1e-6; distance += step_) {
+        auto reject=[&](const char * why,double gap=NAN){
+          rejects<<" pass="<<pass<<" dir="<<direction<<" yaw="<<angle<<" d="<<distance
+                 <<" reason="<<why<<" gap="<<gap;
+        };
+        if(banned){reject("blacklist");continue;}
         const double candidate_x = x + distance * std::cos(angle);
         const double candidate_y = y + distance * std::sin(angle);
         if (!segment(x, y, yaw, candidate_x, candidate_y, true)) {
-          continue;
+          reject("segment");continue;
         }
 
         const auto candidate = assessFootprint(
           *map_, footprint_, candidate_x, candidate_y, yaw, margin_);
         if (!candidate.collisionFree()) {
-          continue;
+          reject("footprint",candidate.clearance);continue;
         }
         const double candidate_clearance = candidate.clearance;
         const int free_directions = directions(candidate_x, candidate_y, yaw);
         const double required_clearance =
-          initial.hard_overlap_cells > 0 ? 0.0 : initial.clearance + 0.02;
+          escapeMinimum(initial.clearance,initial.hard_overlap_cells>0);
         if (free_directions < 2 || candidate_clearance < required_clearance) {
+          reject(free_directions<2?"free_directions":"gain",candidate_clearance);
           continue;
         }
 
         if(tree) {
           go2_surface_3d_planner::SurfaceGraph graph(*tree,cfg);
           auto end=graph.snapToSurface({candidate_x,candidate_y,feet->z,yaw});
-          if(!end || !graph.isMotionValid(*feet,*end))continue;
+          if(!end){reject("endpoint_3d",candidate_clearance);continue;}
+          if(!graph.isMotionValid(*feet,*end)){reject("motion_3d",candidate_clearance);continue;}
         }
         const double score=escapeScore(free_directions,candidate_clearance,distance,
                                        start_error,error(candidate_x,candidate_y));
@@ -390,6 +402,8 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
   }
 
   if (!std::isfinite(best_score)) {
+    RCLCPP_WARN(logger_,"EscapeReject initial=%.4f cap=%.2f capped=%d attempts=%s",
+      initial.clearance,clearanceCap,int(initial.clearance>=clearanceCap),rejects.str().c_str());
     RCLCPP_WARN(
       logger_, "Safe escape: no non-worsening route to a collision-free endpoint; staying stopped");
     return false;

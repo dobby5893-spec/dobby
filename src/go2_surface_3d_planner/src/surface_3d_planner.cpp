@@ -371,6 +371,10 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
     node_->get_logger(),
     "Surface pose A* (x,y,z,yaw): %zu poses, z %.2f -> %.2f",
     path.poses.size(), path.poses.front().pose.position.z, path.poses.back().pose.position.z);
+  RCLCPP_INFO(node_->get_logger(),
+    "PlanEndpoint goal=(%.4f,%.4f) verified_end=(%.4f,%.4f) path_stamp=%.9f",
+    goal_map.pose.position.x,goal_map.pose.position.y,path.poses.back().pose.position.x,
+    path.poses.back().pose.position.y,rclcpp::Time(path.header.stamp).seconds());
   return path;
 }
 

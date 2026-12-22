@@ -38,6 +38,10 @@ int main(int argc, char ** argv)
   start.pose.position.x = 0.0;
   path.poses = {start, goal};
 
+  auto foreign=path;foreign.header.frame_id="odom";
+  blackboard->set("candidate",foreign);
+  blackboard->set("goal",goal);
+  if(validator.tickRoot()!=BT::NodeStatus::FAILURE)throw std::runtime_error("frame accepted");
   blackboard->set("candidate", path);
   blackboard->set("goal", goal);
   if (validator.tickRoot() != BT::NodeStatus::SUCCESS) {
