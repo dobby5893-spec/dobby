@@ -23,8 +23,10 @@ struct StationProgress {
   bool permitTerminalRetry(double distance,bool recovering) {
     if(recovering || distance>.10)return false;
     if(terminal_attempts>=2){blocked=true;return false;}
-    ++terminal_attempts;
     return true;
+  }
+  void terminalResult(bool stable_input) {
+    if(stable_input)++terminal_attempts;
   }
   bool path_blocked{};
   void reject(Reject kind,const PoseReference & p) {

@@ -170,7 +170,9 @@ void FrontierExplorerNode::recordReviewCoverage(ProvisionalIngress & review,
 
 void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const char * reason) {
  const double now=get_clock()->now().seconds();auto region=active_residual_.regions.find(residual_region_);
- if(residual_option_ && residual_option_->prefix && outcome==SpatialOutcome::Ready) {
+ if(residual_option_ && residual_option_->prefix && std::string_view(reason)=="prefix_pending_validation"){
+  entrance_search_requested_=true;
+ }else if(residual_option_ && residual_option_->prefix && outcome==SpatialOutcome::Ready) {
   auto & option=*residual_option_;
   option.nav_checked=false;
   const unsigned reached=residual_commitment_?residual_commitment_->reached+1:1;
@@ -339,7 +341,7 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
  if(residual_cancel_outcome_){finishResidualAttempt(*residual_cancel_outcome_,residual_cancel_reason_);return;}
  if(active_residual_epoch_!=residual_context_ || runtime_state_!=RuntimeState::RUNNING || random_stair_mode_){finishResidualAttempt(SpatialOutcome::StaleMap,"navigation_context_changed");return;}
  if(status==action_msgs::msg::GoalStatus::STATUS_ABORTED && (path_blocked_ ||
-    (station_blocked_ && residual_option_->ingress_review && !residual_option_->prefix))){
+    (station_blocked_ && (residual_option_->ingress_review || residual_option_->prefix)))){
    const auto & e=path_blocked_?*path_blocked_:*station_blocked_;
    const auto & goal=residual_requested_goal_;
    const double stamp=rclcpp::Time(e.header.stamp).seconds();
@@ -353,6 +355,27 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
        const char * why=residual_option_->prefix?"prefix_execution_blocked":"path_execution_blocked";
        RCLCPP_WARN(get_logger(),"Residual failure=%s dispatch=%d",why,dispatch);
        finishResidualAttempt(SpatialOutcome::NavigationFailed,why);return;
+     }
+     if(residual_option_->prefix){
+       const auto pose=getCurrentPose();
+       const auto & v=*residual_option_;
+       const bool session=!managed_floor_sessions_ || (!floor_session_paused_ && !floor_session_fenced_ &&
+         !floor_clock_rewound_.load() && floor_session_.phase==msg::FloorSession::ACTIVE);
+       const double xy=pose?std::hypot(pose->position.x-g.x,pose->position.y-g.y):INFINITY;
+       const double gain=pose?prefix_origin_distance_-std::hypot(pose->position.x-v.pose.x,pose->position.y-v.pose.y):0.;
+       const unsigned count=residual_commitment_?residual_commitment_->reached:0;
+       RCLCPP_WARN(get_logger(),"Prefix terminal_execution_exhausted dispatch=%d xy=%.4f gain=%.4f",dispatch,xy,gain);
+       if(!v.ingress_review && session && xy<=.10 && gain>ResidualCommitment::minimum_progress &&
+          count+1<ResidualCommitment::max_prefixes && !residual_cancel_outcome_){
+         // Only reserve the worker. No arrival, leg credit or observation until dispatch validation.
+         residual_commitment_=ResidualCommitment{residual_region_,v,count,get_clock()->now().seconds()};
+         auto & c=*residual_commitment_;
+         c.handoff_pending=true;
+         c.parked_pose={pose->position.x,pose->position.y,pose->position.z,residualYaw(pose->orientation)};
+         RCLCPP_INFO(get_logger(),"Prefix parked pending dual verification region=%lu",residual_region_);
+         finishResidualAttempt(SpatialOutcome::NavigationFailed,"prefix_pending_validation");return;
+       }
+       finishResidualAttempt(SpatialOutcome::NavigationFailed,"prefix_terminal_exhausted");return;
      }
      finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");return;
    }
@@ -659,6 +682,22 @@ void FrontierExplorerNode::dispatchResidualPath() {
   }
   RCLCPP_INFO(get_logger(),"Residual transit verified with attributed static projection token=%lu",residual_token_);
  }
+ if(residual_commitment_ && residual_commitment_->handoff_pending){
+   auto & c=*residual_commitment_;
+   const auto & v=c.view;
+   const double gain=prefix_origin_distance_-std::hypot(start.x-v.pose.x,start.y-v.pose.y);
+   const bool still=std::hypot(start.x-c.parked_pose.x,start.y-c.parked_pose.y)<=.02 &&
+     std::abs(std::remainder(start.yaw-c.parked_pose.yaw,2*M_PI))<=.05;
+   if(!v.prefix || c.region!=residual_region_ || c.reject(*residual_option_) ||
+      !ResidualCommitment::handoffAllowed(std::hypot(start.x-v.prefix->x,start.y-v.prefix->y),
+        still,gain,verified.effective_margin.has_value())){
+      reject("prefix_handoff_invalid");return;
+   }
+   c.handoff_pending=false;++c.reached;
+   RCLCPP_INFO(get_logger(),"Prefix handoff verified region=%lu gain=%.4f measured_yaw=%.5f margin=%.3f",
+     c.region,gain,start.yaw,*verified.effective_margin);
+ }
+ prefix_origin_distance_=std::hypot(start.x-residual_option_->pose.x,start.y-residual_option_->pose.y);
  state="verified";
  RCLCPP_INFO(get_logger(),
    "Residual route and terminal revalidated token=%lu region=%lu path_poses=%zu margin=%.3f narrow=%d snapshots=%zu paired=(%lu,%lu,%lu) live=%lu requested=(%.3f,%.3f,%.3f) terminal=(%.3f,%.3f,%.3f)",

@@ -661,6 +661,13 @@ protected:
 TEST_F(ActiveResidualNode, ParkedExecutionVetoPreservesTwoEntrancesAndCertifiesOnce) {
  A::reviewEntrance(*n,false,true,true,false,true);
 }
+TEST(StationRetry, ParkedPrefixNeedsEveryHandoffGate) {
+ EXPECT_TRUE(ResidualCommitment::handoffAllowed(.08,true,.35,true));
+ EXPECT_FALSE(ResidualCommitment::handoffAllowed(.11,true,.35,true));
+ EXPECT_FALSE(ResidualCommitment::handoffAllowed(.08,false,.35,true));
+ EXPECT_FALSE(ResidualCommitment::handoffAllowed(.08,true,.15,true));
+ EXPECT_FALSE(ResidualCommitment::handoffAllowed(.08,true,.35,false));
+}
 TEST(StationRetry, IndependentEmptyScansAndEvidenceChange) {
  EmptyReviewWindow fast,slow;
  EXPECT_FALSE(fast.observe(1,false));EXPECT_FALSE(fast.observe(1,false));

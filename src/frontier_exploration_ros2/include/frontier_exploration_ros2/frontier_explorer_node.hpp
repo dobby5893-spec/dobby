@@ -194,6 +194,7 @@ private:
   AuditMapEvidence residual_option_evidence_;
   UnknownVoxelWindow residual_unknown_window_;
   int residual_dispatch_{-1};
+  double prefix_origin_distance_{NAN};
   std::optional<SpatialOutcome> residual_cancel_outcome_;
   rclcpp::TimerBase::SharedPtr residual_nav_watchdog_;
   double residual_nav_started_{0},residual_cancel_retry_at_{0};

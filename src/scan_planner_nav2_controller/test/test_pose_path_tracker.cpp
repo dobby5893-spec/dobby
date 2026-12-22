@@ -308,8 +308,12 @@ TEST(StationProgress, LastNodeCanRetryExactYawButNotForever)
   p.bind({.04,0,0,.35});
   EXPECT_FALSE(p.permitTerminalRetry(.04,true));
   EXPECT_TRUE(p.permitTerminalRetry(.04,false));
+  p.terminalResult(false);EXPECT_EQ(p.terminal_attempts,0u);
+  ASSERT_TRUE(p.permitTerminalRetry(.04,false));
+  p.terminalResult(true);
   p.bind({.04,0,0,.35});
   EXPECT_TRUE(p.permitTerminalRetry(.04,false));
+  p.terminalResult(true);
   EXPECT_FALSE(p.permitTerminalRetry(.04,false));
   EXPECT_TRUE(p.blocked);
   EXPECT_FALSE(p.parked({},false,1.));

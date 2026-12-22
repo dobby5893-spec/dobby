@@ -605,6 +605,16 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
         }
       }catch(const std::exception &){accepted=0.;reason="invalid_pair";}
     }
+    if(eligible) {
+      std::scoped_lock lock(command_mutex_,surface_mutex_);
+      const bool changed=pair_!=input || surface_map_!=map ||
+        std::string_view(reason)=="input_changed";
+      if(changed && !accepted)reason="input_changed";
+      if(progress_.valid && progress_.goal.x==terminal.x && progress_.goal.y==terminal.y &&
+         progress_.goal.yaw==terminal.yaw)
+        progress_.terminalResult(accepted>0. || (!changed &&
+          (std::string_view(reason)=="dual_motion" || std::string_view(reason)=="support_plane")));
+    }
     RCLCPP_INFO(node_->get_logger(),
       "Terminal check intermediate=%d index=%zu goal=(%.4f,%.4f,%.4f) yaw=%.5f xy_error=%.5f yaw_error=%.5f GoalChecker=%s pair=%lu live=%.6f result=%s margin=%.3f",
       int(intermediate),index,terminal.x,terminal.y,terminal.z,terminal.yaw,distance,std::remainder(terminal.yaw-yaw,2*M_PI),

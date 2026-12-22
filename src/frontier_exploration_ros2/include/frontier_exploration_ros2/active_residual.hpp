@@ -163,6 +163,11 @@ struct ResidualCommitment {
    station_vetoes.insert(cell);++execution_vetoes;
    return true;
  }
+ bool handoff_pending{};
+ ResidualPose parked_pose{};
+ static bool handoffAllowed(double xy,bool parked,double gain,bool dual) {
+   return parked && xy<=.10 && gain>minimum_progress && dual;
+ }
  unsigned refresh_misses{0};
  enum class Binding {Ready,Pending,Expired,Retired,Terminal};
  Binding bind(bool accepted,bool pending,bool terminal,bool installed) {
