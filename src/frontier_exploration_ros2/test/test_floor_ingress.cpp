@@ -1251,3 +1251,94 @@ TEST(StairContract, OpenExteriorDoorDoesNotOverrideInternalOrMeasuredBypasses)
   }
 }
 }
+
+namespace frontier_exploration_ros2 {
+TEST(StairCoupling, EntryHeightIsNotTheEntireExitBand)
+{
+  detail::StairCoupling graph;
+  graph.width=3;graph.step=.12;
+  graph.cells.resize(3);
+  auto add=[&](int cell,int angle,double low,double high,std::vector<int> links){
+    int id=int(graph.vertices.size());
+    graph.cells[cell].push_back({low,high,0,0,angle,id,low,high});
+    graph.vertices.push_back({cell,0,0,low,high,low,high,links});
+  };
+  add(0,0,0.,0.,{1});
+  add(1,0,0.,.4,{2});
+  add(1,1,0.,.4,{1,3});
+  add(2,1,.25,.4,{});
+  std::vector<detail::StairCoupling::Arrival> path;
+  const auto open=[](int){return true;};
+  const auto result=graph.flood(0,false,open,&path);
+  ASSERT_EQ(path.size(),3u);
+  EXPECT_DOUBLE_EQ(path[1].hi,.12);
+  EXPECT_DOUBLE_EQ(path[2].hi,.12);
+  EXPECT_FALSE(result[2]);
+  // A genuinely higher predecessor is allowed to extend an earlier visit.
+  add(0,1,0.,0.,{5});
+  add(1,2,.10,.12,{1});
+  graph.vertices[5].x=1;
+  graph.vertices[5].sweep_lo=0.;
+  EXPECT_TRUE(graph.flood(0,false,open)[2]);
+}
+
+TEST(StairCoupling, SolidFaceBeforeUnknownRearCannotCreateAnIntermediateTread)
+{
+  ObservedEntrance f(14,false);
+  auto hint=*f.floor;
+  hint.info.resolution=.1;
+  hint.info.origin.position.z=-.15;
+  hint.data.assign(f.width*f.height,100);
+  f.floor->info=hint.info;
+  // One native column row ends at the top of the riser. Its far side
+  // has no returns. The approach floor is solid with measured air above it.
+  for(int x=0;x<2*f.width;++x)for(int y=0;y<=f.height;++y)
+    for(int k=-10;k<=12;++k){
+      const int top=y==f.height?0:-3;
+      f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(k+.5)*.05),
+        k<top?3.f:-2.f,true);
+    }
+  f.tree->updateInnerOccupancy();
+  const auto deadline=Clock::time_point::max();
+  detail::IngressColumns cache(f.pair(),f.model,deadline);
+  detail::HeightDomains bands(hint.data.size(),{{-.15,.20}});
+  detail::StairMotion motion(hint.data.size());
+  detail::StairCoupling graph;
+  ASSERT_TRUE(graph.build(cache,motion,bands,f.model,hint,deadline));
+  const int south=(f.height/2-1)*f.width+f.width/2;
+  const int north=south+2*f.width;
+  ASSERT_FALSE(graph.cells[north].empty());
+  auto reached=graph.flood(south,false,[](int){return true;});
+  ASSERT_TRUE(reached[south]);
+  EXPECT_FALSE(reached[north]);
+}
+
+TEST(StairCoupling, SlopingFloorAndNarrowThresholdToUnknownStayOpen)
+{
+  for(bool door:{false,true}){
+    ObservedEntrance f(14,false);
+    auto hint=*f.floor;
+    hint.data.assign(f.width*f.height,100);
+    hint.data[1]=90;
+    for(int x=0;x<f.width;++x)for(int y=0;y<f.height;++y){
+      if(door && x>24)continue;
+      int top=door?(x==24?1:0):x/8;
+      if(door && x==24 && (y<11 || y>=22))top=18;
+      for(int k=-3;k<18;++k)
+        f.tree->setNodeValue(octomap::point3d((x+.5)*.05,(y+.5)*.05,(k+.5)*.05),
+          k<top?3.f:-2.f,true);
+    }
+    f.tree->updateInnerOccupancy();
+    const int target=16*f.width+36;
+    f.floor->data[target]=-1;
+    detail::StairEvidence trace;
+    const auto deadline=Clock::time_point::max();
+    auto result=inspectFloorIngress(f.pair(),f.start,f.model,deadline,&hint,&trace);
+    ASSERT_TRUE(result.complete);
+    ASSERT_TRUE(trace.coupling);
+    EXPECT_TRUE(trace.coupling->flood(16*f.width+6,false,
+      [&](int i){return hint.data[i]!=90;})[target])<<door;
+    EXPECT_FALSE(verifiedTransitionCell(*f.floor,hint,result,target));
+  }
+}
+}

@@ -459,56 +459,79 @@ inline void sweepBands(const StairBarriers * barriers,int i,int j,HeightInterval
 // Intersecting boxes may share a state; passing through different, disjoint
 // components of one raster cell in two successive steps is not permitted.
 struct StairCoupling {
-  struct Part {double lo,hi;int x,y,angle,id;};
-  struct Vertex {int cell;std::vector<int> links;};
+  struct Part {double lo,hi;int x,y,angle,id;double low,high;};
+  struct Vertex {
+    int cell,x,y;
+    double lo,hi,sweep_lo,sweep_hi;
+    std::vector<int> links;
+  };
+  struct Arrival {int id,parent;double lo,hi;};
+  double step=0,floor=0;
   std::vector<Vertex> vertices;
   std::vector<std::vector<Part>> cells;
   int width=0;
   static constexpr int divisions=2,angles=8;
 
-  // Union over the entire subrectangle, including every intersecting
-  // native column. A known void can disprove support, unknown cannot.
-  static std::vector<HeightInterval> probe(const IngressColumns & cache,double x,double y,
-    double size,double lo,double hi,double depth){
-    std::vector<HeightInterval> out;
-    const double v=cache.v;
-    const int last=int(std::floor((hi+v*.5)/v));
-    for(int i=int(std::floor(x/v));i<=int(std::floor((x+size)/v));++i)
-      for(int j=int(std::floor(y/v));j<=int(std::floor((y+size)/v));++j)
-        for(int k=int(std::floor((lo-depth-v*.5)/v));k<=last;++k){
-          if(cache.state(i,j,k)==1)continue;
-          addReachableHeight(out,std::max(lo,k*v-.5*v),std::min(hi,(k+1)*v+depth+.5*v));
-          if(out.size()==1 && out[0].first==lo && out[0].second==hi)return out;
-        }
-    return out;
-  }
-  static auto supported(const IngressColumns & cache,double x,double y,double size,
-    const FloorIngressModel & body,double lo,double hi,double floor){
-    const double d=.55*body.radius;
-    auto column=[&](double dx,double dy){
-      auto p=probe(cache,x+dx,y+dy,size,lo,hi,body.support_probe);
-      // The graph can infer a registered flat plane near nominal height.
-      // Do not disprove that alternative from point returns alone.
-      addReachableHeight(p,std::max(lo,floor-body.step),std::min(hi,floor+body.step));
-      return p;
+  // Split XY only where a probe changes native column. Within each
+  // rectangle the five column identities are constant for every yaw
+  // (SurfaceGraph probes are map-axis aligned). Intersect all three
+  // witnesses before taking the union over rectangles.
+  static HeightDomains::value_type supported(const IngressColumns & cache,double x,double y,
+    double size,const FloorIngressModel & body,double lo,double hi,double nominal){
+    const double d=.55*body.radius,v=cache.v;
+    auto cuts=[&](double start){
+      // Match potentialFeet's key convention. OccupancyGrid resolution is
+      // float32; roundoff at a native boundary is not an extra column.
+      auto aligned=[v](double a){
+        return std::abs(a/v-std::round(a/v))<1e-5?std::round(a/v)*v:a;
+      };
+      const double end=aligned(start+size);
+      start=aligned(start);
+      std::vector<double> edges{start,end};
+      for(double offset:{-d,0.,d}){
+        int k=int(std::floor((start+offset)/v))+1;
+        for(;k*v-offset<end;++k)
+          if(k*v-offset>start)edges.push_back(k*v-offset);
+      }
+      std::sort(edges.begin(),edges.end());
+      return edges;
     };
-    // Keep the same exposed-top/unknown support envelope as potentialFeet,
-    // but intersect it at the subcell, not at the parent raster square.
-    // An occupied voxel buried below another solid is not a new tread.
-    const auto center=potentialFeet(cache.tree,x,y,size,{lo,hi},body.support_probe,&cache);
-    const std::array<std::vector<HeightInterval>,4> sides{
-      column(d,0),column(-d,0),column(0,d),column(0,-d)};
-    std::vector<HeightInterval> out;
-    for(auto c:center)for(int j=1;j<4;++j)for(int k=0;k<j;++k)
-      for(auto a:sides[j])for(auto b:sides[k])
-        addReachableHeight(out,std::max({c.first,a.first,b.first}),std::min({c.second,a.second,b.second}));
+    using Bands=std::vector<HeightInterval>;
+    Bands out;
+    const auto xs=cuts(x),ys=cuts(y);
+    const double reach=(std::floor(body.support_probe/v+1e-8)+.5)*v;
+    for(size_t ix=1;ix<xs.size();++ix)for(size_t iy=1;iy<ys.size();++iy){
+      if(xs[ix]==xs[ix-1] || ys[iy]==ys[iy-1])continue;
+      const double u=(xs[ix]+xs[ix-1])*.5,w=(ys[iy]+ys[iy-1])*.5;
+      auto column=[&](double dx,double dy){
+        const int i=int(std::floor((u+dx)/v)),j=int(std::floor((w+dy)/v));
+        Bands ranges;
+        // Allow the existing inferred-floor alternative.
+        addReachableHeight(ranges,std::max(lo,nominal-body.step),std::min(hi,nominal+body.step));
+        for(int k=int(std::floor((lo-reach)/v))-1;k*v<=hi;++k){
+          const int state=cache.state(i,j,k);
+          if(state==1)continue;
+          addReachableHeight(ranges,std::max(lo,(k+(state==2?.5:0.))*v-1e-9),
+            std::min(hi,(k+1)*v+reach+1e-9));
+        }
+        return ranges;
+      };
+      const int i=int(std::floor(u/v)),j=int(std::floor(w/v));
+      const auto center=potentialFeet(cache.tree,i*v,j*v,v,{lo,hi},body.support_probe,&cache);
+      if(center.empty())continue;
+      const std::array<Bands,4> sides{column(d,0),column(-d,0),column(0,d),column(0,-d)};
+      for(auto c:center)for(int r=1;r<4;++r)for(int t=0;t<r;++t)
+        for(auto a:sides[r])for(auto b:sides[t])
+          addReachableHeight(out,std::max({c.first,a.first,b.first}),std::min({c.second,a.second,b.second}));
+      if(out.size()==1 && out.front().first<=lo && out.front().second>=hi)return out;
+    }
     return out;
   }
 
   bool build(const IngressColumns & cache,const StairMotion & motion,
     const HeightDomains & domains,const FloorIngressModel & body,
     const nav_msgs::msg::OccupancyGrid & hint,std::chrono::steady_clock::time_point deadline){
-    width=hint.info.width;
+    width=hint.info.width;step=body.step;floor=hint.info.origin.position.z;
     const int n=int(domains.size()),height=n/width;
     cells.resize(n);
     const double res=hint.info.resolution,sub=res/divisions;
@@ -522,85 +545,182 @@ struct StairCoupling {
     for(int i=0;i<n;++i)if(hint.data[i]>=90)
       for(int y=std::max(0,i/width-pad);y<=std::min(height-1,i/width+pad);++y)
         for(int x=std::max(0,i%width-pad);x<=std::min(width-1,i%width+pad);++x)local[y*width+x]=1;
-    for(int i=0;i<n;++i){
-      if((i%64)==0 && std::chrono::steady_clock::now()>=deadline)return false;
-      if(domains[i].empty())continue;
-      auto add=[&](double l,double h,int x,int y,int angle){
-        if(l>h)return;
-        cells[i].push_back({l,h,x,y,angle,int(vertices.size())});
-        vertices.push_back({i,{}});
-      };
-      if(!local[i] || radius<=0){
-        for(auto b:domains[i])add(b.first,b.second,0,0,-1);
-        continue;
-      }
-      for(int y=0;y<divisions;++y)for(int x=0;x<divisions;++x){
-        const double u=(i%width)*res+x*sub,v=(i/width)*res+y*sub;
-        const auto feet=supported(cache,hint.info.origin.position.x+u,hint.info.origin.position.y+v,
-          sub,body,domains[i].front().first,domains[i].back().second,hint.info.origin.position.z);
-        if(feet.empty())continue;
-        for(int angle=0;angle<angles;++angle){
-          const auto [ox,oy]=offsets[angle];
-          std::vector<HeightInterval> blocked;
-          for(auto k:motion.nearby[i]){
-            const auto & b=motion.boxes[k];
-            if(b.hi<feet.front().first || b.lo>feet.back().second)continue;
-            for(int sign:{-1,1}){
-              // Farthest possible centre in this box. Angular uncertainty
-              // has already been subtracted from the blocking radius.
-              const double dx=std::max(0.,std::abs(b.x+u+sub*.5+sign*ox)+sub*.5-b.r);
-              const double dy=std::max(0.,std::abs(b.y+v+sub*.5+sign*oy)+sub*.5-b.r);
-              if(dx*dx+dy*dy<radius*radius){addReachableHeight(blocked,b.lo,b.hi);break;}
+    auto buildCells=[&](int lane,int lanes){
+      for(int i=lane;i<n;i+=lanes){
+        if(((i/lanes)%64)==0 && std::chrono::steady_clock::now()>=deadline)return false;
+        if(domains[i].empty())continue;
+        std::vector<HeightInterval> surfaces;
+        auto add=[&](double l,double h,int x,int y,int angle){
+          if(l>h)return;
+          auto insert=[&](double low,double high){
+            if(low>high)return;
+            cells[i].push_back({l,h,x,y,angle,-1,low,high});
+          };
+          if(angle<0)insert(l,h);
+          else for(auto a:surfaces)insert(std::max(l,a.first),std::min(h,a.second));
+        };
+        if(!local[i] || radius<=0){
+          for(auto b:domains[i])add(b.first,b.second,0,0,-1);
+          continue;
+        }
+        for(int y=0;y<divisions;++y)for(int x=0;x<divisions;++x){
+          const double u=(i%width)*res+x*sub,v=(i/width)*res+y*sub;
+          const auto feet=supported(cache,hint.info.origin.position.x+u,hint.info.origin.position.y+v,
+            sub,body,domains[i].front().first,domains[i].back().second,hint.info.origin.position.z);
+          if(feet.empty())continue;
+          // Body sweeps can bridge a low riser while a probe still reaches
+          // the floor. Its full probe depth is NOT another landing surface.
+          // Keep every unknown column and exposed top, plus the possible
+          // registered plane in its quantisation band.
+          const double eps=cache.v*.01;
+          const double plane=.5*std::max(cache.v*.5,
+            go2_surface_3d_planner::SurfaceSearchConfig{}.z_resolution);
+          surfaces=potentialFeet(cache.tree,hint.info.origin.position.x+u,hint.info.origin.position.y+v,
+            sub,{feet.front().first-eps,feet.back().second+eps},0.,&cache);
+          std::vector<HeightInterval> anchors;
+          for(auto b:surfaces)addReachableHeight(anchors,b.first-eps,b.second+eps);
+          addReachableHeight(anchors,floor-plane,floor+plane);
+          surfaces.swap(anchors);
+          if(surfaces.empty())continue;
+          const size_t begin=cells[i].size();
+          size_t stride=0;
+          bool uniform=true;
+          for(int angle=0;angle<angles;++angle){
+            const size_t first=cells[i].size();
+            const auto [ox,oy]=offsets[angle];
+            std::vector<HeightInterval> blocked;
+            for(auto k:motion.nearby[i]){
+              const auto & b=motion.boxes[k];
+              if(b.hi<feet.front().first || b.lo>feet.back().second)continue;
+              for(int sign:{-1,1}){
+                // Farthest possible centre in this box. Angular uncertainty
+                // has already been subtracted from the blocking radius.
+                const double dx=std::max(0.,std::abs(b.x+u+sub*.5+sign*ox)+sub*.5-b.r);
+                const double dy=std::max(0.,std::abs(b.y+v+sub*.5+sign*oy)+sub*.5-b.r);
+                if(dx*dx+dy*dy<radius*radius){addReachableHeight(blocked,b.lo,b.hi);break;}
+              }
+            }
+            for(auto a:domains[i])for(auto f:feet){
+              double l=std::max(a.first,f.first),h=std::min(a.second,f.second);
+              for(auto b:blocked){
+                if(b.second<=l || b.first>=h)continue;
+                add(l,b.first,x,y,angle);l=std::max(l,b.second);
+              }
+              add(l,h,x,y,angle);
+            }
+            if(!angle)stride=cells[i].size()-first;
+            else if(cells[i].size()-first!=stride)uniform=false;
+            else if(uniform)for(size_t j=0;j<stride;++j){
+              const auto & a=cells[i][begin+j];
+              const auto & b=cells[i][first+j];
+              if(a.lo!=b.lo || a.hi!=b.hi || a.low!=b.low || a.high!=b.high){
+                uniform=false;break;
+              }
             }
           }
-          for(auto a:domains[i])for(auto f:feet){
-            double l=std::max(a.first,f.first),h=std::min(a.second,f.second);
-            for(auto b:blocked){
-              if(b.second<=l || b.first>=h)continue;
-              add(l,b.first,x,y,angle);l=std::max(l,b.second);
-            }
-            add(l,h,x,y,angle);
+          // Identical bands in every sector form a connected yaw ring at
+          // each height. Contract only these zero-height-change transitions.
+          if(uniform){
+            cells[i].resize(begin+stride);
+            for(size_t j=begin;j<cells[i].size();++j)cells[i][j].angle=angles;
           }
         }
       }
+      return true;
+    };
+    constexpr auto parallel=std::launch::async|std::launch::deferred;
+    if(n>=8192){
+      auto a=std::async(parallel,buildCells,1,4);
+      auto b=std::async(parallel,buildCells,2,4);
+      auto c=std::async(parallel,buildCells,3,4);
+      if(!buildCells(0,4) || !a.get() || !b.get() || !c.get())return false;
+    }else if(!buildCells(0,1))return false;
+    size_t count=0;
+    for(auto & parts:cells)count+=parts.size();
+    vertices.reserve(count);
+    for(int i=0;i<n;++i)for(auto & p:cells[i]){
+      p.id=int(vertices.size());
+      vertices.push_back({i,p.x,p.y,p.low,p.high,p.lo,p.hi,{}});
     }
-    for(int i=0;i<n;++i){
-      if(!(i%128) && std::chrono::steady_clock::now()>=deadline)return false;
-      for(int dy=0;dy<=1 && i/width+dy<height;++dy)for(int dx=-1;dx<=1;++dx){
-        if(i%width+dx<0 || i%width+dx>=width || (!dy && dx<0))continue;
-        const int j=i+dy*width+dx;
-        for(auto a:cells[i])for(auto b:cells[j]){
-          if(a.id>=b.id)continue;
-          const bool fine=a.angle>=0 && b.angle>=0;
-          if(std::max(a.lo,b.lo)>std::min(a.hi,b.hi)+(fine?0.:body.step)+1e-8)continue;
-          if(fine){
-            int d=std::abs(a.angle-b.angle);
-            if(std::min(d,angles-d)>1 || std::abs(a.x-b.x-dx*divisions)>1 ||
-               std::abs(a.y-b.y-dy*divisions)>1)continue;
+    auto connect=[&](int first,int last){
+      for(int i=first;i<last;++i){
+        if(!(i%128) && std::chrono::steady_clock::now()>=deadline)return false;
+        for(int dy=-1;dy<=1 && i/width+dy<height;++dy)for(int dx=-1;dx<=1;++dx){
+          if(i%width+dx<0 || i%width+dx>=width || i/width+dy<0)continue;
+          const int j=i+dy*width+dx;
+          for(const auto & a:cells[i]){
+            if(a.angle>=0 && local[j] && ((dx && a.x!=(dx>0)) || (dy && a.y!=(dy>0))))continue;
+            for(const auto & b:cells[j]){
+              if(a.id==b.id)continue;
+              const bool fine=a.angle>=0 && b.angle>=0;
+              if(std::max(a.lo,b.lo)>std::min(a.hi,b.hi)+(fine?0.:body.step)+1e-8)continue;
+              if(a.low>b.high+step || b.low>a.high+step)continue;
+              if(fine){
+                int d=a.angle==angles || b.angle==angles ? 0 : std::abs(a.angle-b.angle);
+                if(std::min(d,angles-d)>1 || std::abs(a.x-b.x-dx*divisions)>1 ||
+                   std::abs(a.y-b.y-dy*divisions)>1)continue;
+              }
+              vertices[a.id].links.push_back(b.id);
+            }
           }
-          vertices[a.id].links.push_back(b.id);
-          vertices[b.id].links.push_back(a.id);
         }
       }
-    }
-    return true;
+      return true;
+    };
+    if(n<8192)return connect(0,n);
+    auto left=std::async(parallel,connect,0,n/2);
+    return connect(n/2,n) && left.get();
+  }
+
+  // Turning in one place cannot create an additional step. Only transfer
+  // the part reached through this predecessor, even on a second visit.
+  bool transfer(const Arrival & src,int id,HeightInterval & out) const {
+    const auto & a=vertices[src.id];
+    const auto & b=vertices[id];
+    const double dz=a.cell==b.cell && a.x==b.x && a.y==b.y ? 0. : step;
+    out={std::max(b.lo,src.lo-dz),std::min(b.hi,src.hi+dz)};
+    if(out.first>out.second)return false;
+    // The continuous swept height must cross the common face inside
+    // both support envelopes, on the way between reachable endpoints.
+    const double overlap_lo=std::max(a.sweep_lo,b.sweep_lo);
+    const double overlap_hi=std::min(a.sweep_hi,b.sweep_hi);
+    if(src.hi<overlap_lo)out.first=std::max(out.first,overlap_lo);
+    if(src.lo>overlap_hi)out.second=std::min(out.second,overlap_hi);
+    return out.first<=out.second;
   }
 
   template<class Allowed>
-  std::vector<uint8_t> flood(int start,bool exterior,Allowed allowed) const {
+  std::vector<uint8_t> flood(int start,bool exterior,Allowed allowed,
+    std::vector<Arrival> * history=nullptr) const {
     const int n=int(cells.size());
-    std::vector<uint8_t> visited(vertices.size()),result(n);
-    std::vector<int> queue;
-    auto offer=[&](int id){
-      const int cell=vertices[id].cell;
-      if(!visited[id] && allowed(cell)){
-        visited[id]=1;result[cell]=1;queue.push_back(id);
+    std::vector<uint8_t> result(n);
+    HeightDomains seen(vertices.size());
+    std::vector<Arrival> pending;
+    auto & queue=history?*history:pending;
+    queue.clear();queue.reserve(vertices.size());
+    auto offer=[&](int id,int parent,double lo,double hi){
+      const auto & v=vertices[id];
+      if(allowed(v.cell) && addReachableHeight(seen[id],lo,hi)){
+        result[v.cell]=1;
+        queue.push_back({id,parent,lo,hi});
       }
     };
-    for(int i=0;i<n;++i)
-      if(i==start || (exterior && (i<width || i>=n-width || i%width==0 || i%width==width-1)))
-        for(auto p:cells[i])offer(p.id);
-    for(size_t j=0;j<queue.size();++j)for(int id:vertices[queue[j]].links)offer(id);
+    if(start>=0){
+      for(auto p:cells[start])if(p.low<=floor && floor<=p.high)offer(p.id,-1,floor,floor);
+      if(!result[start])for(auto p:cells[start])offer(p.id,-1,p.low,p.high);
+    }
+    if(exterior)for(int i=0;i<n;++i)
+      if(i<width || i>=n-width || i%width==0 || i%width==width-1)
+        for(auto p:cells[i])offer(p.id,-1,p.low,p.high);
+    for(size_t j=0;j<queue.size();++j){
+      const Arrival a=queue[j];
+      for(int id:vertices[a.id].links){
+        if(!seen[id].empty() && seen[id][0].first<=vertices[id].lo &&
+           seen[id][0].second>=vertices[id].hi)continue;
+        HeightInterval h;
+        if(transfer(a,id,h))offer(id,int(j),h.first,h.second);
+      }
+    }
     return result;
   }
 };
@@ -929,14 +1049,20 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   const auto policy=n>8192 ? std::launch::async|std::launch::deferred : std::launch::deferred;
   auto uncut=std::async(policy,[&]{return flood(false);});
   auto cut=std::async(policy,[&]{return flood(true);});
+  auto room=std::async(policy,[&]{
+    if(!isolation || !hint || hint->size()!=size_t(n) || !section)return std::vector<uint8_t>{};
+    return detail::floodFeet(*domains,width,height,1,start,floor,step,false,
+      [&](int i){return eligible(i) && measured[i]!=2;},deadline,portals,barriers);
+  });
   auto from_robot=uncut.get();
   auto bypass=cut.get();
   if(from_robot.empty() || bypass.empty())return {};
   if(coupling){
     auto allowed=[&](int i){return eligible(i) && measured[i]!=2 &&
       !(measured[i] && exclusive(i));};
-    const auto linked=coupling->flood(start,true,allowed);
+    auto links=std::async(policy,[&]{return coupling->flood(start,true,allowed);});
     const auto unbroken=coupling->flood(start,false,[&](int i){return eligible(i);});
+    const auto linked=links.get();
     if(!unbroken[start])return {};
     for(int i=0;i<n;++i){
       from_robot[i]&=unbroken[i];
@@ -948,8 +1074,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   // (including out-of-mission detours) cannot reach any raster edge.
   std::vector<uint8_t> indoor;
   if(isolation && hint && hint->size()==size_t(n) && section && from_robot[start]){
-    indoor=detail::floodFeet(*domains,width,height,1,start,floor,step,false,
-      [&](int i){return eligible(i) && measured[i]!=2;},deadline,portals,barriers);
+    indoor=room.get();
     if(indoor.empty())return {};
     for(int i=0;i<n;++i)if(indoor[i] &&
         (i<width || i>=n-width || i%width==0 || i%width==width-1))

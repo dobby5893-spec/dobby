@@ -115,33 +115,30 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
     std::ofstream witnesses("chains.csv");
     witnesses<<"gate,source,depth,cell,x,y,sub_x,sub_y,sector,z_low,z_high,mask\n";
     for(int source=0;source<3;++source){
-      std::vector<int> parent(cc.vertices.size(),-2),work;
-      auto add=[&](int v,int prev){
-        const int i=cc.vertices[v].cell;
-        if(parent[v]==-2 && !target[i] && allowed(i) && (source || inside[i])){
-          parent[v]=prev;work.push_back(v);
-        }
-      };
-      for(int i=0;i<n;++i)if(source==2?(i<w || i>=n-w || !(i%w) || i%w==w-1):i==seed)
-        for(auto a:cc.cells[i])add(a.id,-1);
+      std::vector<detail::StairCoupling::Arrival> work;
+      cc.flood(source==2?-1:seed,source==2,[&](int i){
+        return !target[i] && allowed(i) && (source || inside[i]);
+      },&work);
       std::vector<int> witness(n,-1);
       for(size_t k=0;k<work.size();++k){
-        const int v=work[k],i=cc.vertices[v].cell;
+        const int v=work[k].id,i=cc.vertices[v].cell;
         for(int next:cc.vertices[v].links){
           const int j=cc.vertices[next].cell;
-          if(target[j] && allowed(j) && witness[i]<0)witness[i]=v;
-          add(next,v);
+          detail::HeightInterval h;
+          if(target[j] && allowed(j) && witness[i]<0 && cc.transfer(work[k],next,h))
+            witness[i]=int(k);
         }
       }
       for(int i=0;i<n;++i)if(edges[i]&(1<<source)){
         if(witness[i]<0){edges[i]&=~(1<<source);continue;}
         int depth=0;
-        for(int v=witness[i];v>=0;v=parent[v]){
+        for(int k=witness[i];k>=0;k=work[k].parent){
+          const int v=work[k].id;
           int cell=cc.vertices[v].cell;
           const auto xy=grid.mapToWorld(cell%w,cell/w);
           for(auto a:cc.cells[cell])if(a.id==v)
             witnesses<<i<<','<<source<<','<<depth++<<','<<cell<<','<<xy.first<<','<<xy.second
-              <<','<<a.x<<','<<a.y<<','<<a.angle<<','<<a.lo<<','<<a.hi<<','<<int(hint.data[cell])<<'\n';
+              <<','<<a.x<<','<<a.y<<','<<a.angle<<','<<work[k].lo<<','<<work[k].hi<<','<<int(hint.data[cell])<<'\n';
         }
       }
     }
