@@ -76,6 +76,11 @@ private:
   double no_progress_timeout_{3.0};
   double progress_epsilon_{0.01};
   double speed_{0.06};
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr exhausted_;
+  unsigned stalls_{};
+  double net_{};
+  geometry_msgs::msg::Twist last_command_;
+  nav2_behaviors::Status failEscape(const char * reason,bool exhausted=false);
   double goal_x_{0.0};
   double goal_y_{0.0};
   double start_x_{0.0};

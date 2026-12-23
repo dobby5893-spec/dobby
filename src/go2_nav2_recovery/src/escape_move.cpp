@@ -40,6 +40,8 @@ void EscapeMove::onConfigure()
       return node->get_parameter(behavior_name_ + "." + key).as_double();
     };
 
+  exhausted_=rclcpp::create_publisher<geometry_msgs::msg::PoseStamped>(
+    node,"/planning/go2_escape_exhausted",rclcpp::QoS(4).reliable());
   replan_pub_=rclcpp::create_publisher<std_msgs::msg::Header>(
     node,"/planning/go2_replan_request",rclcpp::QoS(1).reliable().transient_local());
   surface_target_gap_=parameter("surface_recovery_target_clearance",0.01);
@@ -240,14 +242,7 @@ int EscapeMove::directions(double x, double y, double yaw)
 
 bool EscapeMove::directionFailed(double angle) const
 {
-  constexpr double sector_half_width = M_PI / 8.0;
-  for (const double failed_angle : failed_direction_angles_) {
-    if (std::abs(std::remainder(angle - failed_angle, 2.0 * M_PI)) <=
-      sector_half_width)
-    {
-      return true;
-    }
-  }
+  for(double failed:failed_direction_angles_)if(sameEscapeSector(angle,failed))return true;
   return false;
 }
 
@@ -257,7 +252,11 @@ void EscapeMove::rememberFailedDirection(double x, double y)
     return;
   }
 
-  const double angle = std::atan2(goal_y_ - y, goal_x_ - x);
+  const double angle=goal_direction_angle_;
+  ++stalls_;
+  RCLCPP_WARN(logger_,"EscapeStall initial_deg=%.2f remaining_deg=%.2f best=%.4f net=%.4f cmd=(%.4f,%.4f,%.4f)",
+    angle*180/M_PI,std::atan2(goal_y_-y,goal_x_-x)*180/M_PI,best_remaining_,net_,
+    last_command_.linear.x,last_command_.linear.y,last_command_.angular.z);
   if (!directionFailed(angle)) {
     failed_direction_angles_.push_back(angle);
   }
@@ -391,7 +390,7 @@ bool EscapeMove::selectGoal(double x, double y, double yaw)
     if (std::isfinite(best_score)) {
       break;
     }
-    if (failed_direction_angles_.empty()) {
+    if (stalls_ || failed_direction_angles_.empty()) {
       break;
     }
     RCLCPP_WARN(
@@ -427,6 +426,7 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
 {
   stopRobot();
   geometry_msgs::msg::PoseStamped pose;
+  stalls_=0;net_=0;last_command_={};best_remaining_=INFINITY;
   surface_mode_=false;
   observation_.reset();
   if(global_frame_=="map" && command->target.z==1.)
@@ -455,13 +455,9 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
     }
   }
   if(clearance_only) {return Status::FAILED;}
-  if (!refresh() ||
-    !nav2_util::getCurrentPose(
-      pose, *tf_, global_frame_, robot_base_frame_, transform_tolerance_))
-  {
-    RCLCPP_WARN(logger_, "Safe escape stopped: missing/stale map, footprint or pose");
-    return Status::FAILED;
-  }
+  if(!refresh())return failEscape("refresh_failed");
+  if(!nav2_util::getCurrentPose(pose,*tf_,global_frame_,robot_base_frame_,transform_tolerance_))
+    return failEscape("tf_failed");
 
   start_x_ = pose.pose.position.x;
   start_y_ = pose.pose.position.y;
@@ -495,15 +491,32 @@ Status EscapeMove::onRun(const std::shared_ptr<const Action::Goal> command)
   return Status::SUCCEEDED;
 }
 
+Status EscapeMove::failEscape(const char * why,bool exhausted)
+{
+  stopRobot();
+  RCLCPP_WARN(logger_,"EscapeFailure cause=%s stalls=%u best=%.4f net=%.4f last_cmd=(%.4f,%.4f,%.4f)",
+    why,stalls_,best_remaining_,net_,last_command_.linear.x,last_command_.linear.y,last_command_.angular.z);
+  if(exhausted && stalls_>=2 && observation_ && !surface_mode_ && !stair_mode_.load()){
+    geometry_msgs::msg::PoseStamped event;
+    event.header.frame_id=global_frame_;event.header.stamp=clock_->now();
+    event.pose.position.x=observation_->first;event.pose.position.y=observation_->second;
+    event.pose.orientation.w=1.;
+    exhausted_->publish(event);
+  }
+  return Status::FAILED;
+}
+
 Status EscapeMove::onCycleUpdate()
 {
   geometry_msgs::msg::PoseStamped pose;
   if(stair_mode_.load()) {stopRobot();return Status::FAILED;}
+  const bool timeout=clock_->now()>end_;
+  const bool refreshed=!timeout && (surface_mode_ || refresh());
+  const bool localized=refreshed && nav2_util::getCurrentPose(
+    pose,*tf_,global_frame_,robot_base_frame_,transform_tolerance_);
+  if(const auto * why=escapeInputFailure(timeout,refreshed,localized))return failEscape(why,timeout);
+  net_=std::hypot(pose.pose.position.x-start_x_,pose.pose.position.y-start_y_);
   if(surface_mode_) {
-    if(clock_->now()>end_ || !nav2_util::getCurrentPose(
-      pose,*tf_,global_frame_,robot_base_frame_,transform_tolerance_)) {
-      stopRobot();return Status::FAILED;
-    }
     geometry_msgs::msg::Twist command;
     const auto status=surfaceCommand(pose,command);
     if(status==SurfaceRecovery::clear) {
@@ -518,20 +531,12 @@ Status EscapeMove::onCycleUpdate()
     if((clock_->now()-last_progress_time_).seconds()>no_progress_timeout_) {
       stopRobot();return Status::FAILED;
     }
-    vel_pub_->publish(command);
+    last_command_=command;vel_pub_->publish(command);
     auto feedback=std::make_shared<Action::Feedback>();
     feedback->distance_traveled=std::hypot(pose.pose.position.x-start_x_,pose.pose.position.y-start_y_);
     action_server_->publish_feedback(feedback);
     return Status::RUNNING;
   }
-  if (clock_->now() > end_ || !refresh() ||
-    !nav2_util::getCurrentPose(
-      pose, *tf_, global_frame_, robot_base_frame_, transform_tolerance_))
-  {
-    stopRobot();
-    return Status::FAILED;
-  }
-
   const double x = pose.pose.position.x;
   const double y = pose.pose.position.y;
   const double yaw = tf2::getYaw(pose.pose.orientation);
@@ -556,7 +561,7 @@ Status EscapeMove::onCycleUpdate()
       requestFreshPath();return Status::SUCCEEDED;
     }
     if (!selectGoal(x, y, yaw)) {
-      return Status::FAILED;
+      return failEscape("no_remaining_route",true);
     }
     remaining = best_remaining_;
   }
@@ -578,7 +583,7 @@ Status EscapeMove::onCycleUpdate()
       rememberFailedDirection(x, y);
     }
     if (!selectGoal(x, y, yaw)) {
-      return Status::FAILED;
+      return failEscape("no_remaining_route",true);
     }
     remaining = best_remaining_;
   }
@@ -590,7 +595,7 @@ Status EscapeMove::onCycleUpdate()
   geometry_msgs::msg::Twist command;
   command.linear.x = std::cos(yaw) * world_x + std::sin(yaw) * world_y;
   command.linear.y = -std::sin(yaw) * world_x + std::cos(yaw) * world_y;
-  vel_pub_->publish(command);
+  last_command_=command;vel_pub_->publish(command);
 
   auto feedback = std::make_shared<Action::Feedback>();
   feedback->distance_traveled = std::hypot(x - start_x_, y - start_y_);

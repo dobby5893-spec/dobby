@@ -4,6 +4,23 @@
 #include <set>
 #include <deque>
 namespace frontier_exploration_ros2 {
+// A failed action is never evidence of stationarity. Require distinct
+// measured poses spanning the stop window, checked on both current maps.
+struct StationStopWindow {
+ double since=-1,last=-1,x=0,y=0,z=0,yaw=0;
+ bool sample(double stamp,double px,double py,double pz,double angle,
+             bool matched,bool healthy,bool paired,bool live){
+   if(!matched || !healthy || !paired || !live || !std::isfinite(stamp+px+py+pz+angle)){
+     since=last=-1;return false;
+   }
+   if(since<0 || stamp<last || stamp-last>.5 || std::hypot(px-x,py-y)>.01 ||
+      std::abs(pz-z)>.01 || std::abs(std::remainder(angle-yaw,2*M_PI))>.02){
+     x=px;y=py;z=pz;yaw=angle;since=stamp;
+   }
+   last=stamp;
+   return stamp-since>=.6;
+ }
+};
 inline bool dispatchTfFresh(int64_t age_ns) {
  return age_ns>=-100000000LL && age_ns<=500000000LL;
 }

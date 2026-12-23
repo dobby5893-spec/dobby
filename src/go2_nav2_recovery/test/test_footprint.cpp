@@ -15,7 +15,12 @@ void check(bool condition, const char * message)
 
 int main()
 {
-  using go2_nav2_recovery::escapeMinimum;
+  using namespace go2_nav2_recovery;
+  check(sameEscapeSector(209*M_PI/180,207*M_PI/180) && !sameEscapeSector(0,M_PI_4),"initial sector");
+  check(std::string(escapeInputFailure(true,false,false))=="timeout_30s" &&
+    std::string(escapeInputFailure(false,false,false))=="refresh_failed" &&
+    std::string(escapeInputFailure(false,true,false))=="tf_failed" &&
+    !escapeInputFailure(false,true,true),"input failure classification");
   check(escapeMinimum(.60,false)==.60,"saturated clearance");
   check(escapeMinimum(.039,false)>.0589,"near obstacle gain");
   check(escapeMinimum(-1,true)==0,"overlap requires clear endpoint");

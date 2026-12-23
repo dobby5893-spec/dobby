@@ -18,6 +18,10 @@ class StationExecution : public BT::DecoratorNode {
   rclcpp::executors::SingleThreadedExecutor executor_;
   rclcpp::Subscription<Pose>::SharedPtr sub_,path_sub_;
   bool path_failure_{};
+  rclcpp::Subscription<Pose>::SharedPtr exhausted_sub_;
+  Pose exhausted_;
+  bool escape_failed_{}, waiting_{};
+  int64_t escape_started_{};
   rclcpp::Publisher<Pose>::SharedPtr rejected_,completed_,path_failed_;
   std::vector<BT::TreeNode::StatusChangeSubscriber> traces_;
   Pose event_,goal_;
@@ -34,6 +38,8 @@ public:
       [this](Pose::ConstSharedPtr p){event_=*p;path_failure_=false;},opt);
     path_sub_=node_->create_subscription<Pose>("/planning/go2_path_parked",4,
       [this](Pose::ConstSharedPtr p){event_=*p;path_failure_=true;},opt);
+    exhausted_sub_=node_->create_subscription<Pose>("/planning/go2_escape_exhausted",4,
+      [this](Pose::ConstSharedPtr p){exhausted_=*p;},opt);
     path_failed_=node_->create_publisher<Pose>("/planning/go2_path_blocked",4);
     rejected_=node_->create_publisher<Pose>("/planning/go2_station_blocked",4);
     completed_=node_->create_publisher<Pose>("/planning/go2_station_completed",4);
@@ -46,12 +52,28 @@ public:
     const auto now=node_->now().nanoseconds();
     if(status()==BT::NodeStatus::IDLE || !(goal_.pose==g.pose) || now<start_){
       start_=now;goal_=g;event_=Pose();aborting_=false;
+      waiting_=escape_failed_=false;escape_started_=0;exhausted_=Pose();
     }
     // Keep the child halted while the reliable rejection notification travels
     // to the action client. Never tick EscapeMove on this terminal result.
     if(aborting_)return std::chrono::steady_clock::now()-announced_>=std::chrono::milliseconds(150)
       ?BT::NodeStatus::FAILURE:BT::NodeStatus::RUNNING;
     executor_.spin_some();
+    if(waiting_){
+      // Only an aborted EscapeMove with a matching repeated-stall event can
+      // request a stop check. A late/missing event remains a normal abort.
+      const auto t=rclcpp::Time(exhausted_.header.stamp).nanoseconds();
+      const auto & p=exhausted_.pose.position;
+      if(escape_started_>=start_ && t>escape_started_ && t<=now && now-t<500000000 &&
+         exhausted_.header.frame_id==g.header.frame_id &&
+         std::hypot(p.x-g.pose.position.x,p.y-g.pose.position.y)<1e-5){
+        g.header.stamp=node_->now();rejected_->publish(g);
+        RCLCPP_WARN(node_->get_logger(),"Escape exhausted; requesting measured dual-map stop check");
+        waiting_=false;aborting_=true;announced_=std::chrono::steady_clock::now();
+      }else if(std::chrono::steady_clock::now()-announced_>=std::chrono::milliseconds(150))
+        return BT::NodeStatus::FAILURE;
+      return BT::NodeStatus::RUNNING;
+    }
     const auto t=rclcpp::Time(event_.header.stamp).nanoseconds();
     const auto & a=g.pose;const auto & b=event_.pose;
     const auto yaw=[](const auto & q){return 2.*std::atan2(q.z,q.w);};
@@ -67,7 +89,13 @@ public:
     if(traces_.empty()){
       BT::applyRecursiveVisitor(child_node_,[this](BT::TreeNode * child){
         traces_.push_back(child->subscribeToStatusChange(
-          [logger=node_->get_logger()](auto,const BT::TreeNode & n,auto,auto status){
+          [this,logger=node_->get_logger()](auto,const BT::TreeNode & n,auto prev,auto status){
+            if(n.registrationName()=="EscapeMove"){
+              if(prev==BT::NodeStatus::IDLE && status==BT::NodeStatus::RUNNING){
+                escape_started_=node_->now().nanoseconds();escape_failed_=false;
+              }
+              if(status==BT::NodeStatus::FAILURE)escape_failed_=true;
+            }
             if(status==BT::NodeStatus::FAILURE)
               RCLCPP_WARN(logger,"BT node=%s name=%s uid=%u status=FAILURE",
                 n.registrationName().c_str(),n.name().c_str(),unsigned(n.UID()));
@@ -77,6 +105,9 @@ public:
     const auto result=child_node_->executeTick();
     if(result==BT::NodeStatus::SUCCESS)completed_->publish(g);
     if(result!=BT::NodeStatus::RUNNING)haltChild();
+    if(result==BT::NodeStatus::FAILURE && escape_failed_){
+      waiting_=true;announced_=std::chrono::steady_clock::now();return BT::NodeStatus::RUNNING;
+    }
     return result;
   }
 };

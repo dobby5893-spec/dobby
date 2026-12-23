@@ -14,6 +14,12 @@
 namespace go2_nav2_recovery
 {
 inline constexpr double clearanceCap = 0.60;
+inline bool sameEscapeSector(double a,double b) {
+  return std::abs(std::remainder(a-b,2*M_PI))<=M_PI/8.;
+}
+inline const char * escapeInputFailure(bool timeout,bool refreshed,bool localized) {
+  return timeout?"timeout_30s":!refreshed?"refresh_failed":!localized?"tf_failed":nullptr;
+}
 inline double escapeMinimum(double gap,bool overlap) {
   return overlap ? 0. : std::min(clearanceCap,gap+.02);
 }

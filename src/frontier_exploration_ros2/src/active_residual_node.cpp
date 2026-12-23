@@ -195,7 +195,7 @@ void FrontierExplorerNode::finishResidualAttempt(SpatialOutcome outcome,const ch
   entrance_search_requested_=true;
   RCLCPP_INFO(get_logger(),"Residual prefix reached region=%lu review=%d cell=%d remaining=%.2f",
     residual_region_,option.ingress_review,option.cell,option.remaining_arc);
- }else if(residual_option_ && residual_phase_==ResidualPhase::Navigating &&
+ }else if(residual_option_ && residual_phase_==ResidualPhase::Parking &&
           outcome==SpatialOutcome::NavigationFailed && std::string_view(reason)=="station_execution_blocked"){
   const int id=residual_option_->ingress_review;
   auto review=floor_termination_.reviews().find(id);
@@ -379,7 +379,10 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
        }
        finishResidualAttempt(SpatialOutcome::NavigationFailed,"prefix_terminal_exhausted");return;
      }
-     finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");return;
+     station_stop_={};residual_phase_=ResidualPhase::Parking;
+     residual_phase_started_=get_clock()->now().seconds();
+     RCLCPP_INFO(get_logger(),"Station stop pending dual check dispatch=%d",dispatch);
+     return;
    }
  }
  if(status!=action_msgs::msg::GoalStatus::STATUS_SUCCEEDED){finishResidualAttempt(SpatialOutcome::NavigationFailed);return;}
@@ -761,6 +764,51 @@ void FrontierExplorerNode::serviceActiveResidual() {
   active_layout_digest_=0;active_sync_octomap_=active_sync_floor_=0;residual_audit_stability_.reset();
  }
  active_clock_=now;active_residual_epoch_=residual_context_;
+ if(residual_phase_==ResidualPhase::Parking){
+  const auto reject=[&](const char * why){finishResidualAttempt(SpatialOutcome::NavigationFailed,why);};
+  if(now-residual_phase_started_>3.){reject("station_not_settled");return;}
+  const bool session=!managed_floor_sessions_ || (!floor_session_paused_ && !floor_session_fenced_ &&
+    !floor_clock_rewound_.load() && floor_session_.phase==msg::FloorSession::ACTIVE && floor_session_.generation &&
+    std::chrono::duration<double>(std::chrono::steady_clock::now()-floor_session_seen_).count()<floor_session_lease_s_);
+  if(!session || !core_ || core_->goal_in_progress || !residual_option_ || residual_option_->prefix ||
+     residual_localization_missing_ || residual_cancel_outcome_ || runtime_state_!=RuntimeState::RUNNING ||
+     random_stair_mode_ || !floor_cleanup_mode_ || ingress_record_fault_){reject("station_stop_preempted");return;}
+  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
+  double live_time;
+  {std::lock_guard<std::mutex> lock(surface_map_mutex_);
+   pair=paired_floor_map_;live=surface_map_;live_time=surface_map_time_s_;}
+  const auto review=floor_termination_.reviews().find(residual_option_->ingress_review);
+  if(!pair || !pair->tree || !live || now-live_time>3. || now-live_time<-.1 ||
+     now-rclcpp::Time(pair->floor->header.stamp).seconds()>1.5 ||
+     now-rclcpp::Time(pair->floor->header.stamp).seconds()<-.1 ||
+     !residualExecutionCurrent(residual_option_evidence_,*pair) ||
+     review==floor_termination_.reviews().end() || review->second.covered() ||
+     reviewInputs(*pair,review->second,floorIngressModel(surface_goal_config_)).identity!=review_inputs_.identity){
+    reject("station_stop_stale");return;
+  }
+  try{
+    const auto pose=getCurrentPose();
+    const auto feet=tf_buffer_->lookupTransform(params_.global_frame,"base_footprint",tf2::TimePointZero);
+    const auto stamp=rclcpp::Time(feet.header.stamp);
+    if(!pose || !dispatchTfFresh(get_clock()->now().nanoseconds()-stamp.nanoseconds())){
+      reject("station_stop_localization");return;
+    }
+    const auto & p=pose->position;
+    const go2_surface_3d_planner::SurfacePoint body{p.x,p.y,p.z,residualYaw(pose->orientation)};
+    const auto safe=[&](const auto & tree){
+      return measuredFloorHandoffStance(*tree,surface_goal_config_,body,feet.transform.translation.z,
+        params_.exploration_boundary_polygon,params_.exploration_boundary_margin_m);
+    };
+    const bool paired=safe(pair->tree),current=safe(live);
+    if(!paired || !current){reject("station_stop_unsafe");return;}
+    if(!station_stop_.sample(stamp.seconds(),p.x,p.y,p.z,body.yaw,true,true,paired,current))return;
+    {std::lock_guard<std::mutex> lock(surface_map_mutex_);
+     if(pair!=paired_floor_map_ || live!=surface_map_)return;}
+    if(!dispatchTfFresh(get_clock()->now().nanoseconds()-stamp.nanoseconds())){reject("station_stop_tf_age");return;}
+    finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");
+  }catch(const tf2::TransformException &){reject("station_stop_tf");}
+  return;
+ }
  auto log_schedule=[&](const char * reason) {
   size_t pending=0,entrances=0;
   for(const auto & [id,region]:active_residual_.regions) {

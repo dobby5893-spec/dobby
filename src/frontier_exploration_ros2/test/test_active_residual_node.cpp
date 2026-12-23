@@ -366,7 +366,7 @@ struct ActiveResidualNodeTestAccess {
       const auto & r=n.floor_termination_.reviews().at(review_id);
       const auto tried=r.tried;
       ASSERT_EQ(r.observed.size(),2u);
-      n.residual_phase_=FrontierExplorerNode::ResidualPhase::Navigating;
+      n.residual_phase_=FrontierExplorerNode::ResidualPhase::Parking;
       n.residual_region_=41;n.residual_option_.emplace();
       n.residual_option_->ingress_review=review_id;n.residual_option_->cell=17;
       n.finishResidualAttempt(SpatialOutcome::NavigationFailed,"station_execution_blocked");
@@ -689,6 +689,15 @@ TEST(StationRetry, IndependentEmptyScansAndEvidenceChange) {
  for(int i=1;i<=8;i++)EXPECT_FALSE(slow.observe(i*1000000000LL,true));
  EXPECT_STREQ(slow.observe(11000000000LL,true),"empty_scan_limit");
 
+}
+TEST(StationRetry, DualStopRequiresMatchedHealthyIndependentSamples) {
+ for(int missing=-1;missing<4;++missing){
+   StationStopWindow w;
+   auto tick=[&](double t,double x){return w.sample(t,x,0,0,0,missing!=0,missing!=1,missing!=2,missing!=3);};
+   EXPECT_FALSE(tick(1.,0));EXPECT_FALSE(tick(1.4,0));EXPECT_FALSE(tick(1.8,.03));
+   EXPECT_FALSE(tick(2.2,.03));EXPECT_FALSE(tick(2.2,.03));
+   EXPECT_EQ(tick(2.5,.03),missing==-1);
+ }
 }
 TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
  ResidualCommitment c;

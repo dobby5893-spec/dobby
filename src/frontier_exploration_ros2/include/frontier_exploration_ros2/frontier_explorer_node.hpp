@@ -180,7 +180,8 @@ private:
   std::future<SpatialPlan> active_plan_future_;
   bool discard_residual_worker_{false};
   std::optional<SpatialPlan> pending_residual_plan_;
-  enum class ResidualPhase {Idle,CheckingPath,Navigating,AwaitBaseline,Observing};
+  enum class ResidualPhase {Idle,CheckingPath,Navigating,AwaitBaseline,Observing,Parking};
+  StationStopWindow station_stop_;
   ResidualPhase residual_phase_{ResidualPhase::Idle};
   std::optional<SpatialAttempt> residual_option_;
   uint64_t residual_region_{0},residual_token_{0},active_residual_epoch_{0},active_layout_digest_{0};
