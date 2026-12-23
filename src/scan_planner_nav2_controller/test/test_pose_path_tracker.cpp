@@ -337,3 +337,18 @@ TEST(PosePathTracker, JointTerminalFeedbackConvergesFrom45mm)
   EXPECT_NEAR(p.yaw,.4,.035);
   EXPECT_LT(hypot(p.x-.045,p.y),.01);
 }
+
+TEST(PosePathTracker, RecoveryTranslationDoesNotConsumeTurnTime) {
+  PosePathTracker t;t.setPlan({{0,0,0,0},{0,0,0,.4}});
+  scan_planner_nav2_controller::PoseReference p{0,0,.21,0};
+  t.command(p,.2,.35,1);
+  EXPECT_FALSE(t.turnStalled(p,0));
+  scan_planner_nav2_controller::RecoveryProgress r;
+  for(int i=1;i<=11;i++){
+    t.suspendTurn();
+    EXPECT_FALSE(r.stalled(.008+.002*(i-1),i));
+  }
+  EXPECT_FALSE(t.turnStalled(p,12));
+  EXPECT_TRUE(t.turnStalled(p,20));
+  EXPECT_TRUE(r.stalled(.028,21));
+}

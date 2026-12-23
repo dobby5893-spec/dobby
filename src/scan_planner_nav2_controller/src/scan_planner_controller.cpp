@@ -268,6 +268,9 @@ void ScanPlannerController::setPlan(const nav_msgs::msg::Path & path)
     }
     pose_tracker_.setPlan(references);
     progress_.bind(references.back());
+    turning_last_cycle_=false;
+    recovery_progress_={};
+    recovery_open_=false;
     double low=references.front().z,high=low;
     for(const auto & p:references) {low=std::min(low,p.z);high=std::max(high,p.z);}
     stair_path_.store(high-low>.075);
@@ -332,7 +335,8 @@ void ScanPlannerController::commandCallback(const geometry_msgs::msg::Twist::Sha
 }
 
 geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
-  const geometry_msgs::msg::PoseStamped & pose, nav2_core::GoalChecker * goal_checker)
+  const geometry_msgs::msg::PoseStamped & pose, const geometry_msgs::msg::Twist & velocity,
+  nav2_core::GoalChecker * goal_checker)
 {
   {
     std::lock_guard<std::mutex> lock(command_mutex_);
@@ -369,9 +373,11 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
       motionSpeedLimit(max_linear_speed_, speed_scale_, stair_mode_.load() || stair_path_.load()), max_yaw_speed_, safety_prediction_time_,flat_motion && !stair_path_.load(),&feedback);
     final_pose=pose_tracker_.terminal();
     if(!stair_mode_.load() && !stair_path_.load()) {
-      stalled_turn=pose_tracker_.turnStalled({p.x,p.y,p.z,yaw},node_->now().seconds());
+      if(clearance_recovery_active_ || !turning_last_cycle_)pose_tracker_.suspendTurn();
+      else stalled_turn=pose_tracker_.turnStalled({p.x,p.y,p.z,yaw},node_->now().seconds());
       if(stalled_turn)failed_target=pose_tracker_.currentTarget();
     }
+    turning_last_cycle_=false;
     height_offset = pose_tracker_.heightOffset();
     surface_config_.flat_support_height = pose_tracker_.initialSurfaceHeight();
   }
@@ -468,6 +474,10 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
         RCLCPP_WARN_THROTTLE(node_->get_logger(),*node_->get_clock(),2000,
           "Verified small-step recovery: clearance %.4fm -> %.4fm; support retained, no new/deeper voxel contact",
           recovery_graph.bodyClearanceAt(*stance),recovery_graph.bodyClearanceAt(*escape));
+        RCLCPP_INFO(node_->get_logger(),
+          "RecoveryTick id=%lu endpoint=(%.5f,%.5f,%.5f) measured=(%.5f,%.5f,%.5f) cmd=(%.5f,%.5f,%.5f)",
+          recovery_id_,escape->x,escape->y,escape->z,velocity.linear.x,velocity.linear.y,velocity.angular.z,
+          command.twist.linear.x,command.twist.linear.y,command.twist.angular.z);
         return command;
       }
     }
@@ -539,8 +549,33 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     stopped.header.stamp=node_->now();stopped.header.frame_id=costmap_ros_->getBaseFrameID();
     return stopped;
   };
-  if(parking)stalled_turn=false;
-  if(stalled_turn) {
+  // A recovery command owns translation. Never charge it to the yaw watchdog.
+  bool resumed=false;
+  if(ordinary && !parking) {
+    bool expired=false;
+    {
+      std::lock_guard<std::mutex> lock(command_mutex_);
+      if(clearance_recovery_active_){
+        auto cfg=collision_config;cfg.preferred_clearance=.10;
+        go2_surface_3d_planner::SurfaceGraph measure(*map,cfg);
+        const double gap=measure.bodyClearanceAt({p.x,p.y,stance_z,yaw});
+        expired=recovery_progress_.stalled(gap,node_->now().seconds());
+        if(expired || (start && gap>=clearance_recovery_target_)){
+          clearance_recovery_active_=false;
+          recovery_progress_={};
+          pose_tracker_.suspendTurn();
+          resumed=true;
+        }
+      } else recovery_progress_={};
+    }
+    if(resumed){
+      recovery_exit(expired?"translation_timeout":"target_reached");
+      if(!start)throw nav2_core::PlannerException("Clearance recovery stalled without a safe stance");
+      if(std::hypot(p.x-final_pose.x,p.y-final_pose.y)>.10)return request_replan();
+    }
+  }
+  if(parking || !start)stalled_turn=false;
+  if(stalled_turn || resumed) {
     using namespace go2_surface_3d_planner;
     PoseReference terminal;
     size_t index;
@@ -622,6 +657,7 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     // Do not broadcast a translation-only exclusion around the goal itself.
     // A rejected connector is never executed; use a fresh plan or park.
     if(exhausted)return holding();
+    if(resumed && !(accepted>0.))return request_replan();
     if(ordinary && distance<=.10 && !active_recovery && start && !(accepted>0.))
       return request_replan();
     if(accepted>0.) {
@@ -823,6 +859,8 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
     const PoseCommand candidate{scale * requested.vx, scale * requested.vy, scale * requested.wz};
     if (!valid(candidate)) {report_joint(candidate,"rejected");continue;}
     report_joint(candidate,"accepted");
+    {std::lock_guard<std::mutex> lock(command_mutex_);
+      turning_last_cycle_=std::abs(candidate.wz)>1e-6;}
     output.twist.linear.x = candidate.vx;
     output.twist.linear.y = candidate.vy;
     output.twist.angular.z = candidate.wz;
@@ -866,10 +904,10 @@ geometry_msgs::msg::TwistStamped ScanPlannerController::computePosePathCommand(
 
 geometry_msgs::msg::TwistStamped ScanPlannerController::computeVelocityCommands(
   const geometry_msgs::msg::PoseStamped & pose,
-  const geometry_msgs::msg::Twist &,
+  const geometry_msgs::msg::Twist & velocity,
   nav2_core::GoalChecker * goal_checker)
 {
-  if (follow_pose_path_) {return computePosePathCommand(pose, goal_checker);}
+  if (follow_pose_path_) {return computePosePathCommand(pose, velocity, goal_checker);}
   geometry_msgs::msg::Twist command;
   const auto now = node_->now();
   {

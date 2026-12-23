@@ -282,8 +282,11 @@ nav_msgs::msg::Path Surface3DPlanner::createPlan(
     {goal_map.pose.position.x, goal_map.pose.position.y, goal_map.pose.position.z,
       tf2::getYaw(goal_map.pose.orientation)});
   } catch (const SurfaceSearchTimeout & ex) {
+    RCLCPP_WARN(node_->get_logger(),"Floor3D timeout %s",graph.diagnostics().summary().c_str());
     throw nav2_core::PlannerException(ex.what());
   }
+  if(!points.empty() && graph.diagnostics().passes>1)
+    RCLCPP_INFO(node_->get_logger(),"Floor3D fallback %s",graph.diagnostics().summary().c_str());
   if (points.empty()) {
     const auto & d=graph.diagnostics();
     const auto & v=d.first_point;

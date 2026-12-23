@@ -116,6 +116,9 @@ struct SearchDiagnostics {
   SurfacePoint first_point{};
   double first_margin{},last_margin{};
   size_t turn_rejections{};
+  struct Attempt {double margin{},resolution{};size_t snaps{},turns{};const char * first{};};
+  Attempt attempts[3]{};
+  size_t attempt_count{};
   void rejectAt(const char * reason,const SurfacePoint & point,int i=-1) {
     if(!first)first_point=point;
     note(reason,i);

@@ -12,6 +12,14 @@ namespace scan_planner_nav2_controller
 struct PoseReference {double x, y, z, yaw;};
 struct PoseCommand {double vx{0.0}, vy{0.0}, wz{0.0};};
 
+struct RecoveryProgress {
+  double best{-INFINITY}, since{-1.};
+  bool stalled(double gap,double now) {
+    if(since<0 || now<since || gap>=best+.005){best=gap;since=now;}
+    return now-since>=8.;
+  }
+};
+
 // Retain best complete-pose error across path replacements. One completed
 // departure per visit, never one strike per control tick or per path message.
 struct StationProgress {
@@ -194,6 +202,7 @@ public:
   }
   // Finite progress on a rotation stage: periodic estimator jitter cannot
   // repeatedly reset the timer because the best target error is retained.
+  void suspendTurn() {turn_watch_active_=false;}
   bool turnStalled(const PoseReference & measured,double now,double timeout=8.0)
   {
     if(!std::isfinite(now) || index_>=path_.size()) {turn_watch_active_=false;return false;}

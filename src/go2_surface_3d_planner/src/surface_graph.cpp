@@ -1031,6 +1031,8 @@ std::vector<SurfaceGraph::Key> SurfaceGraph::neighbors(
 
 void SearchDiagnostics::merge(const SearchDiagnostics & o)
 {
+  for(size_t i=0;i<o.attempt_count && attempt_count<3;++i)
+    attempts[attempt_count++]=o.attempts[i];
   stage=o.stage;
   if(!first && o.first){first_margin=o.first_margin;rejectAt(o.first,o.first_point,o.sample);}
   last_margin=o.last_margin;turn_rejections+=o.turn_rejections;
@@ -1056,6 +1058,11 @@ std::string SearchDiagnostics::summary() const
    <<" pass_timeout="<<timeouts<<" enlarged="<<enlargements
    <<" reverse="<<guide_nodes<<" guide_reached="<<guide_reached
    <<" guide_limited="<<guide_limited<<" forward="<<forward_nodes;
+  for(size_t i=0;i<attempt_count;++i){
+    const auto & a=attempts[i];
+    s<<" pass"<<i+1<<"[margin="<<a.margin<<" xy="<<a.resolution<<" start_snap="<<a.snaps
+     <<" turn="<<a.turns<<" first="<<(a.first?a.first:"none")<<"]";
+  }
   return s.str();
 }
 
@@ -1069,13 +1076,17 @@ std::vector<SurfacePoint> SurfaceGraph::plan(
     auto & d=pass.diagnostics_;
     ++d.passes;
     d.first_margin=d.last_margin=config.clearance_margin;
+    auto record=[&](){
+      d.attempts[d.attempt_count++]={config.clearance_margin,config.xy_resolution,d.start_snap,d.turn_rejections,d.first};
+      diagnostics_.merge(d);
+    };
     try {
       auto path=pass.planAtMargin(start,goal);
       if(path.empty() && !d.first){++d.no_path;d.rejectAt("no_path",goal);}
-      diagnostics_.merge(d);
+      record();
       return path;
     }catch(const SurfaceSearchTimeout &){
-      ++d.timeouts;d.rejectAt(d.stage,start);diagnostics_.merge(d);throw;
+      ++d.timeouts;d.rejectAt(d.stage,start);record();throw;
     }
   };
   if(!hard)return run(config_);

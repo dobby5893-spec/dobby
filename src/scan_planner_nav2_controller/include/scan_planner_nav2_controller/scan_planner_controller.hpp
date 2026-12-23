@@ -54,7 +54,8 @@ private:
   nav_msgs::msg::Path transformPlan(const nav_msgs::msg::Path & path) const;
   void commandCallback(const geometry_msgs::msg::Twist::SharedPtr msg);
   geometry_msgs::msg::TwistStamped computePosePathCommand(
-    const geometry_msgs::msg::PoseStamped & pose, nav2_core::GoalChecker * goal_checker);
+  const geometry_msgs::msg::PoseStamped & pose, const geometry_msgs::msg::Twist & velocity,
+  nav2_core::GoalChecker * goal_checker);
 
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::string plugin_name_;
@@ -99,6 +100,8 @@ private:
   double max_yaw_speed_{0.35};
   PosePathTracker pose_tracker_;
   StationProgress progress_;
+  RecoveryProgress recovery_progress_;
+  bool turning_last_cycle_{};
   rclcpp_lifecycle::LifecyclePublisher<geometry_msgs::msg::PoseStamped>::SharedPtr blocked_pub_,path_parked_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr completed_sub_;
   uint64_t live_generation_{},recovery_id_{};

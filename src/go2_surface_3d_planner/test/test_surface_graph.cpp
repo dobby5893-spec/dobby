@@ -1203,3 +1203,18 @@ TEST(SurfaceGraph, ExactTerminalTurnNeedsBothMapsAndCenterSupport) {
  cfg.turn_exclusions.push_back({0.,0.,0.,0.,.25});
  EXPECT_DOUBLE_EQ(0.,connect(floor,floor));
 }
+
+TEST(SurfaceGraph, RecoveredStanceUsesNarrowPassWithoutTurnBan) {
+  octomap::OcTree tree(.05);addFloor(tree,1.,2.);
+  for(int i=-12;i<30;++i)tree.updateNode(octomap::point3d(.05*i+.025,.125,.225),true);
+  tree.updateInnerOccupancy();
+  auto c=config();c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+  SurfaceGraph graph(tree,c);
+  SurfacePoint start{0,-.008,0,0};
+  EXPECT_NEAR(graph.bodyClearanceAt(start),.028,.0001);
+  ASSERT_FALSE(graph.plan(start,{.4,-.008,0,.4}).empty());
+  const auto & d=graph.diagnostics();
+  ASSERT_EQ(d.attempt_count,3u);
+  EXPECT_EQ(d.attempts[0].snaps,1u);EXPECT_EQ(d.attempts[1].snaps,1u);
+  EXPECT_EQ(d.attempts[2].turns,0u);EXPECT_DOUBLE_EQ(d.attempts[2].margin,.01);
+}
