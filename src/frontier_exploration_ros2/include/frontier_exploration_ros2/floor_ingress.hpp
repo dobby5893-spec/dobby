@@ -823,7 +823,7 @@ inline bool measuredMargin(const IngressColumns & cache,double x,double y,double
   return false;
 }
 
-struct StairEvidence { StairPortals portals;HeightDomains domains;std::vector<uint8_t> measured;StairBarriers barriers;std::shared_ptr<const StairCoupling> coupling; };
+struct StairEvidence { StairPortals portals;HeightDomains domains;std::vector<uint8_t> measured;StairBarriers barriers;std::shared_ptr<const StairCoupling> coupling; std::vector<uint8_t> bypass{}; };
 
 template<class Allowed>
 inline std::vector<uint8_t> floodFeet(const HeightDomains & free,int w,int h,int bins,
@@ -1100,7 +1100,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max(),
   const detail::StairPortals * portals=nullptr,const detail::StairBarriers * barriers=nullptr,
   FloorIngress * isolation=nullptr,const std::vector<int8_t> * hint=nullptr,
-  const detail::StairCoupling * coupling=nullptr)
+  const detail::StairCoupling * coupling=nullptr,std::vector<uint8_t> * bypass_trace=nullptr)
 {
   const int n=width*height;
   if(width<=0 || height<=0 || start<0 || start>=n || !ingress.complete || !ingress.bounded_complete ||
@@ -1166,6 +1166,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
       (*hint)[i]==100 && !indoor[i];
     from_robot[i]=from_robot[i] && (!bypass[i] || exterior_only) && (section || exclusive(i));
   }
+  if(bypass_trace)*bypass_trace=std::move(bypass);
   return from_robot;
 }
 
@@ -1268,10 +1269,11 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
                                    res,domains[i],body);
         }
       }
+      std::vector<uint8_t> bypass;
       result.behind_stairs=stairCut(result,grid.getSizeX(),grid.getSizeY(),y*grid.getSizeX()+x,measured,
         &domains,floor,body.step,deadline,section?&portals:nullptr,barriers,
-        stage==detail::StairStage::Isolation?&result:nullptr,&stair_hint->data,coupling.get());
-      if(trace)*trace={std::move(portals),std::move(domains),std::move(measured),barriers?std::move(motion->barriers):detail::StairBarriers{},coupling};
+        stage==detail::StairStage::Isolation?&result:nullptr,&stair_hint->data,coupling.get(),trace?&bypass:nullptr);
+      if(trace)*trace={std::move(portals),std::move(domains),std::move(measured),barriers?std::move(motion->barriers):detail::StairBarriers{},coupling,std::move(bypass)};
       if(std::chrono::steady_clock::now()>=deadline)return {};
     }
   }

@@ -382,31 +382,29 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
   const auto model=floorIngressModel(config);
   detail::StairEvidence trace;
   const auto ingress=inspectFloorIngress(pair,start,model,complete_pass,transition,&trace,stage,boundary,margin);
-  int sx,sy;
-  if(transition && ingress.complete && ingress.has_stair_section && !trace.domains.empty() &&
-     grid.worldToMapNoThrow(start.first,start.second,sx,sy)) {
-    const int w=grid.getSizeX(),h=grid.getSizeY();
-    std::vector<uint8_t> inside(w*h);
-    for(int i=0;i<w*h;++i)
-      inside[i]=is_inside_exploration_boundary(grid.mapToWorld(i%w,i/w),boundary,margin);
-    const auto paths=diagnoseIngressSources(ingress,trace.domains,w,h,sy*w+sx,
-      pair.floor->info.origin.position.z,model.step,transition->data,inside,&trace);
-    int local=0,external=0,count=0,targets=0;
+  const auto core_end=Clock::now();
+  // Use this inspection's coupled cut. Full source attribution (three extra
+  // floods) stays in the offline diagnostic, never in the authorization path.
+  if(transition && ingress.complete && ingress.has_stair_section &&
+     !trace.bypass.empty() && trace.bypass.size()==pair.floor->data.size()) {
+    const int w=grid.getSizeX();
+    int open=0,count=0,targets=0;
     std::ostringstream gaps;
-    for(int i=0;i<w*h;++i)if(inside[i] && pair.floor->data[i]<0) {
+    for(size_t i=0;i<trace.bypass.size();++i){
+      if(pair.floor->data[i]>=0 || (!transition->data[i] && (ingress.behind_stairs.empty() || !ingress.behind_stairs[i])))continue;
+      const auto xy=grid.mapToWorld(i%w,i/w);
+      if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
       count+=verifiedTransitionCell(*pair.floor,*transition,ingress,i);
       if(transition->data[i]!=100)continue;
       ++targets;
-      const bool a=paths.in_bounds_only[i],b=paths.out_of_bounds_bypass[i],c=paths.border_seed[i];
-      local+=a;external+=b || (c && !ingress.border_isolated);
-      if((a || b || (c && !ingress.border_isolated)) && local+external<=12) {
-        const auto xy=grid.mapToWorld(i%w,i/w);
-        gaps<<i<<'('<<xy.first<<','<<xy.second<<')'<<(a?"inside":"")<<(b?"+return":"")<<(c?"+border":"")<<' ';
-      }
+      if(trace.bypass[i] && ++open<=12)gaps<<i<<'('<<xy.first<<','<<xy.second<<") ";
     }
-    RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d in_bounds_blocked=%d bypass_reentry_blocked=%d transition_cells=%d map_border=%zu isolated=%d gaps_sample=%s",
-      pair.version.octomap_generation,targets,targets && !local,targets && !external,count,ingress.reachable_border.size(),int(ingress.border_isolated),gaps.str().c_str());
+    RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d combined_bypass=%d transition_cells=%d map_border=%zu isolated=%d gaps_sample=%s",
+      pair.version.octomap_generation,targets,open,count,ingress.reachable_border.size(),int(ingress.border_isolated),gaps.str().c_str());
   }
+  RCLCPP_INFO(logger,"IngressTiming gen=%lu core_ms=%.3f diagnostic_ms=%.3f source=coupled_cut",
+    pair.version.octomap_generation,std::chrono::duration<double,std::milli>(core_end-begin).count(),
+    std::chrono::duration<double,std::milli>(Clock::now()-core_end).count());
   report("ingress",begin,5000.);
   FloorInventory result;
   result.origin=start;
