@@ -528,6 +528,83 @@ struct StairCoupling {
     return out;
   }
 
+  // The mask transports XY only. Reconstruct measured heights on the
+  // exact paired tree at both endpoints, never from interpolation or a
+  // cached height attached to an older raster.
+  std::vector<uint8_t> tread;
+  bool bindTreads(const IngressColumns & cache,const nav_msgs::msg::OccupancyGrid & hint,
+                  std::chrono::steady_clock::time_point deadline){
+    struct Top {int k;bool linked;};
+    const int n=int(cells.size());
+    std::vector<std::vector<Top>> levels(n);
+    std::vector<std::pair<int,int>> wave;
+    const double v=cache.v,res=hint.info.resolution;
+    auto index=[&](double x){
+      const double q=x/v;
+      return int(std::abs(q-std::round(q))<1e-5?std::round(q):std::floor(q));
+    };
+    auto columns=[&](int i,int sx,int sy,int div,auto test){
+      const double x=hint.info.origin.position.x+(i%width+double(sx)/div)*res;
+      const double y=hint.info.origin.position.y+(i/width+double(sy)/div)*res;
+      for(int a=index(x);a<-index(-x-res/div);++a)
+        for(int b=index(y);b<-index(-y-res/div);++b)
+          if(!test(a,b))return false;
+      return true;
+    };
+    auto exposed=[&](int a,int b,int k){
+      return cache.state(a,b,k-1)==2 && cache.state(a,b,k)==1;
+    };
+    for(int i=0;i<n;++i){
+      if(hint.data[i]<90)continue;
+      if(std::chrono::steady_clock::now()>=deadline)return false;
+      auto & list=levels[i];
+      columns(i,0,0,1,[&](int a,int b){
+        for(int k=index(floor+step)+1;k<cache.z0+cache.nz;++k){
+          if(!exposed(a,b,k))continue;
+          if(std::none_of(list.begin(),list.end(),[&](Top t){return t.k==k;}))
+            list.push_back({k,false});
+        }
+        return true;
+      });
+      // Adjacent native columns on one raster tread may differ by one
+      // voxel. Require a single connected band of directly exposed returns;
+      // never seed disjoint decks or synthesize a height between them.
+      if(hint.data[i]==90){
+        int low=cache.z0+cache.nz,high=cache.z0;
+        for(auto t:list)if(t.k*v<floor+3*step){
+          low=std::min(low,t.k);high=std::max(high,t.k);
+        }
+        if(high-low>1)continue;
+        for(auto & t:list)if(t.k>=low && t.k<=high){
+          t.linked=true;wave.emplace_back(i,t.k);
+        }
+      }
+    }
+    for(size_t h=0;h<wave.size();++h){
+      const auto [i,k]=wave[h];
+      for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+        const int j=i+dy*width+dx;
+        if(j<0 || j>=n || i%width+dx<0 || i%width+dx>=width || (!dx && !dy))continue;
+        for(auto & t:levels[j])if(!t.linked && t.k>=k && (t.k-k)*v<=step+1e-9){
+          t.linked=true;wave.emplace_back(j,t.k);
+        }
+      }
+    }
+    tread.assign(vertices.size(),0);
+    for(auto [i,k]:wave){
+      if(hint.data[i]!=100)continue;
+      for(const auto & p:cells[i]){
+        // No whole-column veto. Mixed or unknown subboxes and distinct
+        // lower surfaces remain eligible, even under a measured flight.
+        if(p.angle<0 || p.low<k*v-.01*v-1e-9 || p.high>k*v+.01*v+1e-9)continue;
+        if(columns(i,p.x,p.y,divisions,[&](int a,int b){return exposed(a,b,k);}))
+          tread[p.id]=1;
+      }
+    }
+    return std::chrono::steady_clock::now()<deadline;
+  }
+  bool onTread(int id) const {return !tread.empty() && tread[id];}
+
   bool build(const IngressColumns & cache,const StairMotion & motion,
     const HeightDomains & domains,const FloorIngressModel & body,
     const nav_msgs::msg::OccupancyGrid & hint,std::chrono::steady_clock::time_point deadline){
@@ -642,6 +719,7 @@ struct StairCoupling {
       p.id=int(vertices.size());
       vertices.push_back({i,p.x,p.y,p.low,p.high,p.lo,p.hi,{}});
     }
+    if(!bindTreads(cache,hint,deadline))return false;
     auto connect=[&](int first,int last){
       for(int i=first;i<last;++i){
         if(!(i%128) && std::chrono::steady_clock::now()>=deadline)return false;
@@ -691,7 +769,7 @@ struct StairCoupling {
 
   template<class Allowed>
   std::vector<uint8_t> flood(int start,bool exterior,Allowed allowed,
-    std::vector<Arrival> * history=nullptr) const {
+    std::vector<Arrival> * history=nullptr,bool bypass=false) const {
     const int n=int(cells.size());
     std::vector<uint8_t> result(n);
     HeightDomains seen(vertices.size());
@@ -700,7 +778,7 @@ struct StairCoupling {
     queue.clear();queue.reserve(vertices.size());
     auto offer=[&](int id,int parent,double lo,double hi){
       const auto & v=vertices[id];
-      if(allowed(v.cell) && addReachableHeight(seen[id],lo,hi)){
+      if((!bypass || !onTread(id)) && allowed(v.cell) && addReachableHeight(seen[id],lo,hi)){
         result[v.cell]=1;
         queue.push_back({id,parent,lo,hi});
       }
@@ -1060,7 +1138,7 @@ inline std::vector<uint8_t> stairCut(const FloorIngress & ingress,int width,int 
   if(coupling){
     auto allowed=[&](int i){return eligible(i) && measured[i]!=2 &&
       !(measured[i] && exclusive(i));};
-    auto links=std::async(policy,[&]{return coupling->flood(start,true,allowed);});
+    auto links=std::async(policy,[&]{return coupling->flood(start,true,allowed,nullptr,true);});
     const auto unbroken=coupling->flood(start,false,[&](int i){return eligible(i);});
     const auto linked=links.get();
     if(!unbroken[start])return {};

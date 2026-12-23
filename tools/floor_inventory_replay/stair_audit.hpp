@@ -112,20 +112,24 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
   }
   if(trace.coupling){
     const auto & cc=*trace.coupling;
+    std::ofstream levels("treads.csv");
+    levels<<"cell,sub_x,sub_y,sector,z_low,z_high\n";
+    for(int i=0;i<n;++i)for(auto a:cc.cells[i])if(cc.onTread(a.id))
+      levels<<i<<','<<a.x<<','<<a.y<<','<<a.angle<<','<<a.low<<','<<a.high<<'\n';
     std::ofstream witnesses("chains.csv");
     witnesses<<"gate,source,depth,cell,x,y,sub_x,sub_y,sector,z_low,z_high,mask\n";
     for(int source=0;source<3;++source){
       std::vector<detail::StairCoupling::Arrival> work;
       cc.flood(source==2?-1:seed,source==2,[&](int i){
         return !target[i] && allowed(i) && (source || inside[i]);
-      },&work);
+      },&work,true);
       std::vector<int> witness(n,-1);
       for(size_t k=0;k<work.size();++k){
         const int v=work[k].id,i=cc.vertices[v].cell;
         for(int next:cc.vertices[v].links){
           const int j=cc.vertices[next].cell;
           detail::HeightInterval h;
-          if(target[j] && allowed(j) && witness[i]<0 && cc.transfer(work[k],next,h))
+          if(!cc.onTread(next) && target[j] && allowed(j) && witness[i]<0 && cc.transfer(work[k],next,h))
             witness[i]=int(k);
         }
       }

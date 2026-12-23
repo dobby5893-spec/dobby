@@ -72,9 +72,9 @@ inline IngressSources diagnoseIngressSources(const FloorIngress & g,
   }
   if(trace && trace->coupling){
     const auto & graph=*trace->coupling;
-    const auto local=graph.flood(start,false,[&](int i){return inside[i] && allowed(i);});
-    const auto robot=graph.flood(start,false,allowed);
-    const auto border=graph.flood(-1,true,allowed);
+    const auto local=graph.flood(start,false,[&](int i){return inside[i] && allowed(i);},nullptr,true);
+    const auto robot=graph.flood(start,false,allowed,nullptr,true);
+    const auto border=graph.flood(-1,true,allowed,nullptr,true);
     for(size_t i=0;i<n;++i){
       result.in_bounds_only[i]&=local[i];
       result.out_of_bounds_bypass[i]&=robot[i];

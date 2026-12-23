@@ -1342,3 +1342,58 @@ TEST(StairCoupling, SlopingFloorAndNarrowThresholdToUnknownStayOpen)
   }
 }
 }
+
+namespace frontier_exploration_ros2 {
+TEST(StairCoupling, SideEntryUsesOnlyMeasuredTreadHeight)
+{
+  for(int variant=0;variant<4;++variant){
+    ObservedEntrance f(14,false);
+    const int w=f.width,n=w*f.height,row=17;
+    auto hint=*f.floor;hint.data.assign(n,0);
+    detail::HeightDomains bands(n);
+    std::vector<uint8_t> measured(n);
+    const int start=(row-1)*w+(variant==1 || variant==2?16:13),target=row*w+19;
+    // Approach perpendicular to tread four, beyond the low section.
+    // Alternate fixtures keep either measured air and ground below the
+    // deck, unknown support below it, or no measured upper returns.
+    const bool under=variant==1 || variant==2;
+    const double approach=under?0.:.1;
+    bands[start]={{approach,approach+.16}};
+    for(int k=0;k<10;++k){
+      const int cell=row*w+10+k;
+      const double top=(k+1)*(under?.10:.05);
+      hint.data[cell]=k<3?90:100;
+      if(k<3)measured[cell]=2;
+      bands[cell]={{top,top+.16}};
+      if(under && k>=6)bands[cell].insert(bands[cell].begin(),{0.,.16});
+      const double x=(10+k+.5)*.05,y=(row+.5)*.05;
+      if(variant==3 && k>=3)continue;
+      for(int z=-1;z<=int(std::lround(top/.05))+14;++z){
+        if(variant==2 && k>=6 && z<=0)continue;
+        const bool solid=(z+1)*.05<=top+1e-8 &&
+          (!under || k<6 || z==-1 || std::abs((z+1)*.05-top)<1e-8);
+        f.tree->setNodeValue(octomap::point3d(x,y,(z+.5)*.05),solid?3.f:-2.f,true);
+      }
+    }
+    f.tree->updateInnerOccupancy();
+    const auto deadline=Clock::time_point::max();
+    detail::IngressColumns cache(f.pair(),f.model,deadline);
+    detail::StairMotion motion(n);
+    detail::StairCoupling graph;
+    ASSERT_TRUE(graph.build(cache,motion,bands,f.model,hint,deadline));
+    auto open=[](int){return true;};
+    ASSERT_TRUE(graph.flood(start,false,open)[target])<<variant;
+    if(under)ASSERT_TRUE(std::any_of(graph.cells[target].begin(),graph.cells[target].end(),
+      [&](const auto & part){return graph.onTread(part.id);}))<<variant;
+    auto bypass=graph.flood(start,false,[&](int i){return hint.data[i]!=90;},nullptr,true);
+    EXPECT_EQ(bool(bypass[target]),variant!=0)<<variant;
+    FloorIngress g;
+    g.complete=g.bounded_complete=g.has_stair_section=true;
+    g.possible=g.nominal_possible=g.ordinary_possible=std::vector<uint8_t>(n,1);
+    g.behind_stairs=stairCut(g,w,f.height,start,measured,&bands,approach,f.model.step,
+      deadline,nullptr,nullptr,nullptr,&hint.data,&graph);
+    f.floor->data[target]=-1;
+    EXPECT_EQ(verifiedTransitionCell(*f.floor,hint,g,target),variant==0)<<variant;
+  }
+}
+}
