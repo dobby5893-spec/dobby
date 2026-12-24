@@ -329,10 +329,34 @@ private:
   const auto & version=paired_floor_map_->version;
   const auto key=std::make_tuple(message.report_id,version.floor_map_generation,
     version.octomap_generation,version.floor_digest,version.source_digest);
-  if(ingress_check_ && *ingress_check_==key)return true;
+  // Ownership can change without a map revision. Check before cache hits.
+  const auto ownership_start=std::chrono::steady_clock::now();
+  if(use_termination && message.transition_area>0.) {
+    const auto schema=maps::floorSchemaDigest(*paired_floor_map_->floor);
+    const auto & task=version.scope.task;
+    maps::FloorTerminationMask reservations;
+    reservations.reset(task,schema,paired_floor_map_->floor->data.size());
+    try {
+      const auto name=maps::terminationFilePrefix(task,schema)+"reviews.cdr";
+      auto path=termination_dir_/name;
+      if(!std::filesystem::exists(path) && !termination_resume_dir_.empty())
+        path=termination_resume_dir_/name;
+      if(std::filesystem::exists(path) && !reservations.loadReviews(path,model))return false;
+    } catch(const std::exception & e) {
+      RCLCPP_WARN(get_logger(),"Review ownership unavailable: %s",e.what());
+      return false;
+    }
+    for(const auto & region:message.regions)
+      if(region.classification==maps::msg::FloorRegionEvidence::TRANSITION)
+        for(auto cell:region.floor_cells)
+          if(!maps::transitionOwner(true,reservations.excluded(cell) || termination_verifier_.contains(cell)))
+            return false;
+  }
+  if(ingress_check_ && *ingress_check_==key)
+    return std::chrono::steady_clock::now()-ownership_start<std::chrono::milliseconds(600);
   const auto measured=robot();
   if(!measured || !safeStandingPose(*measured,&message))return false;
-  const auto started=std::chrono::steady_clock::now();
+  const auto started=ownership_start;
   const auto deadline=started+std::chrono::milliseconds(600);
   std::optional<nav_msgs::msg::OccupancyGrid> stair_hint;
   if(message.transition_area>0.) {
@@ -350,7 +374,7 @@ private:
      std::function<bool(int)>{},true);
   RCLCPP_INFO(get_logger(),"Floor completion replay elapsed_ms=%.2f accepted=%d",
     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count(),int(authorized));
-  if(!authorized)return false;
+  if(!authorized || std::chrono::steady_clock::now()>=deadline)return false;
   ingress_check_=key;
   return true;
  }

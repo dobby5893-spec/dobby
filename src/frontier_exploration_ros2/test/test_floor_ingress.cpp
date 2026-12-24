@@ -941,6 +941,37 @@ TEST(FloorInventory, UpperStoreyNoiseReusesSchedulingOnly)
   EXPECT_TRUE(reviewSlot(true,false,true));
 }
 
+TEST(FloorIngress, ReviewReservationOwnsMeasuredTransitionEdge)
+{
+  ObservedEntrance f;
+  auto hint=*f.floor;
+  const auto edge=std::find(f.floor->data.begin(),f.floor->data.end(),-1);
+  ASSERT_NE(edge,f.floor->data.end());
+  const int cell=edge-f.floor->data.begin();
+  FloorIngress g;
+  g.complete=g.bounded_complete=true;
+  g.possible.assign(hint.data.size(),1);
+  g.nominal_possible.assign(hint.data.size(),0);
+  g.ordinary_possible.assign(hint.data.size(),0);
+  hint.data.assign(hint.data.size(),0);
+  hint.data[cell]=100;
+  const bool raw=verifiedTransitionCell(*f.floor,hint,g,cell);
+  ASSERT_TRUE(raw);
+  for(int owner:{0,1,-1}) {
+    std::vector<int> proofs(hint.data.size());
+    proofs[cell]=owner;
+    auto layout=extractFloorInventory(f.pair(),f.start,{},0,&hint,proofs,g,false,
+      Clock::now()+std::chrono::seconds(2));
+    ASSERT_TRUE(layout.complete);
+    const auto it=std::find_if(layout.work.begin(),layout.work.end(),[&](const auto & w){
+      return std::find(w.region.cells.begin(),w.region.cells.end(),cell)!=w.region.cells.end();
+    });
+    ASSERT_NE(it,layout.work.end());
+    EXPECT_EQ(it->stair,transitionOwner(raw,owner!=0));
+    EXPECT_EQ(it->proof,owner);
+  }
+}
+
 TEST(FloorIngress, UpperProjectionCannotHideOrdinaryBypass)
 {
   auto floor=nav_msgs::msg::OccupancyGrid{};

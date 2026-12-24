@@ -150,17 +150,18 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
   auto robot=detail::floodFeet(trace.domains,w,h,1,seed,z,model.step,false,
     [&](int i){return g.withinStairDomain(i) && g.possible[i] && trace.measured[i]!=2;},Clock::time_point::max(),&trace.portals,barriers);
   std::ofstream out("cells.csv");
-  out<<"cell,x,y,inside,floor,mask,local,bypass,border,transition,explorer,proof,target,edge_bits,robot_border\n";
+  out<<"cell,x,y,inside,floor,mask,local,bypass,border,transition,explorer,proof,target,edge_bits,robot_border,raw_transition\n";
   int local=0,external=0,border=0,trans=0,diff=0,overlap=0;
   for(int i=0;i<n;++i){
     auto p=grid.mapToWorld(i%w,i/w);
-    bool t=inside[i] && verifiedTransitionCell(floor,hint,g,i);
+    const bool raw=inside[i] && verifiedTransitionCell(floor,hint,g,i);
+    const bool t=transitionOwner(raw,proofs[i]!=0);
     bool rb=robot[i] && (! (i%w) || i%w==w-1 || i<w || i>=n-w);
     border+=rb;trans+=t;diff+=inside[i] && t!=bool(explorer[i]);overlap+=t && proofs[i];
     local+=bool(edges[i]&1);external+=!(edges[i]&1) && ((edges[i]&2) || ((edges[i]&4) && !g.border_isolated));
     out<<i<<','<<p.first<<','<<p.second<<','<<int(inside[i])<<','<<int(floor.data[i])<<','<<int(hint.data[i])
       <<','<<int(d.in_bounds_only[i])<<','<<int(d.out_of_bounds_bypass[i])<<','<<int(d.border_seed[i])
-      <<','<<t<<','<<int(explorer[i])<<','<<proofs[i]<<','<<int(target[i])<<','<<int(edges[i])<<','<<rb<<'\n';
+      <<','<<t<<','<<int(explorer[i])<<','<<proofs[i]<<','<<int(target[i])<<','<<int(edges[i])<<','<<rb<<','<<raw<<'\n';
   }
   std::cout<<"audit "<<level<<" local="<<local<<" crossings="<<crosses.size()<<" border="<<border
     <<" external="<<external<<" transition="<<trans<<" diff="<<diff<<" overlap="<<overlap

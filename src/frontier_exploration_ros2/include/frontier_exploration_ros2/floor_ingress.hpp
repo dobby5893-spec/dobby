@@ -97,6 +97,13 @@ inline bool verifiedTransitionCell(const nav_msgs::msg::OccupancyGrid & floor,
     ingress.behind_stairs[cell];
 }
 
+// Keep geometric reachability distinct from ownership. A reservation
+// vetoes a transition claim, but never certifies inaccessibility.
+inline bool transitionOwner(bool geometric,bool reserved)
+{
+  return geometric && !reserved;
+}
+
 // Exclude a centre square only when every height is blocked by the
 // body envelope or lacks even potential support. Unknown stays possible.
 namespace detail

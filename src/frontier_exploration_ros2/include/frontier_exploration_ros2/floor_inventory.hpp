@@ -132,7 +132,7 @@ inline ResidualLayout extractFloorInventory(const PairedFloorMap & pair,
   const bool transition_band=transition && verifiedTransitionBand(*transition,ingress);
   auto layout=extractResidualLayout(grid,start,boundary,margin,deadline,[&](int x,int y) {
     const int cell=y*grid.getSizeX()+x;
-    return !proofs[cell] && transition_band && verifiedTransitionCell(*pair.floor,*transition,ingress,cell);
+    return transition_band && transitionOwner(verifiedTransitionCell(*pair.floor,*transition,ingress,cell),proofs[cell]!=0);
   },[&](int x,int y) {return proofs[y*grid.getSizeX()+x];},verified_spatial_start);
   layout.projection_complete=false;
   if(!layout.complete)return layout;
@@ -394,7 +394,7 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
       if(pair.floor->data[i]>=0 || (!transition->data[i] && (ingress.behind_stairs.empty() || !ingress.behind_stairs[i])))continue;
       const auto xy=grid.mapToWorld(i%w,i/w);
       if(!is_inside_exploration_boundary(xy,boundary,margin))continue;
-      count+=verifiedTransitionCell(*pair.floor,*transition,ingress,i);
+      count+=transitionOwner(verifiedTransitionCell(*pair.floor,*transition,ingress,i),proofs[i]!=0);
       if(transition->data[i]!=100)continue;
       ++targets;
       if(trace.bypass[i] && ++open<=12)gaps<<i<<'('<<xy.first<<','<<xy.second<<") ";
