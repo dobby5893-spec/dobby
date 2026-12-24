@@ -208,3 +208,38 @@ TEST(TransitionFootprint, EccentricWideStairStopsAtUnobservedSideGap)
    for(int y=16;y<20;++y)EXPECT_EQ(0,m.cells[y*12+x]);
  }
 }
+
+TEST(TransitionFootprint, PartialAirEvidenceIsLocalToEachTread)
+{
+  octomap::OcTree tree(.05);
+  StairCandidate stair{};
+  for(int step=0;step<4;++step){
+    const double z=.15+step*.05;
+    stair.chain.push_back({.125+step*.20,.325,z,0.});
+    for(int i=0;i<4;++i)for(int j=0;j<21;++j){
+      // A detached same-height return beyond a gap within the old envelope.
+      if(j>=12 && j<16)continue;
+      const double x=(4*step+i+.5)*.05,y=(j+.5)*.05;
+      tree.updateNode(octomap::point3d(x,y,z-.025),true);
+      if(step>=2)for(int k=0;k<5;++k)
+        tree.updateNode(octomap::point3d(x,y,z+.025+k*.05),false);
+    }
+  }
+  stair.first_tread=stair.chain.front();
+  tree.updateInnerOccupancy();
+  const auto m=transitionFootprint(tree,{stair},12,12,.1,0.,0.,0.,.12,
+    std::chrono::steady_clock::time_point::max());
+  ASSERT_TRUE(m.complete);
+  for(int step=0;step<4;++step){
+    const auto key="0."+std::to_string(step)+" seed=";
+    const auto start=m.endpoints.find(key);
+    ASSERT_NE(start,std::string::npos);
+    const auto diagnostic=m.endpoints.substr(start,m.endpoints.find(';',start)-start);
+    EXPECT_NE(diagnostic.find(step<2?"observed=0":"observed=1"),std::string::npos);
+    EXPECT_NE(diagnostic.find("unknown_support"),std::string::npos);
+  }
+  for(int x=0;x<8;++x){
+    for(int y=0;y<6;++y)EXPECT_EQ(90,m.cells[y*12+x])<<x<<","<<y;
+    for(int y=6;y<10;++y)EXPECT_EQ(0,m.cells[y*12+x])<<x<<","<<y;
+  }
+}

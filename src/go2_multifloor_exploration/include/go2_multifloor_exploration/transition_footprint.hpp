@@ -277,13 +277,16 @@ inline TransitionFootprint transitionFootprint(
  // Measure connected native top strips. Never interpolate between separate
  // strips: a missing support or unobserved air ends that ray.
  std::ostringstream bounds;
- std::map<std::tuple<int,int,int>,bool> columnClear;
- std::vector<bool> observedStrip(stairs.size(),false);
+ enum class Clearance {Clear,UnknownSupport,NoSupport,Wall,UnknownAir};
+ std::map<std::tuple<int,int,int>,Clearance> columnClear;
+ auto confirmed=[&](const auto& chain){
+   return chain.size()>=size_t(limits.minimum_steps) &&
+          chain.back().z-chain.front().z>=limits.minimum_chain_rise-r;
+ };
  std::vector<std::vector<double>> lateral(tops.size());
  for(size_t k=0;k<stairs.size();++k){
    const auto& chain=stairs[k].chain;
-   if(chain.size()<size_t(limits.minimum_steps) ||
-      chain.back().z-chain.front().z<limits.minimum_chain_rise-r)continue;
+   if(!confirmed(chain))continue;
    for(size_t j=0;j<chain.size();++j){
      if(expired())return result;
      const auto &p=chain[j];
@@ -291,47 +294,77 @@ inline TransitionFootprint transitionFootprint(
      auto spanTo=[&](size_t m){
        return std::min(limits.maximum_run,.5*std::hypot(chain[m].x-p.x,chain[m].y-p.y));
      };
-     auto sample=[&](double u,double v){
-       double x=p.x+c*u-sn*v,y=p.y+sn*u+c*v;
-       int ix=std::floor((x-ox)/resolution),iy=std::floor((y-oy)/resolution);
-       if(ix<0 || iy<0 || ix>=width || iy>=height)return -1;
-       int cell=iy*width+ix;
-       if(std::none_of(tops[cell].begin(),tops[cell].end(),[&](auto &a){
-         return std::abs(a.z-p.z)<=.5*r+1e-6;
-       }))return -1;
+     // A seed may have a measured top but only partial observations above it.
+     // Its ordinary propagation is local to this tread. Neither mode may
+     // cross a missing/occupied top, or borrow a neighbour's air evidence.
+     auto sample=[&](double u,double v,bool direct,const char*& reason){
+       const double x=p.x+c*u-sn*v,y=p.y+sn*u+c*v;
+       const int ix=std::floor((x-ox)/resolution),iy=std::floor((y-oy)/resolution);
        octomap::OcTreeKey key;
-       if(!tree.coordToKeyChecked(x,y,p.z-.5*r,key))return -1;
-       auto [entry,missing]=columnClear.try_emplace(std::make_tuple(key[0],key[1],key[2]),false);
+       if(ix<0 || iy<0 || ix>=width || iy>=height ||
+          !tree.coordToKeyChecked(x,y,p.z-.5*r,key)){reason="map_edge";return -1;}
+       const int cell=iy*width+ix;
+       auto [entry,missing]=columnClear.try_emplace(std::make_tuple(key[0],key[1],key[2]),Clearance::Clear);
        if(missing){
          auto support=tree.search(key);
-         entry->second=support && tree.isNodeOccupied(support);
-         for(double dz=r*.5;entry->second && dz<.20;dz+=r){
+         if(!support)entry->second=Clearance::UnknownSupport;
+         else if(!tree.isNodeOccupied(support))entry->second=Clearance::NoSupport;
+         else for(double dz=r*.5;dz<.20;dz+=r){
            auto air=tree.search(x,y,p.z+dz);
-           entry->second=air && !tree.isNodeOccupied(air);
+           if(!air)entry->second=Clearance::UnknownAir;
+           else if(tree.isNodeOccupied(air)){entry->second=Clearance::Wall;break;}
          }
        }
-       if(!entry->second)return -1;
+       switch(entry->second){
+         case Clearance::UnknownSupport:reason="unknown_support";return -1;
+         case Clearance::NoSupport:reason="no_support";return -1;
+         case Clearance::Wall:reason="wall";return -1;
+         case Clearance::UnknownAir:if(direct){reason="unknown_air";return -1;}break;
+         case Clearance::Clear:break;
+       }
+       if(std::none_of(tops[cell].begin(),tops[cell].end(),[&](const auto &a){
+         return std::abs(a.z-p.z)<=.5*r+1e-6;
+       })){reason="height_mismatch";return -1;}
        return cell;
      };
-     double left=0,right=0;
-     bool direct=false;
+     const char* seed="ok";
+     const bool direct=sample(0,0,true,seed)>=0;
+     struct End {double along{},across{-1.};const char* stop{"no_seed"};};
+     End left,right;
+     const double limit=std::max(stairs[k].region.half_width,limits.minimum_width)+resolution;
      for(int forward:{1,-1}){
        const double length=forward>0?(j+1<chain.size()?spanTo(j+1):resolution):(j?spanTo(j-1):resolution);
        for(double u=0;u<=length+1e-8;u+=r*.5){
-         if(sample(forward*u,0)<0)break;
+         const char* reason="axis";
+         if(sample(forward*u,0,direct,reason)<0){
+           if(u==0)left.stop=right.stop=reason;
+           break;
+         }
          if(forward<0 && u==0)continue;
-         direct=true;observedStrip[k]=true;
-         for(int sign:{1,-1})for(double v=0;;v+=r*.5){
-           int cell=sample(forward*u,sign*v);
-           if(cell<0)break;
-           auto &heights=lateral[cell];
-           if(std::find(heights.begin(),heights.end(),p.z)==heights.end())heights.push_back(p.z);
-           left=std::max(left,sign*v);right=std::min(right,sign*v);
+         for(int sign:{1,-1}){
+           auto &end=sign>0?left:right;
+           double last=0;
+           for(double v=0;;v+=r*.5){
+             if(!direct && v>limit){reason="axis";break;}
+             const int cell=sample(forward*u,sign*v,direct,reason);
+             if(cell<0)break;
+             auto &heights=lateral[cell];
+             if(std::find(heights.begin(),heights.end(),p.z)==heights.end())heights.push_back(p.z);
+             last=v;
+           }
+           if(last>end.across)end={forward*u,last,reason};
          }
        }
      }
-     bounds<<k<<'.'<<j<<" z="<<p.z<<" observed="<<direct<<" L="<<p.x-sn*left<<','<<p.y+c*left
-       <<" R="<<p.x-sn*right<<','<<p.y+c*right<<"; ";
+     bounds<<k<<'.'<<j<<" seed="<<p.x<<','<<p.y<<" z="<<p.z<<" observed="<<direct
+       <<" seed_state="<<seed;
+     auto report=[&](const char* side,const End& end,int sign){
+       bounds<<' '<<side<<'=';
+       if(end.across<0)bounds<<"none";
+       else bounds<<p.x+c*end.along-sn*sign*end.across<<','<<p.y+sn*end.along+c*sign*end.across;
+       bounds<<':'<<end.stop;
+     };
+     report("L",left,1);report("R",right,-1);bounds<<"; ";
    }
  }
  result.endpoints=bounds.str();
@@ -360,7 +393,7 @@ inline TransitionFootprint transitionFootprint(
    const double c=std::cos(p.yaw),sn=std::sin(p.yaw);
    // Only use the axis envelope for continuation beyond the measured run.
    const auto &last=s.chain.back();
-   if(observedStrip[&s-stairs.data()] &&
+   if(confirmed(s.chain) &&
       c*dx+sn*dy<=c*(last.x-p.x)+sn*(last.y-p.y)+resolution*.5)continue;
    if(c*dx+sn*dy>=-StairOptions{}.maximum_run && z>=p.z-r &&
       std::abs(c*dy-sn*dx)<=std::max(s.region.half_width,StairOptions{}.minimum_width)+resolution)
@@ -525,19 +558,6 @@ inline TransitionFootprint transitionFootprint(
     for(double z:lateral[i])for(const auto& l:tops[i])
       if(l.group>=0 && std::abs(l.z-z)<=.5*r+1e-6 &&
          l.z>floor+max_step && l.z<floor+3*max_step)mark=90;
-    for(const auto & stair:stairs) {
-      if(observedStrip[&stair-stairs.data()])continue;
-      if(stair.chain.size()<size_t(opt.minimum_steps) ||
-         stair.chain.back().z-stair.chain.front().z<opt.minimum_chain_rise-r)continue;
-      for(const auto & p:stair.chain) {
-        const double dx=ox+(i%width+.5)*resolution-p.x,dy=oy+(i/width+.5)*resolution-p.y;
-        const double c=std::cos(p.yaw),sn=std::sin(p.yaw);
-        if(std::abs(c*dx+sn*dy)>opt.maximum_run ||
-           std::abs(c*dy-sn*dx)>std::max(stair.region.half_width,opt.minimum_width)+resolution)continue;
-        for(const auto & l:tops[i])if(l.group>=0 && std::abs(l.z-p.z)<=r*.5+1e-6 &&
-          l.z>floor+max_step && l.z<floor+3*max_step)mark=90;
-      }
-    }
   }
  }
  result.complete=!expired();return result;
