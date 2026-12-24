@@ -292,3 +292,50 @@ TEST(TransitionFootprint, OverlappingChainsKeepMeasuredLowPriorityInEitherOrder)
   EXPECT_EQ(90,cells[8*12+3]);
   EXPECT_EQ(100,cells[8*12+9]);
 }
+
+namespace {
+int measuredSeam(bool gap,bool stagger=false)
+{
+  octomap::OcTree tree(.05);
+  auto add=[&](double x,double y,double z){
+    tree.updateNode(octomap::point3d(x,y,z-.025),true);
+    for(int k=0;k<6;++k)
+      tree.updateNode(octomap::point3d(x,y,z+.025+.05*k),false);
+  };
+  StairCandidate a{},b{};
+  for(int i=0;i<4;++i){
+    const double x=.125+i*.2,z=-.05+i*.05;
+    a.chain.push_back({x-(stagger?.05:0.),.125,z,0});
+    b.chain.push_back({x,.675,z+(i==3?.05:0.),0});
+    add(a.chain.back().x,.125,z);add(x,.675,b.chain.back().z);
+  }
+  a.first_tread=a.chain.front();
+  b.first_tread=b.chain.front();
+  // The low seed is separated from a mixed cell by one higher
+  // measured column. Missing that column breaks the native path.
+  for(int j=3;j<13;++j){
+    if(gap && j==5)continue;
+    if(stagger && j<=7)add(.675,.025+j*.05,j==7?.10:.15);
+    if(!stagger || j>=6)add(.725,.025+j*.05,j==6?.10:.15);
+  }
+  tree.updateInnerOccupancy();
+  auto m=transitionFootprint(tree,{a,b},10,9,.1,0,0,-.18,.12,
+    std::chrono::steady_clock::time_point::max());
+  EXPECT_TRUE(m.complete);
+  return m.cells[37];
+}
+}
+TEST(TransitionFootprint, ParallelSeedsShareMeasuredQuantizedSeam)
+{
+  EXPECT_EQ(90,measuredSeam(false));
+}
+TEST(TransitionFootprint, UnknownBreakPreservesIndependentAlternative)
+{
+  EXPECT_EQ(0,measuredSeam(true));
+}
+
+TEST(TransitionFootprint, EqualLengthSeamPathsDoNotDependOnQueueOrder)
+{
+  EXPECT_EQ(90,measuredSeam(false,true));
+  EXPECT_EQ(0,measuredSeam(true,true));
+}

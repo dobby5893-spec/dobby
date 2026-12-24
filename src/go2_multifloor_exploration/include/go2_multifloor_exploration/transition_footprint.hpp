@@ -284,6 +284,7 @@ inline TransitionFootprint transitionFootprint(
    return chain.size()>=size_t(limits.minimum_steps) &&
           chain.back().z-chain.front().z>=limits.minimum_chain_rise-r;
  };
+ std::map<int,std::set<double>> seams;
  std::vector<std::vector<double>> lateral(tops.size());
  for(size_t k=0;k<stairs.size();++k){
    const auto& chain=stairs[k].chain;
@@ -298,11 +299,11 @@ inline TransitionFootprint transitionFootprint(
      // A seed may have a measured top but only partial observations above it.
      // Its ordinary propagation is local to this tread. Neither mode may
      // cross a missing/occupied top, or borrow a neighbour's air evidence.
-     auto sample=[&](double x,double y,bool direct,const char*& reason){
+     auto sample=[&](double x,double y,bool direct,const char*& reason,double z){
        const int ix=std::floor((x-ox)/resolution),iy=std::floor((y-oy)/resolution);
        octomap::OcTreeKey key;
        if(ix<0 || iy<0 || ix>=width || iy>=height ||
-          !tree.coordToKeyChecked(x,y,p.z-.5*r,key)){reason="map_edge";return -1;}
+          !tree.coordToKeyChecked(x,y,z-.5*r,key)){reason="map_edge";return -1;}
        const int cell=iy*width+ix;
        auto [entry,missing]=columnClear.try_emplace(std::make_tuple(key[0],key[1],key[2]),Clearance::Clear);
        if(missing){
@@ -310,7 +311,7 @@ inline TransitionFootprint transitionFootprint(
          if(!support)entry->second=Clearance::UnknownSupport;
          else if(!tree.isNodeOccupied(support))entry->second=Clearance::NoSupport;
          else for(double dz=r*.5;dz<.20;dz+=r){
-           auto air=tree.search(x,y,p.z+dz);
+           auto air=tree.search(x,y,z+dz);
            if(!air)entry->second=Clearance::UnknownAir;
            else if(tree.isNodeOccupied(air)){entry->second=Clearance::Wall;break;}
          }
@@ -323,7 +324,7 @@ inline TransitionFootprint transitionFootprint(
          case Clearance::Clear:break;
        }
        if(std::none_of(tops[cell].begin(),tops[cell].end(),[&](const auto &a){
-         return std::abs(a.z-p.z)<=.5*r+1e-6;
+         return std::abs(a.z-z)<=.5*r+1e-6;
        })){reason="height_mismatch";return -1;}
        return cell;
      };
@@ -331,7 +332,7 @@ inline TransitionFootprint transitionFootprint(
      octomap::OcTreeKey origin;
      if(!tree.coordToKeyChecked(p.x,p.y,p.z-.5*r,origin))continue;
      const auto centre=tree.keyToCoord(origin);
-     const bool direct=sample(centre.x(),centre.y(),true,seed)>=0;
+     const bool direct=sample(centre.x(),centre.y(),true,seed,p.z)>=0;
      struct End {double along{},across{-1.};const char* stop{"no_seed"};};
      End left,right;
      const double limit=std::max(stairs[k].region.half_width,limits.minimum_width)+resolution;
@@ -355,7 +356,7 @@ inline TransitionFootprint transitionFootprint(
        const char* reason="axis";
        const bool inside=u>=-back-1e-6 && u<=front+1e-6 &&
                          (direct || std::abs(v)<=limit);
-       const int cell=inside?sample(x,y,direct,reason):-1;
+       const int cell=inside?sample(x,y,direct,reason,p.z):-1;
        if(cell<0){
          if(a==0 && b==0)left.stop=right.stop=reason;
          for(int sign:{1,-1}){
@@ -373,6 +374,71 @@ inline TransitionFootprint transitionFootprint(
        if(v<=0 && -v>right.across)right={u,-v,"axis"};
        pending.emplace(a+1,b);pending.emplace(a-1,b);
        pending.emplace(a,b+1);pending.emplace(a,b-1);
+     }
+     // A quantized tread can straddle two native heights. Only reconcile
+     // a face-connected surface joining two independently measured
+     // seeds. Neither seed's vertical matching interval is enlarged.
+     // Restrict reconciliation to the raised alternative band checked
+     // below. Lower ordinary supports must remain independent.
+     if(direct && p.z>floor+2*max_step && p.z<floor+3*max_step){
+       for(size_t other=0;other<stairs.size();++other){
+         const auto& parallel=stairs[other].chain;
+         if(other==k || !confirmed(parallel))continue;
+         for(size_t t=0;t<parallel.size();++t){
+           const auto& q=parallel[t];
+           if(std::abs(q.z-p.z-r)>1e-6 || q.z>=floor+3*max_step ||
+              std::cos(p.yaw-q.yaw)<std::cos(.35))continue;
+           const double along=c*(q.x-p.x)+sn*(q.y-p.y);
+           const double side=c*(q.y-p.y)-sn*(q.x-p.x);
+           if(std::abs(along)>r+1e-6 || std::abs(side)<r ||
+              std::abs(side)>limits.maximum_segment_length)continue;
+           octomap::OcTreeKey target;
+           if(!tree.coordToKeyChecked(q.x,q.y,q.z-.5*r,target) ||
+              int(target[2])-int(origin[2])!=1)continue;
+           const Offset goal{int(target[0])-int(origin[0]),int(target[1])-int(origin[1])};
+           auto halfRun=[&](size_t m){
+             return std::min(limits.maximum_run,.5*std::hypot(parallel[m].x-q.x,parallel[m].y-q.y));
+           };
+           const double before=t?halfRun(t-1):resolution;
+           const double after=t+1<parallel.size()?halfRun(t+1):resolution;
+           const double qc=std::cos(q.yaw),qs=std::sin(q.yaw);
+           // Trace the shared depth window, not the bounding rectangle
+           // of the seeds. Both exposed heights belong to measured seeds.
+           std::set<Offset> examined;
+           std::queue<Offset> todo;
+           std::map<Offset,std::pair<int,double>> returns;
+           bool linked=false,sharedFace=false;
+           todo.emplace(0,0);
+           while(!todo.empty()){
+             if(expired())return result;
+             const auto at=todo.front();todo.pop();
+             if(!examined.insert(at).second)continue;
+             const double x=centre.x()+at.first*r,y=centre.y()+at.second*r;
+             const double u=c*(x-p.x)+sn*(y-p.y);
+             const double w=qc*(x-q.x)+qs*(y-q.y);
+             if(u < -back-1e-6 || u>front+1e-6 || w < -before-1e-6 || w>after+1e-6)continue;
+             const char* reason="axis";
+             int cell=sample(x,y,true,reason,p.z);
+             const bool upper=cell<0;
+             if(upper)cell=sample(x,y,true,reason,q.z);
+             if(cell<0 || (at==goal && !upper))continue;
+             if(at==goal)linked=true;
+             const double height=upper?q.z:p.z;
+             returns.emplace(at,std::make_pair(cell,height));
+             for(int d:{-1,1})for(auto n:{Offset{at.first+d,at.second},Offset{at.first,at.second+d}}){
+               auto it=returns.find(n);
+               if(it!=returns.end() && it->second.first==cell && it->second.second!=height)
+                 sharedFace=true;
+             }
+             for(int d:{-1,1}){
+               todo.emplace(at.first+d,at.second);
+               todo.emplace(at.first,at.second+d);
+             }
+           }
+           if(linked && sharedFace)for(const auto& entry:returns)
+             seams[entry.second.first].insert(entry.second.second);
+         }
+       }
      }
      bounds<<k<<'.'<<j<<" seed="<<p.x<<','<<p.y<<" z="<<p.z<<" observed="<<direct
        <<" seed_state="<<seed<<" native_count="<<connected;
@@ -560,10 +626,18 @@ inline TransitionFootprint transitionFootprint(
  }
  for(size_t i=0;i<result.cells.size();++i) {
   auto & mark=result.cells[i];
-  if(!mark)continue;
+  // A connected seed-to-seed path is direct evidence, even if the
+  // ascending-only coarse flood missed a downward quantization edge.
+  // Never propagate this attribution to neighbours or a separate deck.
+  auto seam=seams.find(i);
+  auto onSeam=[&](double z){
+    return seam!=seams.end() && std::any_of(seam->second.begin(),seam->second.end(),
+      [&](double h){return std::abs(z-h)<=.5*r+1e-6;});
+  };
+  if(!mark && seam==seams.end())continue;
   // Never suppress a distinct raised surface below the projection.
   const bool alternative=std::any_of(tops[i].begin(),tops[i].end(),[&](const Level & l) {
-    return l.group<0 && l.z>floor+2*max_step;
+    return l.group<0 && l.z>floor+2*max_step && !onSeam(l.z);
   });
   if(alternative) {
     if(mark==100)--result.marked;
@@ -575,12 +649,13 @@ inline TransitionFootprint transitionFootprint(
     // confirmed rising chain with a return at this elevation and run.
     // Apply the highest priority exactly once, after all projections.
     const bool low=std::any_of(tops[i].begin(),tops[i].end(),[&](const Level& l){
-      return l.group>=0 && l.z>floor+max_step && l.z<floor+3*max_step &&
+      if(l.z<=floor+max_step || l.z>=floor+3*max_step)return false;
+      return onSeam(l.z) || (l.group>=0 &&
         std::any_of(lateral[i].begin(),lateral[i].end(),[&](double z){
           return std::abs(l.z-z)<=.5*r+1e-6;
-        });
+        }));
     });
-    if(low)mark=90;
+    if(low){if(!mark)++result.marked;mark=90;}
   }
  }
  result.complete=!expired();return result;
