@@ -146,3 +146,28 @@ TEST(SimulationProgress, NormalClockSamplingGapsDoNotDisableRpcTimeouts) {
    EXPECT_DOUBLE_EQ(p.extend_deadlines,0);EXPECT_FALSE(p.paused);
  }
 }
+
+TEST(TransitionFootprint, MeasuredDropReplacesRatherThanUnions) {
+ StairCandidate old{},fresh{};
+ octomap::OcTree lower(.05),empty(.05),upper(.05);
+ for(int i=0;i<5;++i){
+   SurfacePoint p{.025+i*.1,.025,.1+i*.05,0};
+   fresh.chain.push_back(p);
+   for(int j=-6;j<=6;++j){
+     lower.updateNode(octomap::point3d(p.x,.025+j*.05,p.z-.025),true);
+     upper.updateNode(octomap::point3d(p.x,.025+j*.05,p.z+.025),true);
+   }
+   p.z+=.05;old.chain.push_back(p);
+ }
+ fresh.first_tread=fresh.chain.front();old.first_tread=old.chain.front();
+ StairScan scan;scan.candidates={fresh};
+ std::vector<StairCandidate> out;
+ auto run=[&](const auto & tree){return transitionFootprint(tree,{old},30,30,.1,-1,-1,0,.12,
+   std::chrono::steady_clock::time_point::max(),&scan,&out);};
+ EXPECT_EQ(run(upper).hits,5u);
+ auto mask=run(lower);
+ EXPECT_EQ(mask.previous_hits,0u);EXPECT_EQ(mask.replaced,1u);EXPECT_EQ(mask.hits,5u);
+ EXPECT_EQ(out.size(),1u);EXPECT_GT(std::count(mask.cells.begin(),mask.cells.end(),90),0);
+ auto erased=run(empty);EXPECT_EQ(erased.marked,0u);EXPECT_EQ(erased.replaced,0u);
+ EXPECT_EQ(out.front().chain.front().z,old.chain.front().z);
+}

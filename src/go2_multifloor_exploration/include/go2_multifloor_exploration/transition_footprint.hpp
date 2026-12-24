@@ -81,7 +81,8 @@ inline std::string stairRaster(const Grid & mask)
 struct TransitionFootprint {
  std::vector<int8_t> cells;
  bool complete{false};
- size_t marked{0};
+ size_t marked{0},hits{},previous_hits{},replaced{};
+ double index_ms{},anchor_ms{};
 };
 // Flat-floor navigation reserves observed treads at their own height.
 // A single rectangle from the first tread to the landing would also veto
@@ -109,11 +110,15 @@ inline std::vector<SurfaceExclusionRegion> stairTreadReservations(
 // Flood only observed elevated top surfaces connected to a detected stair chain.
 // No region rectangle and no whole unknown component is filled.
 inline TransitionFootprint transitionFootprint(
- const octomap::OcTree & tree,const std::vector<StairCandidate> & stairs,
+ const octomap::OcTree & tree,const std::vector<StairCandidate> & retained,
  int width,int height,double resolution,double ox,double oy,double floor,
- double max_step,std::chrono::steady_clock::time_point deadline) {
+ double max_step,std::chrono::steady_clock::time_point deadline,
+ const StairScan * scan=nullptr,std::vector<StairCandidate> * resolved=nullptr) {
+ using Timer=std::chrono::steady_clock;
+ const auto begin=Timer::now();
+ auto stairs=retained;
  TransitionFootprint result;result.cells.assign(width*height,0);
- if(stairs.empty()){result.complete=true;return result;}
+ if(stairs.empty() && (!scan || scan->candidates.empty())){result.complete=true;return result;}
  // Keep separate return heights. A ceiling above a low tread must not
  // erase that tread. The measured chain, not an absolute Z cutoff, seeds
  // the search; one cell cannot accumulate a stack of fictitious steps.
@@ -158,6 +163,56 @@ inline TransitionFootprint transitionFootprint(
    }))column.push_back({top});
   }
  }
+ const auto indexed=Timer::now();
+ result.index_ms=std::chrono::duration<double,std::milli>(indexed-begin).count();
+ auto hits=[&](const StairCandidate & c){
+   size_t count=0;
+   for(const auto & p:c.chain){
+     octomap::OcTreeKey key;
+     if(!tree.coordToKeyChecked(p.x,p.y,p.z-.5*r,key))continue;
+     const auto q=tree.keyToCoord(key);
+     const int x=std::floor((q.x()-ox)/resolution),y=std::floor((q.y()-oy)/resolution);
+     if(x<0 || y<0 || x>=width || y>=height)continue;
+     const auto & column=tops[y*width+x];
+     count+=std::any_of(column.begin(),column.end(),[&](auto & a){return std::abs(a.z-p.z)<=r*.5+1e-6;});
+   }
+   return count;
+ };
+ for(const auto & c:stairs)result.previous_hits+=hits(c);
+ // detectStairs already verifies lateral width, direction and walkability.
+ // Recheck direct support and usable tops against this very same tree.
+ const StairOptions limits;
+ if(scan && !scan->timed_out)for(const auto & c:scan->candidates){
+   if(expired())return result;
+   if(c.chain.size()<size_t(limits.minimum_steps) || hits(c)!=c.chain.size())continue;
+   bool valid=true;
+   for(size_t j=0;j<c.chain.size();++j){
+     const auto & p=c.chain[j];
+     for(double offset:{-.5*limits.minimum_width,0.,.5*limits.minimum_width}){
+       double x=p.x-offset*std::sin(p.yaw),y=p.y+offset*std::cos(p.yaw);
+       auto below=tree.search(x,y,p.z-.001),above=tree.search(x,y,p.z+.001);
+       valid&=below && tree.isNodeOccupied(below) && !(above && tree.isNodeOccupied(above));
+     }
+     if(j){
+       const auto & q=c.chain[j-1];
+       double along=(p.x-q.x)*std::cos(p.yaw)+(p.y-q.y)*std::sin(p.yaw);
+       valid&=along>0 && along<=limits.maximum_run+1e-6 &&
+         p.z-q.z>=limits.minimum_rise-1e-6 && p.z-q.z<=limits.maximum_rise+1e-6;
+     }
+   }
+   if(!valid)continue;
+   auto match=std::find_if(stairs.begin(),stairs.end(),[&](const auto & old){
+     const auto & a=old.first_tread;const auto & b=c.first_tread;
+     return std::hypot(a.x-b.x,a.y-b.y)<.65 && std::abs(a.z-b.z)<.15 &&
+       std::abs(std::remainder(a.yaw-b.yaw,2*M_PI))<.35;
+   });
+   if(match==stairs.end()){if(stairs.size()<128)stairs.push_back(c);continue;}
+   const auto old=hits(*match);
+   if(old<match->chain.size() || c.chain.size()>old){*match=c;++result.replaced;}
+ }
+ for(const auto & c:stairs)result.hits+=hits(c);
+ result.anchor_ms=std::chrono::duration<double,std::milli>(Timer::now()-indexed).count();
+ if(resolved)*resolved=stairs;
  struct Node {int cell;double z;int group;};
  std::vector<Node> queue;
  std::vector<int> parent;

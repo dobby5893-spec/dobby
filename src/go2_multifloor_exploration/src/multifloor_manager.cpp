@@ -78,6 +78,7 @@ class MultifloorManager : public rclcpp::Node {
   StairScan scan;std::optional<StairCandidate> selected;
   std::optional<SurfacePoint> observation;std::vector<SurfacePoint> path;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr slice;TransitionFootprint footprint;
+  std::vector<StairCandidate> resolved;uint64_t source_gen{},source_digest{};
   bool selecting{false},handoff_check{false};SurfacePoint start;
   uint64_t handoff_request_id{0},source_tree_hash{0},context_epoch{0};maps::AuditMapEvidence source_evidence;
   rclcpp::Time stamp{0,0,RCL_ROS_TIME};
@@ -164,7 +165,7 @@ public:
     std::unique_ptr<octomap::AbstractOcTree> raw(octomap_msgs::msgToMap(*msg));
     auto tree=dynamic_cast<octomap::OcTree*>(raw.get());if(!tree) {return;}
     if(map_ && rclcpp::Time(msg->header.stamp)<map_stamp_)return;
-    raw.release();map_.reset(tree);map_stamp_=rclcpp::Time(msg->header.stamp);map_source_digest_=maps::octomapDigest(*msg);
+    raw.release();map_.reset(tree);++live_generation_;map_stamp_=rclcpp::Time(msg->header.stamp);map_source_digest_=maps::octomapDigest(*msg);
    });
   exhausted_sub_=create_subscription<std_msgs::msg::String>(
    "/explore/floor_exhausted",qos,[this](std_msgs::msg::String::SharedPtr msg) {
@@ -563,7 +564,9 @@ private:
   s<<"],\"stair_segments\":"<<segments_<<",\"stair_mode\":"<<(stair_mode_?"true":"false")<<",\"has_residuals\":"<<(has_residuals_?"true":"false")<<",\"residual_report\":"<<std::quoted(residual_report_)<<",\"task_id\":"<<std::quoted(session_.task_id)
    <<",\"floor_session_id\":"<<std::quoted(session_.floor_session_id)
    <<",\"stair_history\":"<<std::quoted(stairHistory(entries_))
-   <<",\"transition_mask\":"<<std::quoted(checkpoint_mask_)<<"}";
+   <<",\"transition_mask\":"<<std::quoted(checkpoint_mask_)
+   <<",\"mask_generation\":"<<mask_generation_<<",\"mask_source_digest\":"<<mask_digest_
+   <<",\"mask_history_digest\":"<<mask_history_<<",\"mask_seed_hits\":"<<mask_hits_<<"}";
   std_msgs::msg::String m;m.data=s.str();checkpoint_->publish(m);
  }
  uint64_t begin(State state) {state_=state;rpc_pending_=true;rpc_deadline_=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(rpc_timeout_));return ++epoch_;}
@@ -882,23 +885,24 @@ private:
   auto tree=handoff_check?paired_floor_map_->tree:map_;auto c=config(robot,ascent_started_);auto known=entries_;auto points=observation_points_;
   if(handoff_check)configureSupportPlane(c,*tree,robot.body);
   const auto stance=robot.feet;auto opt=options_;bool climbing=ascent_started_;auto stamp=map_stamp_;
+  const auto source_gen=handoff_check?paired_floor_map_->version.octomap_generation:live_generation_;
+  const auto source_digest=handoff_check?paired_floor_map_->version.source_digest:map_source_digest_;
   auto slice=handoff_check?paired_floor_map_->floor:slice_map_;
   const auto request_id=handoff_check?pending_handoff_->request_id:0;
   const auto context_epoch=context_epoch_;
   const bool before_stop=state_==State::EXPLORE_FLOOR;
   const auto evidence=handoff_check?pending_handoff_->evidence:maps::AuditMapEvidence{};
   c.search_deadline=std::chrono::steady_clock::now()+std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(search_budget_));
-  search_=std::async(std::launch::async,[tree,c,known,points,stance,opt,climbing,stamp,selecting,blocked,slice,handoff_check,request_id,evidence,context_epoch,before_stop]() mutable {
+  search_=std::async(std::launch::async,[source_gen,source_digest,tree,c,known,points,stance,opt,climbing,stamp,selecting,blocked,slice,handoff_check,request_id,evidence,context_epoch,before_stop]() mutable {
    SearchResult result;result.stamp=stamp;result.selecting=selecting;result.handoff_check=handoff_check;result.start=stance;result.slice=slice;
    result.handoff_request_id=request_id;result.source_evidence=evidence;result.context_epoch=context_epoch;
    if(handoff_check)result.source_tree_hash=maps::wholeOctomapDigest(*tree);
    try {
     result.scan=detectStairs(*tree,c,stance,opt);
-    auto retained=known;
-    mergeStairEntries(retained,result.scan.candidates);
-    if(slice)result.footprint=transitionFootprint(*tree,retained,slice->info.width,slice->info.height,
+    result.source_gen=source_gen;result.source_digest=source_digest;
+    if(slice)result.footprint=transitionFootprint(*tree,known,slice->info.width,slice->info.height,
       slice->info.resolution,slice->info.origin.position.x,slice->info.origin.position.y,
-      slice->info.origin.position.z,c.max_step_height,c.search_deadline);
+      slice->info.origin.position.z,c.max_step_height,c.search_deadline,&result.scan,&result.resolved);
     if(!selecting)return result;
     for(const auto & candidate:result.scan.candidates)known.push_back(candidate);
     if(!climbing) {c.excluded_regions.clear();for(const auto & entry:known)c.excluded_regions.push_back(entry.region);}
@@ -950,12 +954,19 @@ private:
    }
   }
   if(!result.handoff_check && !result.selecting && state_!=State::EXPLORE_FLOOR)return;
-  remember(result.scan);
   if(result.slice && result.footprint.complete && std::abs(result.slice->info.origin.position.z-active_floor_)<.15) {
     auto mask=*result.slice;mask.header.stamp=now();mask.data=result.footprint.cells;
+    const auto history=stairHistory(result.resolved);
+    if(history!=stairHistory(entries_)){entries_=std::move(result.resolved);ingress_check_.reset();}
+    mask_history_=maps::mapHashSeed();
+    for(auto ch:history)maps::mapHashMix(mask_history_,uint8_t(ch));
+    mask_generation_=result.source_gen;mask_digest_=result.source_digest;mask_hits_=result.footprint.hits;
     checkpoint_mask_=stairRaster(mask);
-    transition_mask_pub_->publish(mask);
-  }
+    RCLCPP_INFO(get_logger(),"StairAnchor gen=%lu digest=%lu history=%lu hits=%lu previous=%zu replaced=%zu index_ms=%.3f anchor_ms=%.3f",
+      mask_generation_,mask_digest_,mask_history_,mask_hits_,result.footprint.previous_hits,
+      result.footprint.replaced,result.footprint.index_ms,result.footprint.anchor_ms);
+    transition_mask_pub_->publish(mask);publishRegions();
+  }else remember(result.scan);
   if(result.handoff_check && state_==State::EXPLORE_FLOOR) {
     const auto current=robot();
     if(result.selected && pendingHandoffValid() &&
@@ -1168,6 +1179,7 @@ private:
  SurfaceSearchConfig cfg_;StairOptions options_;SurfacePoint motion_target_,stable_pose_;
  std::vector<std::pair<SurfacePoint,double>> suppressed_;
  std::string checkpoint_mask_;
+ uint64_t live_generation_{},mask_generation_{},mask_digest_{},mask_history_{},mask_hits_{};
  std::vector<double> visited_;std::vector<SurfacePoint> observation_points_;std::vector<StairCandidate> entries_;
  std::optional<SurfacePoint> progress_pose_;std::optional<StairCandidate> selected_;std::future<SearchResult> search_;
  std::shared_ptr<const octomap::OcTree> map_;rclcpp::Time map_stamp_{0,0,RCL_ROS_TIME},last_segment_map_{0,0,RCL_ROS_TIME};

@@ -51,10 +51,11 @@ int main(int argc,char **argv)
     std::vector<StairCandidate> entries;
     std::string history;
     if(argc==8)std::getline(std::ifstream("history"),history);
-    if(history.empty())mergeStairEntries(entries,scan.candidates);
-    else entries=restoredStairs(history);
+    if(!history.empty())entries=restoredStairs(history);
     const auto mask=transitionFootprint(*tree,entries,data.width,data.height,
-      data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max());
+      data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max(),&scan,&entries);
+    std::cout<<"previous_hits="<<mask.previous_hits<<" hits="<<mask.hits<<" replaced="<<mask.replaced
+      <<" index_ms="<<mask.index_ms<<" anchor_ms="<<mask.anchor_ms<<" low="<<std::count(mask.cells.begin(),mask.cells.end(),90)<<"\n";
     if(scan.timed_out || !mask.complete)return 6;
     hint=*floor;hint->data=mask.cells;
     std::cout<<"stairs="<<scan.candidates.size()<<" marked="<<mask.marked<<"\n";
