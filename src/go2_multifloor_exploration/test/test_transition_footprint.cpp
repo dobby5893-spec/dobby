@@ -243,3 +243,52 @@ TEST(TransitionFootprint, PartialAirEvidenceIsLocalToEachTread)
     for(int y=6;y<10;++y)EXPECT_EQ(0,m.cells[y*12+x])<<x<<","<<y;
   }
 }
+
+namespace {
+StairCandidate wideFlight(octomap::OcTree& tree,bool staggered)
+{
+  StairCandidate stair{};
+  for(int step=0;step<5;++step){
+    const double z=step==4?.40:.15+.05*step;  // Last return above the .36 m low band.
+    stair.chain.push_back({.125+.20*step,.425,z,0.});
+    for(int x=0;x<4;++x)for(int y=0;y<32;++y){
+      // One defect per ray, with a connected walk around every defect.
+      if(staggered && step==1 && y==12+3*x)continue;
+      const double px=.025+.20*step+.05*x,py=.025+.05*y;
+      tree.updateNode(octomap::point3d(px,py,z-.025),true);
+      for(int h=0;h<6;++h)
+        tree.updateNode(octomap::point3d(px,py,z+.025+h*.05),false);
+    }
+  }
+  tree.updateInnerOccupancy();
+  stair.first_tread=stair.chain.front();
+  return stair;
+}
+}
+
+TEST(TransitionFootprint, ConnectedNativeColumnsDetourAroundSingleRayDropout)
+{
+  octomap::OcTree tree(.05);
+  auto stair=wideFlight(tree,true);
+  auto m=transitionFootprint(tree,{stair},12,18,.1,0,0,0,.12,
+    std::chrono::steady_clock::time_point::max());
+  ASSERT_TRUE(m.complete);
+  for(int y=0;y<16;++y)EXPECT_EQ(90,m.cells[y*12+3])<<y;
+  EXPECT_EQ(nullptr,tree.search(.325,.925,.175));
+}
+
+TEST(TransitionFootprint, OverlappingChainsKeepMeasuredLowPriorityInEitherOrder)
+{
+  octomap::OcTree tree(.05);
+  auto first=wideFlight(tree,false),second=first;
+  for(auto& p:second.chain)p.y+=.4;
+  second.first_tread=second.chain.front();
+  auto mask=[&](StairCandidate a,StairCandidate b){
+    return transitionFootprint(tree,{a,b},12,18,.1,0,0,0,.12,
+      std::chrono::steady_clock::time_point::max()).cells;
+  };
+  auto cells=mask(first,second);
+  EXPECT_EQ(cells,mask(second,first));
+  EXPECT_EQ(90,cells[8*12+3]);
+  EXPECT_EQ(100,cells[8*12+9]);
+}

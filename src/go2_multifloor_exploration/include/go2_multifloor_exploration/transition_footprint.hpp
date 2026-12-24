@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <queue>
+#include <set>
 #include <map>
 #include <tuple>
 #include <sstream>
@@ -297,8 +298,7 @@ inline TransitionFootprint transitionFootprint(
      // A seed may have a measured top but only partial observations above it.
      // Its ordinary propagation is local to this tread. Neither mode may
      // cross a missing/occupied top, or borrow a neighbour's air evidence.
-     auto sample=[&](double u,double v,bool direct,const char*& reason){
-       const double x=p.x+c*u-sn*v,y=p.y+sn*u+c*v;
+     auto sample=[&](double x,double y,bool direct,const char*& reason){
        const int ix=std::floor((x-ox)/resolution),iy=std::floor((y-oy)/resolution);
        octomap::OcTreeKey key;
        if(ix<0 || iy<0 || ix>=width || iy>=height ||
@@ -328,36 +328,54 @@ inline TransitionFootprint transitionFootprint(
        return cell;
      };
      const char* seed="ok";
-     const bool direct=sample(0,0,true,seed)>=0;
+     octomap::OcTreeKey origin;
+     if(!tree.coordToKeyChecked(p.x,p.y,p.z-.5*r,origin))continue;
+     const auto centre=tree.keyToCoord(origin);
+     const bool direct=sample(centre.x(),centre.y(),true,seed)>=0;
      struct End {double along{},across{-1.};const char* stop{"no_seed"};};
      End left,right;
      const double limit=std::max(stairs[k].region.half_width,limits.minimum_width)+resolution;
-     for(int forward:{1,-1}){
-       const double length=forward>0?(j+1<chain.size()?spanTo(j+1):resolution):(j?spanTo(j-1):resolution);
-       for(double u=0;u<=length+1e-8;u+=r*.5){
-         const char* reason="axis";
-         if(sample(forward*u,0,direct,reason)<0){
-           if(u==0)left.stop=right.stop=reason;
-           break;
-         }
-         if(forward<0 && u==0)continue;
+     // Flood native columns, not projected cells. A corner touch alone
+     // does not establish a continuous surface. Clip BEFORE visiting so
+     // no path can go around a gap via another tread.
+     const double back=j?spanTo(j-1):resolution;
+     const double front=j+1<chain.size()?spanTo(j+1):resolution;
+     using Offset=std::pair<int,int>;
+     std::queue<Offset> pending;
+     std::set<Offset> seen;
+     pending.emplace(0,0);
+     size_t connected=0;
+     while(!pending.empty()){
+       if(expired())return result;
+       auto [a,b]=pending.front();
+       pending.pop();
+       if(!seen.emplace(a,b).second)continue;
+       const double x=centre.x()+a*r,y=centre.y()+b*r;
+       const double u=c*(x-p.x)+sn*(y-p.y),v=c*(y-p.y)-sn*(x-p.x);
+       const char* reason="axis";
+       const bool inside=u>=-back-1e-6 && u<=front+1e-6 &&
+                         (direct || std::abs(v)<=limit);
+       const int cell=inside?sample(x,y,direct,reason):-1;
+       if(cell<0){
+         if(a==0 && b==0)left.stop=right.stop=reason;
          for(int sign:{1,-1}){
            auto &end=sign>0?left:right;
-           double last=0;
-           for(double v=0;;v+=r*.5){
-             if(!direct && v>limit){reason="axis";break;}
-             const int cell=sample(forward*u,sign*v,direct,reason);
-             if(cell<0)break;
-             auto &heights=lateral[cell];
-             if(std::find(heights.begin(),heights.end(),p.z)==heights.end())heights.push_back(p.z);
-             last=v;
-           }
-           if(last>end.across)end={forward*u,last,reason};
+           if(end.across>=0 && sign*v>end.across &&
+              std::hypot(u-end.along,sign*v-end.across)<=r+1e-6)
+             end.stop=reason;
          }
+         continue;
        }
+       ++connected;
+       auto &heights=lateral[cell];
+       if(std::find(heights.begin(),heights.end(),p.z)==heights.end())heights.push_back(p.z);
+       if(v>=0 && v>left.across)left={u,v,"axis"};
+       if(v<=0 && -v>right.across)right={u,-v,"axis"};
+       pending.emplace(a+1,b);pending.emplace(a-1,b);
+       pending.emplace(a,b+1);pending.emplace(a,b-1);
      }
      bounds<<k<<'.'<<j<<" seed="<<p.x<<','<<p.y<<" z="<<p.z<<" observed="<<direct
-       <<" seed_state="<<seed;
+       <<" seed_state="<<seed<<" native_count="<<connected;
      auto report=[&](const char* side,const End& end,int sign){
        bounds<<' '<<side<<'=';
        if(end.across<0)bounds<<"none";
@@ -550,14 +568,19 @@ inline TransitionFootprint transitionFootprint(
   if(alternative) {
     if(mark==100)--result.marked;
     mark=0;
-  }else if(mark==50){mark=100;++result.marked;}
-  else {
+  }else {
+    if(mark==50){mark=100;++result.marked;}
     // 90 denotes a measured low tread in the cross section, never a
     // projected upper flight or an interpolated shadow. Insist on a
     // confirmed rising chain with a return at this elevation and run.
-    for(double z:lateral[i])for(const auto& l:tops[i])
-      if(l.group>=0 && std::abs(l.z-z)<=.5*r+1e-6 &&
-         l.z>floor+max_step && l.z<floor+3*max_step)mark=90;
+    // Apply the highest priority exactly once, after all projections.
+    const bool low=std::any_of(tops[i].begin(),tops[i].end(),[&](const Level& l){
+      return l.group>=0 && l.z>floor+max_step && l.z<floor+3*max_step &&
+        std::any_of(lateral[i].begin(),lateral[i].end(),[&](double z){
+          return std::abs(l.z-z)<=.5*r+1e-6;
+        });
+    });
+    if(low)mark=90;
   }
  }
  result.complete=!expired();return result;
