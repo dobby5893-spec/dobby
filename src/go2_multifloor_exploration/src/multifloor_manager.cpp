@@ -960,6 +960,8 @@ private:
     if(history!=stairHistory(entries_)){entries_=std::move(result.resolved);ingress_check_.reset();}
     mask_history_=maps::mapHashSeed();
     for(auto ch:history)maps::mapHashMix(mask_history_,uint8_t(ch));
+    RCLCPP_INFO(get_logger(),"TreadStrips gen=%lu ambiguous=%zu endpoints=%s",
+      result.source_gen,result.footprint.ambiguous,result.footprint.endpoints.c_str());
     mask_generation_=result.source_gen;mask_digest_=result.source_digest;mask_hits_=result.footprint.hits;
     checkpoint_mask_=stairRaster(mask);
     RCLCPP_INFO(get_logger(),"StairAnchor gen=%lu digest=%lu history=%lu hits=%lu previous=%zu replaced=%zu index_ms=%.3f anchor_ms=%.3f",

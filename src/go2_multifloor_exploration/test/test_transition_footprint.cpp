@@ -171,3 +171,40 @@ TEST(TransitionFootprint, MeasuredDropReplacesRatherThanUnions) {
  auto erased=run(empty);EXPECT_EQ(erased.marked,0u);EXPECT_EQ(erased.replaced,0u);
  EXPECT_EQ(out.front().chain.front().z,old.chain.front().z);
 }
+
+TEST(TransitionFootprint, MinimumCostTracksDoNotCompeteForOneSlot)
+{
+ StairCandidate a{},b{},x{},y{};
+ b.first_tread.y=.6;x.first_tread.y=.35;y.first_tread.y=.05;
+ size_t ambiguity=0;
+ EXPECT_EQ(associateTreads({a,b},{x,y},ambiguity),(std::vector<int>{1,0}));
+ EXPECT_GT(ambiguity,0u);
+}
+TEST(TransitionFootprint, EccentricWideStairStopsAtUnobservedSideGap)
+{
+ octomap::OcTree tree(.05);
+ StairCandidate old{},now{};
+ for(int i=0;i<5;++i){
+   const double z=.1+.05*i,x=.125+.2*i;
+   now.chain.push_back({x,.425,z,0});
+   old.chain.push_back({x,.825,z+.05,0});
+   for(int j=0;j<40;++j){
+     if(j>=32 && j<35)continue;
+     for(int k=0;k<4;++k){
+       const double px=.025+.05*(4*i+k),py=.025+.05*j;
+       tree.updateNode(octomap::point3d(px,py,z-.025),true);
+       for(int l=0;l<6;++l)tree.updateNode(octomap::point3d(px,py,z+.025+.05*l),false);
+     }
+   }
+ }
+ tree.updateInnerOccupancy();
+ old.first_tread=old.chain.front();now.first_tread=now.chain.front();
+ StairScan scan;scan.candidates={now};
+ auto m=transitionFootprint(tree,{old},12,21,.1,0,0,0,.12,
+   std::chrono::steady_clock::time_point::max(),&scan);
+ ASSERT_TRUE(m.complete);ASSERT_EQ(1u,m.replaced);
+ for(int x:{3,5,7,9}){
+   EXPECT_EQ(90,m.cells[15*12+x]);
+   for(int y=16;y<20;++y)EXPECT_EQ(0,m.cells[y*12+x]);
+ }
+}

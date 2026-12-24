@@ -54,6 +54,7 @@ int main(int argc,char **argv)
     if(!history.empty())entries=restoredStairs(history);
     const auto mask=transitionFootprint(*tree,entries,data.width,data.height,
       data.resolution,data.origin_x,data.origin_y,z,config.max_step_height,Clock::time_point::max(),&scan,&entries);
+    std::cout<<"ambiguous="<<mask.ambiguous<<" endpoints="<<mask.endpoints<<"\n";
     std::cout<<"previous_hits="<<mask.previous_hits<<" hits="<<mask.hits<<" replaced="<<mask.replaced
       <<" index_ms="<<mask.index_ms<<" anchor_ms="<<mask.anchor_ms<<" low="<<std::count(mask.cells.begin(),mask.cells.end(),90)<<"\n";
     if(scan.timed_out || !mask.complete)return 6;

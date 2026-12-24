@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <queue>
+#include <map>
+#include <tuple>
 #include <sstream>
 #include <iomanip>
 namespace go2_multifloor_exploration {
@@ -78,7 +80,58 @@ inline std::string stairRaster(const Grid & mask)
  return out.str();
 }
 
+// Rectangular assignment. Dummy columns cost more than all real edges
+// together, so we maximize cardinality before minimizing pose residuals.
+inline std::vector<int> associateTreads(const std::vector<StairCandidate>& old,
+ const std::vector<StairCandidate>& fresh,size_t& ambiguous) {
+ const int n=fresh.size(),m=old.size()+n;
+ std::vector<std::vector<double>> cost(n,std::vector<double>(m,4.*(n+1)));
+ std::vector<int> degree(old.size());
+ for(int i=0;i<n;++i){
+   int count=0;
+   for(size_t j=0;j<old.size();++j){
+     const auto &a=fresh[i].first_tread,&b=old[j].first_tread;
+     double d=std::hypot(a.x-b.x,a.y-b.y),h=std::abs(a.z-b.z);
+     double yaw=std::abs(std::remainder(a.yaw-b.yaw,2*M_PI));
+     if(d<.65 && h<.15 && yaw<.35){
+       cost[i][j]=d/.65+h/.15+yaw/.35;
+       ++count;++degree[j];
+     }else cost[i][j]=1e12;
+   }
+   ambiguous+=count>1;
+ }
+ for(int count:degree)ambiguous+=count>1;
+ std::vector<int> owner(m+1),prev(m+1),assignment(n,-1);
+ std::vector<double> u(n+1),v(m+1);
+ for(int row=1;row<=n;++row){
+   owner[0]=row;
+   int j=0;
+   std::vector<double> slack(m+1,1e15);
+   std::vector<bool> seen(m+1);
+   do{
+     seen[j]=true;
+     int i=owner[j],next=0;
+     for(int k=1;k<=m;++k)if(!seen[k]){
+       double d=cost[i-1][k-1]-u[i]-v[k];
+       if(d<slack[k]){slack[k]=d;prev[k]=j;}
+       if(slack[k]<slack[next])next=k;
+     }
+     const double delta=slack[next];
+     for(int k=0;k<=m;++k){
+       if(seen[k]){u[owner[k]]+=delta;v[k]-=delta;}
+       else slack[k]-=delta;
+     }
+     j=next;
+   }while(owner[j]);
+   do{int k=prev[j];owner[j]=owner[k];j=k;}while(j);
+ }
+ for(size_t j=1;j<=old.size();++j)if(owner[j])assignment[owner[j]-1]=int(j)-1;
+ return assignment;
+}
+
 struct TransitionFootprint {
+ size_t ambiguous{};
+ std::string endpoints;
  std::vector<int8_t> cells;
  bool complete{false};
  size_t marked{0},hits{},previous_hits{},replaced{};
@@ -182,6 +235,7 @@ inline TransitionFootprint transitionFootprint(
  // detectStairs already verifies lateral width, direction and walkability.
  // Recheck direct support and usable tops against this very same tree.
  const StairOptions limits;
+ std::vector<StairCandidate> fresh;
  if(scan && !scan->timed_out)for(const auto & c:scan->candidates){
    if(expired())return result;
    if(c.chain.size()<size_t(limits.minimum_steps) || hits(c)!=c.chain.size())continue;
@@ -200,17 +254,87 @@ inline TransitionFootprint transitionFootprint(
          p.z-q.z>=limits.minimum_rise-1e-6 && p.z-q.z<=limits.maximum_rise+1e-6;
      }
    }
-   if(!valid)continue;
-   auto match=std::find_if(stairs.begin(),stairs.end(),[&](const auto & old){
-     const auto & a=old.first_tread;const auto & b=c.first_tread;
-     return std::hypot(a.x-b.x,a.y-b.y)<.65 && std::abs(a.z-b.z)<.15 &&
-       std::abs(std::remainder(a.yaw-b.yaw,2*M_PI))<.35;
-   });
-   if(match==stairs.end()){if(stairs.size()<128)stairs.push_back(c);continue;}
-   const auto old=hits(*match);
-   if(old<match->chain.size() || c.chain.size()>old){*match=c;++result.replaced;}
+   if(valid)fresh.push_back(c);
+ }
+ auto order=[](const StairCandidate& c){
+   const auto &p=c.first_tread;
+   return std::make_tuple(p.x,p.y,p.z,p.yaw,c.chain.size(),c.target.x,c.target.y,c.target.z);
+ };
+ std::stable_sort(fresh.begin(),fresh.end(),[&](auto&a,auto&b){return order(a)<order(b);});
+ const auto matches=associateTreads(stairs,fresh,result.ambiguous);
+ for(size_t i=0;i<fresh.size();++i){
+   const auto &c=fresh[i];
+   if(matches[i]<0){
+     // A competing observation for an already assigned track is not a new stair.
+     mergeStairEntries(stairs,{c});
+     continue;
+   }
+   auto &old=stairs[matches[i]];
+   const auto count=hits(old);
+   if(count<old.chain.size() || c.chain.size()>count){old=c;++result.replaced;}
  }
  for(const auto & c:stairs)result.hits+=hits(c);
+ // Measure connected native top strips. Never interpolate between separate
+ // strips: a missing support or unobserved air ends that ray.
+ std::ostringstream bounds;
+ std::map<std::tuple<int,int,int>,bool> columnClear;
+ std::vector<bool> observedStrip(stairs.size(),false);
+ std::vector<std::vector<double>> lateral(tops.size());
+ for(size_t k=0;k<stairs.size();++k){
+   const auto& chain=stairs[k].chain;
+   if(chain.size()<size_t(limits.minimum_steps) ||
+      chain.back().z-chain.front().z<limits.minimum_chain_rise-r)continue;
+   for(size_t j=0;j<chain.size();++j){
+     if(expired())return result;
+     const auto &p=chain[j];
+     double c=std::cos(p.yaw),sn=std::sin(p.yaw);
+     auto spanTo=[&](size_t m){
+       return std::min(limits.maximum_run,.5*std::hypot(chain[m].x-p.x,chain[m].y-p.y));
+     };
+     auto sample=[&](double u,double v){
+       double x=p.x+c*u-sn*v,y=p.y+sn*u+c*v;
+       int ix=std::floor((x-ox)/resolution),iy=std::floor((y-oy)/resolution);
+       if(ix<0 || iy<0 || ix>=width || iy>=height)return -1;
+       int cell=iy*width+ix;
+       if(std::none_of(tops[cell].begin(),tops[cell].end(),[&](auto &a){
+         return std::abs(a.z-p.z)<=.5*r+1e-6;
+       }))return -1;
+       octomap::OcTreeKey key;
+       if(!tree.coordToKeyChecked(x,y,p.z-.5*r,key))return -1;
+       auto [entry,missing]=columnClear.try_emplace(std::make_tuple(key[0],key[1],key[2]),false);
+       if(missing){
+         auto support=tree.search(key);
+         entry->second=support && tree.isNodeOccupied(support);
+         for(double dz=r*.5;entry->second && dz<.20;dz+=r){
+           auto air=tree.search(x,y,p.z+dz);
+           entry->second=air && !tree.isNodeOccupied(air);
+         }
+       }
+       if(!entry->second)return -1;
+       return cell;
+     };
+     double left=0,right=0;
+     bool direct=false;
+     for(int forward:{1,-1}){
+       const double length=forward>0?(j+1<chain.size()?spanTo(j+1):resolution):(j?spanTo(j-1):resolution);
+       for(double u=0;u<=length+1e-8;u+=r*.5){
+         if(sample(forward*u,0)<0)break;
+         if(forward<0 && u==0)continue;
+         direct=true;observedStrip[k]=true;
+         for(int sign:{1,-1})for(double v=0;;v+=r*.5){
+           int cell=sample(forward*u,sign*v);
+           if(cell<0)break;
+           auto &heights=lateral[cell];
+           if(std::find(heights.begin(),heights.end(),p.z)==heights.end())heights.push_back(p.z);
+           left=std::max(left,sign*v);right=std::min(right,sign*v);
+         }
+       }
+     }
+     bounds<<k<<'.'<<j<<" z="<<p.z<<" observed="<<direct<<" L="<<p.x-sn*left<<','<<p.y+c*left
+       <<" R="<<p.x-sn*right<<','<<p.y+c*right<<"; ";
+   }
+ }
+ result.endpoints=bounds.str();
  result.anchor_ms=std::chrono::duration<double,std::milli>(Timer::now()-indexed).count();
  if(resolved)*resolved=stairs;
  struct Node {int cell;double z;int group;};
@@ -229,10 +353,15 @@ inline TransitionFootprint transitionFootprint(
  // Only an actual chain may seed the flood. Constrain the initial flight
  // to its measured axis; a lateral wall or ceiling is not a landing.
  auto inFlight=[&](int i,double z) {
+  for(double h:lateral[i])if(std::abs(z-h)<=max_step+1e-6)return true;
   for(const auto & s:stairs)if(!s.chain.empty()) {
    const auto & p=s.chain.front();
    const double dx=ox+(i%width+.5)*resolution-p.x,dy=oy+(i/width+.5)*resolution-p.y;
    const double c=std::cos(p.yaw),sn=std::sin(p.yaw);
+   // Only use the axis envelope for continuation beyond the measured run.
+   const auto &last=s.chain.back();
+   if(observedStrip[&s-stairs.data()] &&
+      c*dx+sn*dy<=c*(last.x-p.x)+sn*(last.y-p.y)+resolution*.5)continue;
    if(c*dx+sn*dy>=-StairOptions{}.maximum_run && z>=p.z-r &&
       std::abs(c*dy-sn*dx)<=std::max(s.region.half_width,StairOptions{}.minimum_width)+resolution)
     return true;
@@ -264,7 +393,10 @@ inline TransitionFootprint transitionFootprint(
    visit(ny*width+nx,z,max_step,group,true);
    // A single missing return may interrupt the measured rim. The two
    // real endpoints must still be within ONE step of each other.
-   if((dx==0 || dy==0) && 2*resolution<=StairOptions{}.maximum_run && tops[ny*width+nx].empty() &&
+   const bool along=std::any_of(stairs.begin(),stairs.end(),[&](const auto &s){
+     return !s.chain.empty() && std::abs(dx*std::cos(s.chain.front().yaw)+dy*std::sin(s.chain.front().yaw))>.707;
+   });
+   if(along && (dx==0 || dy==0) && 2*resolution<=StairOptions{}.maximum_run && tops[ny*width+nx].empty() &&
       nx+dx>=0 && ny+dy>=0 && nx+dx<width && ny+dy<height && inFlight((ny+dy)*width+nx+dx,z))
      visit((ny+dy)*width+nx+dx,z,max_step,group,true);
   }
@@ -390,7 +522,11 @@ inline TransitionFootprint transitionFootprint(
     // 90 denotes a measured low tread in the cross section, never a
     // projected upper flight or an interpolated shadow. Insist on a
     // confirmed rising chain with a return at this elevation and run.
+    for(double z:lateral[i])for(const auto& l:tops[i])
+      if(l.group>=0 && std::abs(l.z-z)<=.5*r+1e-6 &&
+         l.z>floor+max_step && l.z<floor+3*max_step)mark=90;
     for(const auto & stair:stairs) {
+      if(observedStrip[&stair-stairs.data()])continue;
       if(stair.chain.size()<size_t(opt.minimum_steps) ||
          stair.chain.back().z-stair.chain.front().z<opt.minimum_chain_rise-r)continue;
       for(const auto & p:stair.chain) {
@@ -398,7 +534,7 @@ inline TransitionFootprint transitionFootprint(
         const double c=std::cos(p.yaw),sn=std::sin(p.yaw);
         if(std::abs(c*dx+sn*dy)>opt.maximum_run ||
            std::abs(c*dy-sn*dx)>std::max(stair.region.half_width,opt.minimum_width)+resolution)continue;
-        for(const auto & l:tops[i])if(l.group>=0 && std::abs(l.z-p.z)<r*.6 &&
+        for(const auto & l:tops[i])if(l.group>=0 && std::abs(l.z-p.z)<=r*.5+1e-6 &&
           l.z>floor+max_step && l.z<floor+3*max_step)mark=90;
       }
     }
