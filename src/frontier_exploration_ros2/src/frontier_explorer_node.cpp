@@ -706,6 +706,12 @@ FrontierExplorerNode::FrontierExplorerNode(const rclcpp::NodeOptions & options)
       }
       if (managed_floor_sessions_) {
         restoreFloorTerminations(*pair);
+        const auto logger=get_logger();
+        for(auto & [id,misses]:missed_stations_){
+          if(misses.views.empty())continue;
+          std::set<int> ignored;
+          misses.refresh(*pair,floorIngressModel(surface_goal_config_),ignored,&logger);
+        }
         occupancyGridCallback(pair->floor);
       }
     });

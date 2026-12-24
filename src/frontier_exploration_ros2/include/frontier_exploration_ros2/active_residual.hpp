@@ -1,3 +1,4 @@
+#include <rclcpp/rclcpp.hpp>
 #pragma once
 #include "frontier_exploration_ros2/residual_region_audit.hpp"
 #include "frontier_exploration_ros2/region_observation_task.hpp"
@@ -145,10 +146,22 @@ struct ReviewMisses {
  struct Sight {
    octomap::point3d origin;
    std::vector<int> targets;
-   uint64_t evidence{};
+   uint64_t evidence{},generation{},previous{};
+   int64_t stamp{},since{};
+   unsigned streak{};
+   VisibilitySensor sensor;
+   using Samples=std::map<std::array<int,3>,int>;
+   Samples baseline;
+   bool update(uint64_t gen,int64_t ns,bool changed,bool clear){
+     if(gen<=generation || ns<=stamp)return false;
+     generation=gen;stamp=ns;
+     if(!changed || !clear){streak=0;return false;}
+     if(!streak++)since=ns;
+     return streak>=3 && ns-since>=1000000000LL;
+   }
    // Only the actual beams up to first obstruction matter. Other observed
    // entrances, log odds and octree subdivision never invalidate a miss.
-   uint64_t digest(const PairedFloorMap & pair,const FloorIngressModel & body) const {
+   uint64_t digest(const PairedFloorMap & pair,const FloorIngressModel & body,Samples * samples=nullptr) const {
      uint64_t h=floorSchemaDigest(*pair.floor);
      const OccupancyGrid2d grid(pair.floor);
      mapHashDouble(h,pair.tree->getResolution());
@@ -157,6 +170,7 @@ struct ReviewMisses {
        if(cell<0 || size_t(cell)>=pair.floor->data.size())return 0;
        const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
        mapHashMix(h,cell);mapHashMix(h,uint8_t(pair.floor->data[cell]));
+       if(samples)(*samples)[{-1,cell,0}]=pair.floor->data[cell];
        for(double f:{0.,.5,1.}){
          const double z=grid.map().info.origin.position.z+body.bottom+f*(body.height-body.bottom);
          const octomap::point3d end(x,y,z);
@@ -164,6 +178,7 @@ struct ReviewMisses {
          auto sample=[&](const auto & key){
            const auto * n=pair.tree->search(key);
            const bool hit=n && pair.tree->isNodeOccupied(n);
+           if(samples)(*samples)[{key[0],key[1],key[2]}]=hit?2:n?1:0;
            mapHashMix(h,hit?2:n?1:0);return hit;
          };
          if(!std::any_of(ray.begin(),ray.end(),sample))sample(pair.tree->coordToKey(end));
@@ -173,13 +188,9 @@ struct ReviewMisses {
    }
  };
  std::map<int,Sight> views;
- void refresh(const PairedFloorMap & pair,const FloorIngressModel & body,std::set<int> & excluded){
-   for(auto it=views.begin();it!=views.end();){
-     if(!it->second.evidence || it->second.digest(pair,body)!=it->second.evidence)
-       it=views.erase(it);
-     else {excluded.insert(it->first);++it;}
-   }
- }
+ void refresh(const PairedFloorMap & pair,const FloorIngressModel & body,std::set<int> & excluded,
+              const rclcpp::Logger * logger=nullptr);
+
 };
 struct ResidualCommitment {
  static constexpr unsigned max_prefixes=16;

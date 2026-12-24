@@ -6,6 +6,27 @@
 #include <tf2/LinearMath/Transform.h>
 namespace frontier_exploration_ros2 {
 namespace {
+void traceReviewBeams(const rclcpp::Logger & logger,const char * phase,int station,int cell,
+ const ResidualPose & pose,const VisibilitySensor & sensor,const PairedFloorMap & pair,
+ const octomap::OcTree & live,uint64_t sequence,const go2_surface_3d_planner::SurfaceSearchConfig & cfg){
+ const OccupancyGrid2d grid(pair.floor);
+ const auto [x,y]=grid.mapToWorld(cell%grid.getSizeX(),cell/grid.getSizeX());
+ const auto origin=residualSensorOrigin(pose,sensor);
+ auto describe=[&](const auto & tree,double z){
+   auto ray=traceObservationRay(tree,pose,{float(x),float(y),float(z)},sensor);
+   std::ostringstream out;
+   if(ray.first_occupied)out<<"O"<<tree.keyToCoord(*ray.first_occupied);
+   else if(ray.first_unknown)out<<"U"<<tree.keyToCoord(*ray.first_unknown);
+   else out<<(ray.opportunity==RayOpportunity::OutsideFov?"outside_fov":"free");
+   return out.str();
+ };
+ for(double f:{0.,.5,1.}){
+   const double z=pair.floor->info.origin.position.z+cfg.body_bottom+f*(cfg.body_height-cfg.body_bottom);
+   RCLCPP_INFO(logger,"ReviewBeam phase=%s station=%d entrance=%d origin=(%.5f,%.5f,%.5f) end=(%.5f,%.5f,%.5f) pair=%lu:%s live=%lu:%s",
+     phase,station,cell,origin.x(),origin.y(),origin.z(),x,y,z,pair.version.octomap_generation,
+     describe(*pair.tree,z).c_str(),sequence,describe(live,z).c_str());
+ }
+}
 template<class Cells> std::string reviewCells(const Cells & cells) {
  std::string out;
  for(int i:cells){if(!out.empty())out+=",";out+=std::to_string(i);}
@@ -475,11 +496,11 @@ void FrontierExplorerNode::dispatchResidualPath() {
  std::shared_ptr<const PairedFloorMap> pair;std::shared_ptr<const octomap::OcTree> live;
  nav_msgs::msg::OccupancyGrid::ConstSharedPtr hint;
  double live_time;
- uint64_t live_digest;
+ uint64_t live_digest,beam_sequence;
  {
   std::lock_guard<std::mutex> lock(surface_map_mutex_);
   pair=paired_floor_map_;live=surface_map_;hint=surface_hint_map_;
-  live_time=surface_map_time_s_;live_digest=surface_map_source_digest_;
+  live_time=surface_map_time_s_;live_digest=surface_map_source_digest_;beam_sequence=surface_map_sequence_;
  }
  if(!pair || !hint || !live || floorDigest(*hint)!=pair->version.floor_digest) {
   state="paired_map_pending";return;
@@ -623,6 +644,9 @@ void FrontierExplorerNode::dispatchResidualPath() {
  };
  std::vector<SurfacePathMap> maps;
  try {
+  if(residual_option_->ingress_review && !residual_option_->prefix)
+    for(int cell:residual_option_->visible_cells)if(cell>=0 && size_t(cell)<pair->floor->data.size())
+      traceReviewBeams(get_logger(),"dispatch",residual_option_->cell,cell,terminal,sensor,*pair,*live,beam_sequence,config);
   for(const auto * tree:{pair->tree.get(),live.get()}) {
    auto current=config;
    const ResidualPose body{actual->position.x,actual->position.y,actual->position.z,residualYaw(actual->orientation)};
@@ -933,6 +957,8 @@ void FrontierExplorerNode::serviceActiveResidual() {
         const ResidualPose origin{t.x,t.y,t.z,0.};
         const OccupancyGrid2d grid(pair->floor);
         std::optional<octomap::point3d> hit;
+        for(int cell:r.entrances)if(!r.observed.count(cell))
+          traceReviewBeams(get_logger(),"arrival",residual_option_->cell,cell,origin,sensor,*pair,*live,live_sequence,surface_goal_config_);
         std::vector<int> predicted;
         for(int cell:r.entrances)if(!r.observed.count(cell) &&
           ingressReviewRay(*pair->tree,origin,grid,cell,sensor,surface_goal_config_,&hit) &&
@@ -947,9 +973,11 @@ void FrontierExplorerNode::serviceActiveResidual() {
         if(stop){
           auto & misses=missed_stations_[review->first];
           auto & sight=misses.views[residual_option_->cell];
+          sight={};sight.sensor=sensor;
+          sight.generation=pair->version.octomap_generation;sight.stamp=pair->source_stamp_ns;
           sight.origin=octomap::point3d(t.x,t.y,t.z);
           sight.targets=residual_option_->visible_cells;
-          sight.evidence=sight.digest(*pair,floorIngressModel(surface_goal_config_));
+          sight.previous=sight.evidence=sight.digest(*pair,floorIngressModel(surface_goal_config_),&sight.baseline);
           RCLCPP_INFO(get_logger(),"StationMiss id=%d cell=%d evidence=%lu reason=%s elapsed=%.3f",
             review->first,residual_option_->cell,sight.evidence,stop,now-residual_arrived_at_);
           finishResidualAttempt(SpatialOutcome::ObservedNoGain,stop);return;

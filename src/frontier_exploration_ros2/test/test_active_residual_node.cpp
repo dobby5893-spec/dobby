@@ -355,7 +355,7 @@ struct ActiveResidualNodeTestAccess {
    missed.refresh(copy,model,vetoed);EXPECT_TRUE(vetoed.count(9));
    auto * node=local->search(sight.origin);
    local->setNodeValue(sight.origin,node && local->isNodeOccupied(node)?-2.f:2.f);
-   vetoed.clear();missed.refresh(copy,model,vetoed);EXPECT_TRUE(vetoed.empty());
+   vetoed.clear();missed.refresh(copy,model,vetoed);EXPECT_TRUE(vetoed.count(9));
    n.active_residual_epoch_=n.residual_context_;
    n.paired_floor_map_=current;
    n.active_layout_.projection_complete=n.active_layout_.complete=true;
@@ -698,6 +698,40 @@ TEST(StationRetry, DualStopRequiresMatchedHealthyIndependentSamples) {
    EXPECT_FALSE(tick(2.2,.03));EXPECT_FALSE(tick(2.2,.03));
    EXPECT_EQ(tick(2.5,.03),missing==-1);
  }
+}
+TEST(StationRetry, OcTreeFlipRequiresSustainedVisibleBeam) {
+ auto tree=std::make_shared<octomap::OcTree>(.05);
+ auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>();
+ floor->info.width=14;floor->info.height=3;floor->info.resolution=.1;
+ floor->info.origin.orientation.w=1.;floor->data.assign(42,0);
+ PairedFloorMap pair;pair.floor=floor;pair.tree=tree;
+ FloorIngressModel model{.21,.10,.15,.48,.12,.16};
+ for(int x=0;x<25;++x)for(int y=2;y<5;++y)for(int z=0;z<12;++z)
+   tree->setNodeValue(octomap::point3d(.025+.05*x,.025+.05*y,.025+.05*z),-2.f);
+ auto wall=[&](bool occupied){
+   for(int y=2;y<5;++y)for(int z=0;z<12;++z)
+     tree->setNodeValue(octomap::point3d(.525,.025+.05*y,.025+.05*z),occupied?2.f:-2.f);
+ };
+ wall(true);
+ ReviewMisses misses;auto & s=misses.views[1];
+ s.origin={.125f,.15f,.315f};s.targets={24};s.evidence=s.digest(pair,model);
+ auto excluded=[&](bool blocked){
+   wall(blocked);++pair.version.octomap_generation;pair.source_stamp_ns+=500000000;
+   std::set<int> cells;misses.refresh(pair,model,cells);return cells.count(1);
+ };
+ EXPECT_TRUE(excluded(false));EXPECT_TRUE(excluded(true));
+ EXPECT_TRUE(excluded(false));EXPECT_TRUE(excluded(false));EXPECT_FALSE(excluded(false));
+}
+TEST(StationRetry, TransientClearMustNotEraseBlockedSight) {
+ ReviewMisses::Sight s;
+ EXPECT_FALSE(s.update(1,1000000000,true,true));
+ EXPECT_FALSE(s.update(1,2000000000,true,true));
+ EXPECT_FALSE(s.update(2,2100000000,false,false));
+ EXPECT_EQ(s.streak,0u);
+ EXPECT_FALSE(s.update(3,3000000000,true,false));
+ EXPECT_FALSE(s.update(4,3400000000,true,true));
+ EXPECT_FALSE(s.update(5,3900000000,true,true));
+ EXPECT_TRUE(s.update(6,4400000000,true,true));
 }
 TEST(StationRetry, NoAdmissionOnUnsafeStopOrExhaustion) {
  ResidualCommitment c;

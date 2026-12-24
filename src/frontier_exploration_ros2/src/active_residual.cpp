@@ -10,6 +10,45 @@ uint64_t voxelIdentity(const octomap::OcTreeKey & key) {
  return (uint64_t(key[0])<<32)|(uint64_t(key[1])<<16)|uint64_t(key[2]);
 }
 }
+void ReviewMisses::refresh(const PairedFloorMap & pair,const FloorIngressModel & body,
+ std::set<int> & excluded,const rclcpp::Logger * logger){
+ const OccupancyGrid2d grid(pair.floor);
+ SurfaceSearchConfig cfg;cfg.body_bottom=body.bottom;cfg.body_height=body.height;
+ for(auto it=views.begin();it!=views.end();){
+   auto & s=it->second;
+   const auto gen=pair.version.octomap_generation;
+   if(gen>s.generation && pair.source_stamp_ns>s.stamp){
+     const auto current=s.digest(pair,body);
+     const bool changed=current && current!=s.evidence;
+     bool clear=false;
+     if(changed){
+       const ResidualPose pose{s.origin.x(),s.origin.y(),s.origin.z(),0.};
+       for(int cell:s.targets)if(ingressReviewRay(*pair.tree,pose,grid,cell,s.sensor,cfg)){
+         clear=true;break;
+       }
+     }
+     if(logger && current!=s.previous){
+       Sight::Samples now;s.digest(pair,body,&now);
+       for(auto & [key,value]:s.baseline){
+         auto found=now.find(key);
+         if(found!=now.end() && found->second!=value){
+           RCLCPP_INFO(*logger,"MissChange cell=%d gen=%lu key=(%d,%d,%d) old=%d new=%d clear=%d",
+             it->first,gen,key[0],key[1],key[2],value,found->second,int(clear));break;
+         }
+       }
+       s.baseline=std::move(now);
+       RCLCPP_INFO(*logger,"MissDigest cell=%d gen=%lu baseline=%lu previous=%lu current=%lu clear=%d",
+         it->first,gen,s.evidence,s.previous,current,int(clear));
+     }
+     s.previous=current;
+     if(s.update(gen,pair.source_stamp_ns,changed,clear)){
+       if(logger)RCLCPP_INFO(*logger,"MissRelease cell=%d gen=%lu streak=%u",it->first,gen,s.streak);
+       it=views.erase(it);continue;
+     }
+   }
+   excluded.insert(it->first);++it;
+ }
+}
 octomap::point3d residualSensorOrigin(const ResidualPose & view,const VisibilitySensor & sensor)
 {
  const double cy=std::cos(view.yaw),sy=std::sin(view.yaw);
