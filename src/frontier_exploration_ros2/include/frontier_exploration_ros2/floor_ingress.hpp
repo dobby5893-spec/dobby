@@ -50,6 +50,8 @@ struct FloorIngress
   std::vector<uint8_t> behind_stairs;
   bool has_stair_section{false};
   bool border_isolated{false};
+  double demand_ms{};
+  size_t demand_cells{};
   std::vector<int> reachable_border;
   std::vector<uint8_t> stair_domain;
   bool withinStairDomain(int cell) const {
@@ -605,9 +607,41 @@ struct StairCoupling {
   }
   bool onTread(int id) const {return !tread.empty() && tread[id];}
 
+  // Only the target boundary of a masked unknown component can request
+  // extra boxes. This is a scheduling hint, never a new blocking predicate.
+  static std::vector<int> remoteEntrances(const nav_msgs::msg::OccupancyGrid& grid,
+    const nav_msgs::msg::OccupancyGrid& hint,const FloorIngress& coarse,
+    const std::vector<uint8_t>& local,const StairMotion& motion,
+    const ExplorationBoundaryPolygon& boundary,double margin) {
+    const int w=grid.info.width,n=grid.data.size();
+    const auto& o=grid.info.origin.position;
+    const double res=grid.info.resolution;
+    std::vector<uint8_t> seen(n);
+    std::vector<int> wave,edges;
+    auto offer=[&](int i){
+      if(seen[i])return;
+      seen[i]=1;
+      if(!boundary.empty() && !is_inside_exploration_boundary(
+        std::make_pair(o.x+(i%w+.5)*res,o.y+(i/w+.5)*res),boundary,margin))return;
+      if(grid.data[i]<0)wave.push_back(i);
+      else if(!local[i] && coarse.possible[i] && !motion.nearby[i].empty())edges.push_back(i);
+    };
+    for(int i=0;i<n;++i)if(hint.data[i]>=90 && grid.data[i]<0)offer(i);
+    for(size_t k=0;k<wave.size();++k){
+      const int i=wave[k];
+      for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+        int j=i+y*w+x;
+        if(j>=0 && j<n && std::abs(j%w-i%w)<=1)offer(j);
+      }
+    }
+    return edges;
+  }
+
   bool build(const IngressColumns & cache,const StairMotion & motion,
     const HeightDomains & domains,const FloorIngressModel & body,
-    const nav_msgs::msg::OccupancyGrid & hint,std::chrono::steady_clock::time_point deadline){
+    const nav_msgs::msg::OccupancyGrid & hint,std::chrono::steady_clock::time_point deadline,
+    FloorIngress* coarse=nullptr,const nav_msgs::msg::OccupancyGrid* grid=nullptr,
+    const ExplorationBoundaryPolygon& boundary={},double edge_margin=0.){
     width=hint.info.width;step=body.step;floor=hint.info.origin.position.z;
     const int n=int(domains.size()),height=n/width;
     cells.resize(n);
@@ -622,10 +656,26 @@ struct StairCoupling {
     for(int i=0;i<n;++i)if(hint.data[i]>=90)
       for(int y=std::max(0,i/width-pad);y<=std::min(height-1,i/width+pad);++y)
         for(int x=std::max(0,i%width-pad);x<=std::min(width-1,i%width+pad);++x)local[y*width+x]=1;
-    auto buildCells=[&](int lane,int lanes){
+    using Timer=std::chrono::steady_clock;
+    const auto requested=Timer::now();
+    if(grid && coarse){
+      const auto edges=remoteEntrances(*grid,hint,*coarse,local,motion,boundary,edge_margin);
+      for(int i:edges){
+        // Include the approach halo. Unknown cells remain optimistic.
+        for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+          int j=i+dy*width+dx;
+          if(j<0 || j>=n || std::abs(j%width-i%width)>1 || local[j] ||
+             grid->data[j]<0 || !coarse->possible[j])continue;
+          local[j]=2;
+          ++coarse->demand_cells;
+        }
+      }
+      coarse->demand_ms=std::chrono::duration<double,std::milli>(Timer::now()-requested).count();
+    }
+    auto buildCells=[&](int lane,int lanes,bool demand=false){
       for(int i=lane;i<n;i+=lanes){
         if(((i/lanes)%64)==0 && std::chrono::steady_clock::now()>=deadline)return false;
-        if(domains[i].empty())continue;
+        if(domains[i].empty() || (local[i]==2)!=demand)continue;
         std::vector<HeightInterval> surfaces;
         auto add=[&](double l,double h,int x,int y,int angle){
           if(l>h)return;
@@ -712,6 +762,11 @@ struct StairCoupling {
       auto c=std::async(parallel,buildCells,3,4);
       if(!buildCells(0,4) || !a.get() || !b.get() || !c.get())return false;
     }else if(!buildCells(0,1))return false;
+    if(coarse && coarse->demand_cells){
+      const auto refine=Timer::now();
+      if(!buildCells(0,1,true))return false;
+      coarse->demand_ms+=std::chrono::duration<double,std::milli>(Timer::now()-refine).count();
+    }
     size_t count=0;
     for(auto & parts:cells)count+=parts.size();
     vertices.reserve(count);
@@ -1253,7 +1308,8 @@ inline FloorIngress inspectFloorIngress(const PairedFloorMap & pair,
       std::shared_ptr<detail::StairCoupling> coupling;
       if(motion && stage>=detail::StairStage::Sweep && result.has_stair_section){
         coupling=std::make_shared<detail::StairCoupling>();
-        if(!coupling->build(cache,*motion,domains,body,*stair_hint,deadline))return {};
+        if(!coupling->build(cache,*motion,domains,body,*stair_hint,deadline,
+            &result,pair.floor.get(),boundary,margin))return {};
       }
       const auto * barriers=motion && stage>=detail::StairStage::Sweep?&motion->barriers:nullptr;
       if(result.has_stair_section && stage==detail::StairStage::Isolation && !boundary.empty()){

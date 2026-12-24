@@ -38,7 +38,7 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
        auth.nominal_possible!=g.nominal_possible)return 6;
   }
   std::ofstream times("times.csv");
-  times<<"masked_ms,plain_ms\n";
+  times<<"masked_ms,plain_ms,demand_ms,demand_cells\n";
   for(int rep=0;rep<5;++rep){
     const auto a=Clock::now();
     const auto check=inspectFloorIngress(pair,start,model,Clock::time_point::max(),&hint,nullptr,stage,boundary,.15);
@@ -47,7 +47,7 @@ inline int auditStairSnapshot(const PairedFloorMap & pair,std::pair<double,doubl
     const auto c=Clock::now();
     if(!plain.complete || !check.complete || check.behind_stairs!=g.behind_stairs)return 5;
     times<<std::chrono::duration<double,std::milli>(b-a).count()<<','
-         <<std::chrono::duration<double,std::milli>(c-b).count()<<std::endl;
+         <<std::chrono::duration<double,std::milli>(c-b).count()<<','<<check.demand_ms<<','<<check.demand_cells<<std::endl;
   }
   std::ofstream bits("bits.csv");
   bits<<"cell,possible,nominal,ordinary,behind,blocked,raised\n";

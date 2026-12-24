@@ -1397,3 +1397,39 @@ TEST(StairCoupling, SideEntryUsesOnlyMeasuredTreadHeight)
   }
 }
 }
+
+namespace frontier_exploration_ros2 {
+TEST(StairCoupling, RemotePortalUsesSameBoxesRegardlessOfMaskHalo)
+{
+ for(bool obstacle:{false,true})for(bool near:{false,true}){
+   ObservedEntrance f(0,false);
+   auto &map=*f.floor;
+   const int n=map.data.size(),w=f.width,row=16,gate=row*w+14;
+   map.info.resolution=.10;
+   map.data.assign(n,0);
+   auto hint=map;
+   for(int x=1;x<=12;++x)map.data[gate+x]=-1;
+   hint.data[gate+12]=100;
+   hint.data[gate+13]=90;
+   if(near)hint.data[gate-w]=100;
+   // Measured wall or an erased return beside a completely unknown room.
+   const double cx=1.45,cy=1.65;
+   f.tree->setNodeValue(octomap::point3d(cx-.025,cy-.025,.225),obstacle?3.f:-2.f);
+   detail::StairMotion motion(n);
+   if(obstacle){
+     motion.boxes.push_back({-cx+.025,-cy+.025,.025,-.28,.1});
+     motion.nearby[gate].push_back(0);
+   }
+   const auto deadline=Clock::time_point::max();
+   detail::IngressColumns cache(f.pair(),f.model,deadline);
+   detail::HeightDomains bands(n);
+   FloorIngress coarse;
+   coarse.possible.assign(n,0);
+   for(int j=-2;j<=12;++j){bands[gate+j]={{-.01,.01}};coarse.possible[gate+j]=1;}
+   detail::StairCoupling graph;
+   ASSERT_TRUE(graph.build(cache,motion,bands,f.model,hint,deadline,&coarse,&map));
+   if(obstacle && !near){EXPECT_GT(coarse.demand_cells,0u);}
+   EXPECT_EQ(bool(graph.flood(gate-2,false,[](int){return true;})[gate+1]),!obstacle);
+ }
+}
+}

@@ -402,9 +402,9 @@ inline FloorInventory buildFloorInventory(const PairedFloorMap & pair,
     RCLCPP_INFO(logger,"Stair projection gen=%lu targets=%d combined_bypass=%d transition_cells=%d map_border=%zu isolated=%d gaps_sample=%s",
       pair.version.octomap_generation,targets,open,count,ingress.reachable_border.size(),int(ingress.border_isolated),gaps.str().c_str());
   }
-  RCLCPP_INFO(logger,"IngressTiming gen=%lu core_ms=%.3f diagnostic_ms=%.3f source=coupled_cut",
+  RCLCPP_INFO(logger,"IngressTiming gen=%lu core_ms=%.3f diagnostic_ms=%.3f source=coupled_cut demand_ms=%.3f demand_cells=%zu",
     pair.version.octomap_generation,std::chrono::duration<double,std::milli>(core_end-begin).count(),
-    std::chrono::duration<double,std::milli>(Clock::now()-core_end).count());
+    std::chrono::duration<double,std::milli>(Clock::now()-core_end).count(),ingress.demand_ms,ingress.demand_cells);
   report("ingress",begin,5000.);
   FloorInventory result;
   result.origin=start;
