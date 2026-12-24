@@ -339,3 +339,38 @@ TEST(TransitionFootprint, EqualLengthSeamPathsDoNotDependOnQueueOrder)
   EXPECT_EQ(90,measuredSeam(false,true));
   EXPECT_EQ(0,measuredSeam(true,true));
 }
+
+namespace {
+int splitTread(int layers,bool isolated=false)
+{
+  octomap::OcTree tree(.05);
+  StairCandidate stair{};
+  for(int i=0;i<5;++i){
+    const double x=.125+.2*i,z=.15+.05*i;
+    stair.chain.push_back({x,.425,z,0.});
+    for(int y=0;y<16;++y){
+      if(isolated && i!=2 && y<8)continue;
+      const int count=i==2 && y==7?layers:1;
+      if(!count)continue;
+      for(int h=0;h<8;++h)
+        tree.updateNode(octomap::point3d(x,.025+.05*y,z-.025+h*.05),h<count);
+    }
+  }
+  tree.updateInnerOccupancy();
+  stair.first_tread=stair.chain.front();
+  auto m=transitionFootprint(tree,{stair},12,9,.1,0,0,0,.12,
+    std::chrono::steady_clock::time_point::max());
+  EXPECT_TRUE(m.complete);
+  return m.cells[12+5];
+}
+}
+TEST(TransitionFootprint, ReanchorBesideOneRaisedReturnUsesMeasuredFlanks)
+{
+  EXPECT_EQ(90,splitTread(2));
+}
+TEST(TransitionFootprint, WallGapAndDetachedShelfCannotSeedAnotherStrip)
+{
+  EXPECT_EQ(0,splitTread(5));
+  EXPECT_EQ(0,splitTread(0));
+  EXPECT_EQ(0,splitTread(2,true));
+}

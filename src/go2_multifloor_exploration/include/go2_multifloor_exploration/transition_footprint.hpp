@@ -1,5 +1,6 @@
 
 #pragma once
+#include <string_view>
 #include "go2_multifloor_exploration/stair_transition.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -345,6 +346,43 @@ inline TransitionFootprint transitionFootprint(
      std::queue<Offset> pending;
      std::set<Offset> seen;
      pending.emplace(0,0);
+     // A single raised return can split the native strip. Authenticate
+     // a separate seed beyond it only on a measured three-tread section.
+     // The raised column itself is never sampled as the lower surface.
+     if(direct && r<=max_step && j && j+1<chain.size() &&
+        chain[j-1].z<p.z && p.z<chain[j+1].z){
+       auto onFlight=[&](double x,double y,double height){
+         const char* why=nullptr;
+         if(sample(x,y,true,why,height)<0)return false;
+         for(size_t m:{j-1,j+1}){
+           const auto &q=chain[m];
+           const double run=c*(q.x-p.x)+sn*(q.y-p.y);
+           if(sample(x+c*run,y+sn*run,true,why,q.z)<0)return false;
+         }
+         return true;
+       };
+       for(int sign:{-1,1}){
+         // Use face neighbours along the dominant lateral axis, including
+         // oblique flights. The depth clip below still applies.
+         const bool lateralX=std::abs(sn)>std::abs(c);
+         const int dx=lateralX?(sn>0?-sign:sign):0;
+         const int dy=lateralX?0:(c>0?sign:-sign);
+         for(int d=1;d*r<=limit;d++){
+           const double x=centre.x()+dx*d*r,y=centre.y()+dy*d*r;
+           const char* why=nullptr;
+           if(sample(x,y,true,why,p.z)>=0)continue;
+           if(std::string_view(why)!="wall" || (d+1)*r>limit)break;
+           const double u=c*(x+dx*r-p.x)+sn*(y+dy*r-p.y);
+           if(u>=-back && u<=front &&
+              onFlight(x-dx*r,y-dy*r,p.z) && onFlight(x,y,p.z+r) &&
+              onFlight(x+dx*r,y+dy*r,p.z)){
+             pending.emplace(dx*(d+1),dy*(d+1));
+             bounds<<" flank_seed="<<x+dx*r<<','<<y+dy*r<<" ";
+           }
+           break;
+         }
+       }
+     }
      size_t connected=0;
      while(!pending.empty()){
        if(expired())return result;
