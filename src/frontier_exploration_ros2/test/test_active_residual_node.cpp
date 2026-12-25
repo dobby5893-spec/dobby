@@ -1061,3 +1061,19 @@ TEST_F(ActiveResidualNode, ProjectedBarrierCannotMaskUnattributedLocalObstacle)
  EXPECT_EQ(A::lastVisit(*n).terminal_reason,"dynamic_costmap_conflict");
 }
 }
+
+TEST(StationRetry, ParkingSamplesIndependentlyOfSlowMapTicks) {
+ using frontier_exploration_ros2::StationStopWindow;
+ StationStopWindow slow, parked, drifting;
+ const double dt=std::chrono::duration<double>(StationStopWindow::poll_period).count()*.45;
+ bool ready=false;
+ for(double stamp=.1;stamp<3.;stamp+=.9)
+   EXPECT_FALSE(slow.sample(stamp,0,0,0,0,true,true,true,true));
+ for(double stamp=.1;stamp<3.;stamp+=dt){
+   const bool ok=parked.sample(stamp,0,0,0,0,true,true,true,true);
+   if(stamp<.7)EXPECT_FALSE(ok);
+   ready|=ok;
+   EXPECT_FALSE(drifting.sample(stamp,.04*stamp,0,0,0,true,true,true,true));
+ }
+ EXPECT_TRUE(ready);
+}

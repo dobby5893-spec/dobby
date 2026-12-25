@@ -402,6 +402,13 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
      }
      station_stop_={};residual_phase_=ResidualPhase::Parking;
      residual_phase_started_=get_clock()->now().seconds();
+     // Map processing can be slower than the maximum gap between stop samples.
+     // Reuse the action watchdog only while parking, in the same callback group.
+     if(residual_nav_watchdog_)residual_nav_watchdog_->cancel();
+     residual_nav_watchdog_=create_wall_timer(StationStopWindow::poll_period,[this,dispatch]{
+       if(residual_phase_==ResidualPhase::Parking && residual_dispatch_==dispatch)
+         serviceActiveResidual();
+     });
      RCLCPP_INFO(get_logger(),"Station stop pending dual check dispatch=%d",dispatch);
      return;
    }

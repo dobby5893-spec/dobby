@@ -8,6 +8,7 @@ namespace frontier_exploration_ros2 {
 // A failed action is never evidence of stationarity. Require distinct
 // measured poses spanning the stop window, checked on both current maps.
 struct StationStopWindow {
+ static constexpr std::chrono::milliseconds poll_period{100};
  double since=-1,last=-1,x=0,y=0,z=0,yaw=0;
  bool sample(double stamp,double px,double py,double pz,double angle,
              bool matched,bool healthy,bool paired,bool live){
