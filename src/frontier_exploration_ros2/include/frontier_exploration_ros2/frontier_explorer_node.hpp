@@ -237,6 +237,13 @@ private:
   void resumeResidualPrefix(SpatialRegion & task);
   std::map<int,uint64_t> review_batches_;
   int review_start_cursor_{0};
+  // Retain only an ordering permutation during a yielded scan. No pose,
+  // visibility, reachability or collision result survives a map update.
+  struct ReviewOrder {
+    std::vector<int> frontier;
+    std::shared_ptr<const std::vector<int>> cells;
+  };
+  std::map<int,ReviewOrder> review_orders_;
   std::map<int,int> review_cursors_,review_remaining_;
   std::map<int,std::pair<uint64_t,std::pair<double,double>>> review_wait_;
   bool serviceIngressReview(const std::shared_ptr<const PairedFloorMap> & pair,

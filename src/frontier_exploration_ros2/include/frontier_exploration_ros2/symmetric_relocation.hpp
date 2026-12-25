@@ -34,7 +34,8 @@ inline std::optional<KnownBounds> knownBounds(const ObservationGrid & g) {
 // One connected, inflated component. Unknowns and obstacles use the same disk
 // as mappedObservationRoute; diagonal corners cannot be cut.
 inline std::vector<bool> mappedReachable(const ObservationGrid & g,RelocationPoint start,
- double radius,std::chrono::steady_clock::time_point deadline) {
+ double radius,std::chrono::steady_clock::time_point deadline,
+ std::vector<int> * hops=nullptr) {
  if(!knownBounds(g) || size_t(g.width)*g.height>200000 || radius<0)return {};
  int w=g.width,h=g.height;double c=std::cos(g.yaw),s=std::sin(g.yaw);
  int sx=std::floor((c*(start.first-g.x)+s*(start.second-g.y))/g.resolution);
@@ -56,6 +57,7 @@ inline std::vector<bool> mappedReachable(const ObservationGrid & g,RelocationPoi
  }
  // This is only candidate generation. Exact measured start and every dispatched
  // segment still require full oriented-body/support validation.
+ if(hops)hops->assign(w*h,0);
  free[sy*w+sx]=true;std::queue<int> q;q.push(sy*w+sx);seen[sy*w+sx]=true;
  while(!q.empty()) {
    int i=q.front();q.pop();
@@ -65,6 +67,7 @@ inline std::vector<bool> mappedReachable(const ObservationGrid & g,RelocationPoi
      int x=i%w+dx,y=i/w+dy;
      if(x<0 || x>=w || y<0 || y>=h || seen[y*w+x] || !free[y*w+x])continue;
      if(dx && dy && (!free[(i/w)*w+x] || !free[y*w+i%w]))continue;
+     if(hops)(*hops)[y*w+x]=(*hops)[i]+1;
      seen[y*w+x]=true;q.push(y*w+x);
    }
  }

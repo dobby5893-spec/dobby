@@ -412,6 +412,8 @@ struct SpatialPlan {
  } rejection;
  SpatialRegion region;AuditMapEvidence evidence;uint64_t epoch{0};
  bool continuing{false};
+ size_t ranked_stances{},gain_stances{};
+ double rank_ms{};
  double elapsed{0}, stance_ms{0.}, route_ms{0.};bool complete_input{true};
  std::optional<SpatialAttempt> selected;
  // Only the winning route crosses the worker boundary. Never cache it as proof.

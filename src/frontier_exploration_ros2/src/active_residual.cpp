@@ -1,6 +1,7 @@
 #include "frontier_exploration_ros2/active_residual.hpp"
 #include "frontier_exploration_ros2/exploration_boundary.hpp"
 #include "frontier_exploration_ros2/mapped_observation.hpp"
+#include "frontier_exploration_ros2/symmetric_relocation.hpp"
 namespace frontier_exploration_ros2 {
 using namespace go2_surface_3d_planner;
 namespace {
@@ -54,8 +55,22 @@ octomap::point3d residualSensorOrigin(const ResidualPose & view,const Visibility
  const double cy=std::cos(view.yaw),sy=std::sin(view.yaw);
  return {float(view.x+cy*sensor.x-sy*sensor.y),float(view.y+sy*sensor.x+cy*sensor.y),float(view.z+sensor.z)};
 }
-ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPose & view,
- const octomap::point3d & target,const VisibilitySensor & sensor)
+namespace {
+// A direct-mapped read cache scoped to a single immutable planning tree.
+// A collision only evicts a key. Unknown leaves are cached as unknown.
+struct RayLeaves {
+ struct Entry {uint64_t tag{};const octomap::OcTreeNode * node{};};
+ std::vector<Entry> entries;
+ const octomap::OcTreeNode * lookup(const octomap::OcTree & tree,const octomap::OcTreeKey & key) {
+   if(entries.empty())entries.resize(65536);
+   const uint64_t tag=1+voxelIdentity(key);
+   auto & hit=entries[(tag*11400714819323198485ULL)>>48];
+   if(hit.tag!=tag)hit={tag,tree.search(key)};
+   return hit.node;
+ }
+};
+ObservationRay traceRay(const octomap::OcTree & tree,const ResidualPose & view,
+ const octomap::point3d & target,const VisibilitySensor & sensor,RayLeaves * cache)
 {
  const double cy=std::cos(view.yaw),sy=std::sin(view.yaw);
  const auto origin=residualSensorOrigin(view,sensor);
@@ -73,7 +88,7 @@ ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPo
  octomap::OcTreeKey end;
  if(!tree.coordToKeyChecked(target,end) || !tree.computeRayKeys(origin,target,ray))return {};
  for(const auto & key:ray) {
-  const auto * node=tree.search(key);
+  const auto * node=cache?cache->lookup(tree,key):tree.search(key);
   if(!node)return {RayOpportunity::UnknownPrefix,key};
   if(tree.isNodeOccupied(node))return {RayOpportunity::Blocked,{},key};
  }
@@ -82,16 +97,16 @@ ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPo
  if(tree.isNodeOccupied(node))return {RayOpportunity::Blocked,{},end};
  return {RayOpportunity::Unresolved,{}};
 }
-bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,const OccupancyGrid2d & grid,
+bool visibleEntrance(const octomap::OcTree & tree,const ResidualPose & view,const OccupancyGrid2d & grid,
  int cell,const VisibilitySensor & sensor,const SurfaceSearchConfig & body,
- std::optional<octomap::point3d> * blocker)
+ std::optional<octomap::point3d> * blocker,RayLeaves * cache)
 {
  const int width=grid.getSizeX();
  const auto [x,y]=grid.mapToWorld(cell%width,cell/width);
  const double floor=grid.map().info.origin.position.z;
  for(double fraction:{0.,.5,1.}) {
   const double z=floor+body.body_bottom+fraction*(body.body_height-body.body_bottom);
-  const auto ray=traceObservationRay(tree,view,{float(x),float(y),float(z)},sensor);
+  const auto ray=traceRay(tree,view,{float(x),float(y),float(z)},sensor,cache);
   if(ray.opportunity==RayOpportunity::Unresolved)return true;
   const auto key=ray.first_occupied?ray.first_occupied:ray.first_unknown;
   if(!key)continue;
@@ -102,6 +117,18 @@ bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,con
   if(grid.worldToMapNoThrow(point.x(),point.y(),mx,my) && my*width+mx==cell)return true;
  }
  return false;
+}
+}
+ObservationRay traceObservationRay(const octomap::OcTree & tree,const ResidualPose & view,
+ const octomap::point3d & target,const VisibilitySensor & sensor)
+{
+ return traceRay(tree,view,target,sensor,nullptr);
+}
+bool ingressReviewRay(const octomap::OcTree & tree,const ResidualPose & view,const OccupancyGrid2d & grid,
+ int cell,const VisibilitySensor & sensor,const SurfaceSearchConfig & body,
+ std::optional<octomap::point3d> * blocker)
+{
+ return visibleEntrance(tree,view,grid,cell,sensor,body,blocker,nullptr);
 }
 bool hasObservationRay(const octomap::OcTree & tree,const ResidualPose & pose,std::pair<double,double> position,
  double floor,const VisibilitySensor & sensor)
@@ -426,6 +453,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
    const ResidualPose origin{body.x,body.y,body.z-config.support_reference_height,body.yaw};
    out.search.start_gap=SurfaceGraph(tree,config).bodyClearanceAt(origin);
    unsigned tested=0;
+   RayLeaves leaves;
    auto evaluate=[&](int cell,unsigned attempt) -> bool {
     out.stage="stance_filter";
     budgetCheck(deadline);
@@ -493,7 +521,7 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       budgetCheck(deadline);
       const auto [x,y]=grid.mapToWorld(i%width,i/width);
       if(option.ingress_review) {
-       if(ingressReviewRay(tree,*stance,grid,i,sensor,config))option.visible_cells.push_back(i);
+       if(visibleEntrance(tree,*stance,grid,i,sensor,config,nullptr,&leaves))option.visible_cells.push_back(i);
        continue;
       }
       bool target_visible=false;
@@ -686,8 +714,60 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      for(auto & sector:sectors){std::sort(sector.begin(),sector.end());longest=std::max(longest,sector.size());}
      auto order=std::make_shared<std::vector<int>>();
      for(size_t i=0;i<longest;++i)for(const auto & sector:sectors)if(i<sector.size())order->push_back(sector[i].second);
+     // One inflated component per immutable input. A 2-D disconnection
+     // only defers a cell: the spatial fallback can cross projections.
+     if(out.region.ingress_review && !order->empty()) {
+       const auto & info=pair.floor->info;
+       const auto & p=info.origin.position;const auto & q=info.origin.orientation;
+       ObservationGrid guide{int(info.width),int(info.height),info.resolution,p.x,p.y,
+         std::atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z)),pair.floor->data};
+       for(size_t i=0;i<std::min(terminated.size(),guide.cells.size());++i)
+         if(terminated[i])guide.cells[i]=100;
+       out.stage="review_rank";
+       const auto ranking_started=Clock::now();
+       const auto rank_limit=begin+(deadline-begin)/3;
+       std::vector<int> hops;
+       const auto connected=mappedReachable(guide,{origin.x,origin.y},config.collision_radius+
+         std::max(.01,config.narrow_clearance_margin),deadline,&hops);
+       std::vector<double> scores(guide.cells.size());
+       auto exact=config;exact.snap_radius=0;
+       auto spatial=exact;spatial.infer_flat_support=false;spatial.require_known_clearance=true;
+       SurfaceGraph ordinary(tree,exact),projected(tree,spatial);
+       for(int cell:*order) {
+         if(Clock::now()>=rank_limit)break;
+         if(connected.empty() || !connected[cell] || out.region.station_vetoes.count(cell))continue;
+         auto [x,y]=grid.mapToWorld(cell%width,cell/width);
+         const double travel=std::hypot(x-origin.x,y-origin.y);
+         if(travel<=.35)continue;
+         double best=INFINITY,yaw=0;
+         for(int target:frontier) {
+           const auto [tx,ty]=grid.mapToWorld(target%width,target/width);
+           const double d=std::hypot(tx-x,ty-y);
+           if(d<best){best=d;yaw=std::atan2(ty-y,tx-x);}
+         }
+         ResidualPose center{x,y,floor_z,yaw};
+         auto & graph=knownFreeBodyFootprint(grid,center,config,boundary)?ordinary:projected;
+         auto stance=graph.snapToSurface(center);
+         if(!stance)continue;
+         int gain=0;
+         for(int target:frontier) {
+           budgetCheck(deadline);
+           if(visibleEntrance(tree,*stance,grid,target,sensor,config,nullptr,&leaves))++gain;
+         }
+         // This hint can never certify a pose. Re-evaluate all exact
+         // constraints below and keep all offset/yaw fallbacks in the tail.
+         scores[cell]=gain/(1.+.25*std::max(travel,hops[cell]*guide.resolution));
+         ++out.ranked_stances;
+         if(gain)++out.gain_stances;
+       }
+       std::stable_sort(order->begin(),order->end(),[&](int a,int b){return scores[a]>scores[b];});
+       out.rank_ms=std::chrono::duration<double,std::milli>(Clock::now()-ranking_started).count();
+     }
      out.region.order=std::move(order);
     }
+    // On alternate search, defer the immediate neighbourhood of a timed
+    // out endpoint behind other positive candidates. Do not blacklist it.
+    std::vector<int> diversified;
     const auto & order=*out.region.order;
     const int count=static_cast<int>(order.size());
     if(out.region.scan_remaining<0 || out.region.scan_remaining>count)out.region.scan_remaining=count;
@@ -696,8 +776,12 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
      // Yield after expensive route checks. Amortize cheap rejections without delaying a
      // selected goal. Review jobs retain their explicit sample budget.
      if(!alternate && tested && (Clock::now()>=slice || out.route_ms>0.) && !out.selected)break;
+     // The positive prefix was sorted by gain and approach cost. Do not
+     // spend further route budgets after proving a dispatchable option.
+     if(out.selected && out.gain_stances)break;
      if((alternate && (out.selected || tested>=batch*8)) || (tested>=batch && out.selected))break;
-     budgetCheck(deadline);const int cell=order[out.region.cursor%count];
+     budgetCheck(deadline);
+     const int cell=(diversified.empty()?order:diversified)[out.region.cursor%count];
      out.region.cursor=(out.region.cursor+1)%count;--out.region.scan_remaining;
      auto xy=grid.mapToWorld(cell%width,cell/width);
      if(std::hypot(xy.first-body.x,xy.second-body.y)<=.35)continue;
@@ -710,8 +794,19 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       continue;
      }
      ++tested;
+     const auto timeouts=out.deadlines.size();
      try{evaluate(cell,1);}catch(const SurfaceSearchTimeout &){timeout(cell,begin,0,0);SpatialAttempt a;a.cell=cell;a.retries=1;a.outcome=SpatialOutcome::Timeout;out.region.attempts[cell]=a;}
+     if(alternate && out.deadlines.size()>timeouts && out.region.scan_remaining &&
+        size_t(out.region.cursor)<out.gain_stances) {
+       if(diversified.empty())diversified=order;
+       std::stable_partition(diversified.begin()+out.region.cursor,
+         diversified.begin()+out.gain_stances,[&](int candidate) {
+           const auto point=grid.mapToWorld(candidate%width,candidate/width);
+           return std::hypot(point.first-xy.first,point.second-xy.second)>config.collision_radius;
+         });
+     }
     }
+    if(!diversified.empty())out.region.order=std::make_shared<const std::vector<int>>(std::move(diversified));
     out.region.enumerated=out.region.scan_remaining==0;
     out.region.stance_exhausted=out.region.enumerated && !out.selected &&
       out.region.attempts.empty() && out.region.retry_visited_at==0;

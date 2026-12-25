@@ -39,7 +39,7 @@ void FrontierExplorerNode::restoreFloorTerminations(const PairedFloorMap & pair)
  const auto & task=pair.version.scope.task;
  const auto schema=floorSchemaDigest(*pair.floor);
  if(floor_termination_.matches(task,schema,pair.floor->data.size()))return;
- missed_stations_.clear();review_wait_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_inputs_={};review_cursor_inputs_.clear();releaseResidualCommitment("floor_changed");
+ missed_stations_.clear();review_wait_.clear();review_orders_.clear();review_cursors_.clear();review_remaining_.clear();review_batches_.clear();review_yield_=false;review_inputs_={};review_cursor_inputs_.clear();releaseResidualCommitment("floor_changed");
  ingress_review_requested_=false;
  floor_termination_.reset(task,schema,pair.floor->data.size());
  if(floor_termination_dir_.empty() || !terminationTaskId(task))return;
@@ -1551,6 +1551,10 @@ void FrontierExplorerNode::serviceActiveResidual() {
      saveIngressReviewProgress();
      return;
    }
+   if(result.rank_ms>0.)
+     RCLCPP_INFO(get_logger(),"Review ranking id=%d pool=%zu supported=%zu positive=%zu rank_ms=%.2f stance_ms=%.2f route_ms=%.2f",
+       review_worker,result.region.order?result.region.order->size():size_t(0),result.ranked_stances,
+       result.gain_stances,result.rank_ms,result.stance_ms,result.route_ms);
    if(result.region.order && !result.selected) {
      review_cursors_[review_worker]=result.region.cursor;
      // Each sample batch advances within the same finite lattice. Do
@@ -1560,6 +1564,7 @@ void FrontierExplorerNode::serviceActiveResidual() {
        RCLCPP_INFO(get_logger(),"Review yielded id=%d cursor=%d remaining=%d",review_worker,
          result.region.cursor,result.region.scan_remaining);
        --review->second.attempts;
+       review_orders_[review_worker]={result.region.frontier,result.region.order};
        review_remaining_[review_worker]=result.region.scan_remaining;
        saveIngressReviewProgress();
        return;
@@ -1835,6 +1840,11 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  const auto start=std::make_pair(pose.position.x,pose.position.y);
  auto selected=reviews.end();
  double distance=std::numeric_limits<double>::infinity();
+ // Preserve batch fairness and commitments. Discount small remaining workloads
+ // within a scheduling round, bounded so distant tasks cannot dominate.
+ auto cost=[](const ProvisionalIngress & review,double travel) {
+   return travel+.5*std::log1p(review.entrances.size()-review.observed.size());
+ };
  for(auto it=reviews.begin();it!=reviews.end();++it) {
   if(residual_commitment_ && residual_commitment_->view.ingress_review!=it->first)continue;
   if(std::none_of(it->second.cells.begin(),it->second.cells.end(),[&](int cell) {
@@ -1876,8 +1886,8 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
    const double next=std::hypot(x-start.first,y-start.second);
    if(selected==reviews.end() || (it->second.covered() && !selected->second.covered()) ||
       (it->second.covered()==selected->second.covered() &&
-       std::make_tuple(review_batches_[it->first],it->second.attempts,next)<
-       std::make_tuple(review_batches_[selected->first],selected->second.attempts,distance))) {
+       std::make_tuple(review_batches_[it->first],it->second.attempts,cost(it->second,next))<
+       std::make_tuple(review_batches_[selected->first],selected->second.attempts,cost(selected->second,distance)))) {
      distance=next;selected=it;
    }
   }
@@ -1986,6 +1996,13 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
  review_remaining_.erase(id);
  std::set_difference(review.entrances.begin(),review.entrances.end(),review.observed.begin(),
    review.observed.end(),std::back_inserter(task.frontier));
+ if(task.scan_remaining>0) {
+   auto previous=review_orders_.find(id);
+   if(previous!=review_orders_.end() && previous->second.frontier==task.frontier)
+     task.order=previous->second.cells;
+   else {task.cursor=review_start_cursor_=0;task.scan_remaining=-1;}
+ }
+ review_orders_.erase(id);
  auto excluded=floor_termination_.cells();
  for(size_t cell=0;cell<excluded.size();++cell)excluded[cell]=floor_termination_.excluded(cell);
  // A visited view is not an obstacle. Inflating it in the transit grid

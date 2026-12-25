@@ -930,3 +930,62 @@ TEST(ActiveResidual, LongJourneyOnlyCreditsDecreasingArcUntilFinalView)
  auto final=lock.view;final.prefix.reset();
  EXPECT_EQ(lock.reject(final),nullptr);
 }
+
+TEST(ActiveResidual, LargeReviewRanksVisibleComponentWithoutDroppingTheTail) {
+ auto p=scene(120);
+ SpatialRegion r;r.region.id=1;r.ingress_review=3;
+ r.frontier={15*120+34};r.region.cells={15*120+35};
+ const ResidualPose body{1.95,1.55,.21,0},feet{1.95,1.55,0,0};
+ SurfaceSearchConfig c;c.infer_flat_support=true;c.snap_radius=.15;
+ c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+ auto mount=sensor();
+ // Only the top ray can reach the far edge of this narrow viewing band.
+ mount.min_pitch=std::atan(.28/.91);
+ mount.max_pitch=std::atan(.28/.85);
+ auto result=planSpatialRegion(*p,r,body,c,mount,{},0,5,4,1,1);
+ ASSERT_TRUE(result.region.order);
+ const auto & order=*result.region.order;
+ ASSERT_GT(order.size(),2000u);
+ EXPECT_EQ(std::set<int>(order.begin(),order.end()).size(),order.size());
+ ASSERT_TRUE(result.selected);
+ ASSERT_GT(result.gain_stances,0u);
+ EXPECT_LT(result.gain_stances,order.size()/10);
+ EXPECT_EQ(result.region.cursor,1);
+ EXPECT_TRUE(result.deadlines.empty());
+ const OccupancyGrid2d grid(p->floor);
+ ASSERT_TRUE(configureSupportPlane(c,*p->tree,body));
+ // Brute-force every center in the annulus, without the component or ray cache.
+ // On this flat floor the nearest visible center is also straight-line reachable.
+ double best=INFINITY;int winner=-1;size_t visible=0;
+ for(int cell:order) {
+   auto [x,y]=grid.mapToWorld(cell%120,cell/120);
+   ResidualPose candidate{x,y,0,std::atan2(1.55-y,3.45-x)};
+   if(!ingressReviewRay(*p->tree,candidate,grid,r.frontier.front(),mount,c))continue;
+   if(!knownFreeBodyFootprint(grid,candidate,c))continue;
+   ++visible;
+   double distance=std::hypot(x-body.x,y-body.y);
+   if(distance<best){best=distance;winner=cell;}
+ }
+ EXPECT_GT(visible,10u);
+ EXPECT_EQ(winner,result.selected->cell);
+ EXPECT_EQ(recheckReviewRoute(*p,*p->tree,body,feet,*result.selected,result.selected_path,
+   c,mount,{},0),nullptr);
+ auto changed=std::make_shared<octomap::OcTree>(*p->tree);
+ changed->setNodeValue(octomap::point3d(result.selected->pose.x,result.selected->pose.y,.25),3.f);
+ changed->updateInnerOccupancy();
+ EXPECT_NE(recheckReviewRoute(*p,*changed,body,feet,*result.selected,result.selected_path,
+   c,mount,{},0),nullptr);
+}
+
+TEST(ActiveResidual, ReviewComponentIsOnlyAPriorityNeverAnExclusion) {
+ auto p=scene();
+ auto grid=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+ for(int y=0;y<30;++y)grid->data[y*50+20]=100;
+ p->floor=grid;p->version.floor_digest=floorDigest(*grid);
+ SpatialRegion r;r.region.id=9;r.ingress_review=1;r.frontier={784};r.region.cells={785};
+ SurfaceSearchConfig c;c.infer_flat_support=true;
+ const auto result=planSpatialRegion(*p,r,{.55,1.55,.21,0},c,sensor(),{},0,5,1,1,1);
+ ASSERT_TRUE(result.region.order);
+ const auto & order=*result.region.order;
+ EXPECT_NE(std::find(order.begin(),order.end(),774),order.end());
+}
