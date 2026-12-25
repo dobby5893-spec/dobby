@@ -169,6 +169,7 @@ void FrontierExplorerNode::resumeResidualPrefix(SpatialRegion & task) {
  if(c.region_only)return;
  task.continuation=std::make_shared<SpatialAttempt>(c.view);
  task.alternate=c.alternate;
+ task.station_vetoes.insert(c.station_vetoes.begin(),c.station_vetoes.end());
  RCLCPP_INFO(get_logger(),"Residual resume region=%lu review=%d cell=%d leg=%u prior_arc=%.3f",
    c.region,task.ingress_review,c.view.cell,c.reached+1,c.view.remaining_arc);
 }
@@ -394,6 +395,7 @@ void FrontierExplorerNode::activeResidualNavigationResult(int dispatch,int statu
          residual_commitment_=ResidualCommitment{residual_region_,v,count,get_clock()->now().seconds()};
          auto & c=*residual_commitment_;
          c.handoff_pending=true;
+         c.parked_view=v;
          c.parked_pose={pose->position.x,pose->position.y,pose->position.z,residualYaw(pose->orientation)};
          RCLCPP_INFO(get_logger(),"Prefix parked pending dual verification region=%lu",residual_region_);
          finishResidualAttempt(SpatialOutcome::NavigationFailed,"prefix_pending_validation");return;
@@ -723,7 +725,7 @@ void FrontierExplorerNode::dispatchResidualPath() {
  }
  if(residual_commitment_ && residual_commitment_->handoff_pending){
    auto & c=*residual_commitment_;
-   const auto & v=c.view;
+   const auto & v=c.parked_view;
    const double gain=prefix_origin_distance_-std::hypot(start.x-v.pose.x,start.y-v.pose.y);
    const bool still=std::hypot(start.x-c.parked_pose.x,start.y-c.parked_pose.y)<=.02 &&
      std::abs(std::remainder(start.yaw-c.parked_pose.yaw,2*M_PI))<=.05;
@@ -1411,9 +1413,6 @@ void FrontierExplorerNode::serviceActiveResidual() {
      reason=result.rejection.route_timeout || !result.complete_input?"continuation_timeout":
        result.rejection.no_path?"continuation_no_path":result.view_failure?result.view_failure:"view_unavailable";
    else reason=residual_commitment_->reject(*result.selected);
-   if(!reason && residual_commitment_->alternate)
-    RCLCPP_INFO(get_logger(),"Residual alternate selected region=%lu review=%d old=%d new=%d",
-      result.region.region.id,review_worker,residual_commitment_->view.cell,result.selected->cell);
    if(reason) {
     const bool retryable=!result.selected && std::string_view(reason)!="review_core_changed" &&
       result.epoch==random_epoch_ &&
@@ -1468,6 +1467,17 @@ void FrontierExplorerNode::serviceActiveResidual() {
         same,*result.selected,random_epoch_,result.epoch))
       RCLCPP_INFO(get_logger(),"Residual epoch_rebind region=%lu review=%d old=%lu current=%lu stage=pending_validation",
         id,review_worker,worker_epoch,result.epoch);
+  }
+  if(result.continuing && result.selected && residual_commitment_ && residual_commitment_->alternate &&
+     result.epoch==random_epoch_ && !spatialVersionFailure(result.evidence,*pair)) {
+    auto & lock=*residual_commitment_;
+    const int old=lock.view.cell;
+    if(!lock.adoptAlternate(*result.selected)){
+      releaseResidualCommitment("alternate_invalid");
+      return;
+    }
+    RCLCPP_INFO(get_logger(),"Residual alternate selected region=%lu review=%d old=%d new=%d replacement=%u",
+      result.region.region.id,review_worker,old,lock.view.cell,lock.replacements);
   }
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);

@@ -893,3 +893,22 @@ TEST(ActiveResidual, VisitedStartDoesNotBlockReviewDetourAcrossNearbyWall)
  EXPECT_NE(recheckReviewRoute(*p,*blocked,body,{body.x,body.y,0,body.yaw},*plan.selected,
    plan.selected_path,c,sensor(),{},0),nullptr);
 }
+
+TEST(ActiveResidual, AlternateOwnsDispatchRetriesWithoutCreditingUnreachedPrefix)
+{
+ SpatialAttempt old;old.cell=10;old.ingress_review=2;old.remaining_arc=5.;
+ ResidualCommitment lock{1,old,2,0};
+ for(unsigned i=0;i<ResidualCommitment::max_reselections;++i) {
+  ASSERT_TRUE(lock.retry());ASSERT_TRUE(lock.retry());
+  ASSERT_TRUE(lock.retry());ASSERT_TRUE(lock.alternate);
+  auto next=old;next.cell=20+i;next.prefix=ResidualPose{};next.remaining_arc=4.;
+  ASSERT_TRUE(lock.adoptAlternate(next));
+  EXPECT_TRUE(lock.station_vetoes.count(old.cell));
+  EXPECT_FALSE(lock.alternate);EXPECT_EQ(lock.replans,0u);
+  EXPECT_EQ(lock.view.cell,next.cell);EXPECT_EQ(lock.reached,2u);
+  EXPECT_EQ(lock.reject(next),nullptr);
+  EXPECT_TRUE(lock.matches(1,2));
+ }
+ ASSERT_TRUE(lock.retry());EXPECT_EQ(lock.view.cell,22);
+ EXPECT_TRUE(lock.retry());EXPECT_FALSE(lock.retry());
+}

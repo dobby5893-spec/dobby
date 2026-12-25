@@ -229,6 +229,7 @@ struct ResidualCommitment {
  }
  bool handoff_pending{};
  ResidualPose parked_pose{};
+ SpatialAttempt parked_view{};
  static bool handoffAllowed(double xy,bool parked,double gain,bool dual) {
    return parked && xy<=.10 && gain>minimum_progress && dual;
  }
@@ -248,12 +249,24 @@ struct ResidualCommitment {
   }
   return Binding::Pending;
  }
- // The retry allowance belongs to the current leg. Only a measured
- // prefix arrival can start another leg with a fresh allowance.
+ // Replan per stance, but bound the number of replacements per leg.
+ unsigned replacements{};
+ bool adoptAlternate(const SpatialAttempt & next) {
+  if(!alternate || region_only || pending_refresh || replacements>=max_reselections ||
+     next.cell<0 || station_vetoes.count(next.cell) || reject(next))return false;
+  station_vetoes.insert(view.cell);
+  // Selection does not earn progress. Keep the last reached arc until arrival.
+  const double prior=view.remaining_arc;
+  view=next;view.remaining_arc=prior;
+  ++replacements;
+  replans=0;alternate=false;
+  return true;
+ }
  bool retry() {
   if(alternate)return false;
   if(replans<2)++replans;
-  else alternate=true;
+  else if(replacements<max_reselections)alternate=true;
+  else return false;
   return true;
  }
  bool matches(uint64_t id,int review)const {
