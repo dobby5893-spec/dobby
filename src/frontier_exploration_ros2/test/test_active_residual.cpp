@@ -912,3 +912,21 @@ TEST(ActiveResidual, AlternateOwnsDispatchRetriesWithoutCreditingUnreachedPrefix
  ASSERT_TRUE(lock.retry());EXPECT_EQ(lock.view.cell,22);
  EXPECT_TRUE(lock.retry());EXPECT_FALSE(lock.retry());
 }
+
+TEST(ActiveResidual, LongJourneyOnlyCreditsDecreasingArcUntilFinalView)
+{
+ SpatialAttempt view;view.cell=22;view.prefix=ResidualPose{};view.remaining_arc=26.;
+ ResidualCommitment lock{1,view,1,0};
+ for(unsigned leg=2;leg<=24;++leg){
+  ASSERT_LT(lock.reached,ResidualCommitment::max_prefixes);
+  auto next=lock.view;
+  EXPECT_STREQ(lock.reject(next),"arc_not_decreasing");
+  next.remaining_arc-=.1;
+  EXPECT_STREQ(lock.reject(next),"arc_not_decreasing");
+  next.remaining_arc-=.9;
+  ASSERT_EQ(lock.reject(next),nullptr);
+  lock.view=next;++lock.reached;
+ }
+ auto final=lock.view;final.prefix.reset();
+ EXPECT_EQ(lock.reject(final),nullptr);
+}

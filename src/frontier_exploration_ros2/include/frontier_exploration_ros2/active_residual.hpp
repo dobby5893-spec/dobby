@@ -194,7 +194,9 @@ struct ReviewMisses {
 
 };
 struct ResidualCommitment {
- static constexpr unsigned max_prefixes=16;
+ // Every continued prefix must beat the last reached arc by minimum_progress.
+ // This is only a backstop for very long or repeatedly rebound journeys.
+ static constexpr unsigned max_prefixes=40;
  static constexpr double minimum_progress=.15;
  uint64_t region{};
  SpatialAttempt view;

@@ -92,7 +92,7 @@ inline std::vector<go2_surface_3d_planner::SurfacePoint> mappedObservationRoute(
 inline std::vector<size_t> mappedAdvanceTargets(
   const std::vector<go2_surface_3d_planner::SurfacePoint> & route,
   const ObservationGrid & grid,const go2_surface_3d_planner::SurfacePoint & start,
-  double body_radius,double maximum_advance)
+  double body_radius,double maximum_advance,bool use_clear_span=false)
 {
   if(route.size()<2 || grid.resolution<=0 || !std::isfinite(maximum_advance) || maximum_advance<=0 ||
       grid.cells.size()!=size_t(grid.width)*grid.height)return {};
@@ -129,7 +129,7 @@ inline std::vector<size_t> mappedAdvanceTargets(
   }
   // A verified narrow start must still be able to advance through a door,
   // but it does so in a short stage instead of a long open-space stride.
-  const double limit=std::min(maximum_advance,safe>=1.5?safe:1.);
+  const double limit=std::min(maximum_advance,(use_clear_span || safe>=1.5)?std::max(1.,safe):1.);
   std::vector<size_t> targets;
   for(double wanted:{limit,3.,2.,1.5,1.,.65,.4,.25}) {
     if(wanted>limit+1e-9)continue;

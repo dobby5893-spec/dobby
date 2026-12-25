@@ -338,7 +338,7 @@ static std::vector<ResidualPose> residualPrefix(const PairedFloorMap & pair,cons
  // Longer candidates only in observed straight corridors. Keep the last
  // half metre for the actual observation stance and validate every sweep.
  const double advance=std::min(1.8,arc.back()-.5);
- for(size_t i:mappedAdvanceTargets(route,guide,start,config.collision_radius,advance)) {
+ for(size_t i:mappedAdvanceTargets(route,guide,start,config.collision_radius,advance,true)) {
    const auto & a=route[i-1];const auto & b=route[std::min(i+1,route.size()-1)];
    ResidualPose mid{route[i].x,route[i].y,start.z,std::atan2(b.y-a.y,b.x-a.x)};
    const double left=arc.back()-arc[i];

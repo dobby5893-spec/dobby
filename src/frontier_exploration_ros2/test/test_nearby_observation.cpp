@@ -320,3 +320,16 @@ TEST(MappedContinuation, FullDestinationStillRespectsExcludedScanEndpoint) {
  auto selected=selectMappedObservation(tree,c,{0,0,0,0},{1.5,0,0,0},grid,{{1.5,0}},.25,5.);
  if(selected)EXPECT_GT(std::hypot(selected->x-1.5,selected->y),.6);
 }
+
+TEST(MappedLongAdvance, ResidualUsesClearSpanWithoutPassingApproachBuffer) {
+ using namespace frontier_exploration_ros2;
+ ObservationGrid grid;grid.width=100;grid.height=40;grid.resolution=.1;
+ grid.x=-1;grid.y=-2;grid.cells.assign(4000,0);
+ std::vector<SurfacePoint> route;
+ for(int i=0;i<=40;++i)route.push_back({i*.1,0,0,0});
+ for(int y=0;y<40;++y)grid.cells[y*100+31]=-1;
+ auto targets=mappedAdvanceTargets(route,grid,{0,0,0,0},.25,1.8,true);
+ ASSERT_FALSE(targets.empty());
+ EXPECT_GT(route[targets.front()].x,1.);
+ EXPECT_LE(route[targets.front()].x,1.2+1e-6);
+}
