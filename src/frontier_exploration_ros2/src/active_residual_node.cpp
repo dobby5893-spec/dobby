@@ -1978,7 +1978,9 @@ bool FrontierExplorerNode::serviceIngressReview(const std::shared_ptr<const Pair
    review.observed.end(),std::back_inserter(task.frontier));
  auto excluded=floor_termination_.cells();
  for(size_t cell=0;cell<excluded.size();++cell)excluded[cell]=floor_termination_.excluded(cell);
- for(int cell:review.tried)if(cell>=0 && size_t(cell)<excluded.size())excluded[cell]=1;
+ // A visited view is not an obstacle. Inflating it in the transit grid
+ // would isolate the measured start immediately after partial coverage.
+ task.station_vetoes.insert(review.tried.begin(),review.tried.end());
  const ResidualPose body{pose.position.x,pose.position.y,pose.position.z,residualYaw(pose.orientation)};
  const auto boundary=params_.exploration_boundary_polygon;
  const double margin=params_.exploration_boundary_margin_m;

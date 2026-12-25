@@ -577,7 +577,10 @@ SpatialPlan planSpatialRegion(const PairedFloorMap & pair,SpatialRegion region,c
       std::vector<ResidualPose> path;
       option.prefix.reset();option.remaining_arc=std::numeric_limits<double>::infinity();
       const double prior=committed?committed->remaining_arc:option.remaining_arc;
-      if(std::hypot(origin.x-stance->x,origin.y-stance->y)>1.5 || std::isfinite(prior))
+      // A nearby view across a barrier may require a long detour. For
+      // reviews let the guide arc, not the chord, decide whether to stage.
+      if(option.ingress_review || std::hypot(origin.x-stance->x,origin.y-stance->y)>1.5 ||
+         std::isfinite(prior))
         path=residualPrefix(pair,tree,grid,origin,option,route_config,boundary,margin,terminated,prior,out);
       if(path.empty())path=search();
       // Preserve v4's existing coarse-to-fine route verification, including

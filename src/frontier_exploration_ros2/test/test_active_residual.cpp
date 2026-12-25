@@ -856,3 +856,40 @@ TEST(ActiveResidual, OpenStraightTransitUsesLongerVerifiedPrefix)
  auto live=std::make_shared<octomap::OcTree>(*p->tree);
  EXPECT_TRUE(verifySurfacePath({{p->tree.get(),cfg},{live.get(),cfg}},path).effective_margin);
 }
+
+TEST(ActiveResidual, VisitedStartDoesNotBlockReviewDetourAcrossNearbyWall)
+{
+ constexpr int w=50;
+ auto p=scene(w);
+ auto floor=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+ auto tree=std::make_shared<octomap::OcTree>(*p->tree);
+ for(int y=0;y<24;++y){
+   floor->data[y*w+20]=100;
+   for(int z=0;z<9;++z)
+     tree->setNodeValue(octomap::point3d(2.05,.05+.1*y,.05+.1*z),3.5f);
+ }
+ tree->updateInnerOccupancy();p->tree=tree;p->floor=floor;
+ SpatialRegion r;r.region.id=1;r.ingress_review=7;
+ r.region.cells={15*w+35};r.frontier={15*w+34};
+ constexpr int start=15*w+14,tried=15*w+25,goal=15*w+26;
+ r.station_vetoes={start,tried};
+ r.order=std::make_shared<std::vector<int>>(std::initializer_list<int>{tried,goal,goal+1});
+ SurfaceSearchConfig c;c.infer_flat_support=true;c.snap_radius=.15;
+ c.support_reference_height=.21;c.clearance_margin=.04;c.narrow_clearance_margin=.01;
+ const ResidualPose body{1.45,1.55,.21,M_PI/2};
+ auto plan=planSpatialRegion(*p,r,body,c,sensor(),{},0,5,1,1,1);
+ ASSERT_TRUE(plan.selected);
+ EXPECT_EQ(plan.selected->cell,goal);
+ ASSERT_TRUE(plan.selected->prefix);
+ EXPECT_GT(plan.selected->prefix->y,body.y);
+ EXPECT_TRUE(plan.deadlines.empty());
+ EXPECT_LT(plan.search.guide_nodes,1000u);
+ EXPECT_EQ(recheckReviewRoute(*p,*tree,body,{body.x,body.y,0,body.yaw},*plan.selected,
+   plan.selected_path,c,sensor(),{},0),nullptr);
+ auto blocked=std::make_shared<octomap::OcTree>(*tree);
+ const auto mid=plan.selected_path.at(plan.selected_path.size()/2);
+ blocked->setNodeValue(octomap::point3d(mid.x,mid.y,.25),3.5f);
+ blocked->updateInnerOccupancy();
+ EXPECT_NE(recheckReviewRoute(*p,*blocked,body,{body.x,body.y,0,body.yaw},*plan.selected,
+   plan.selected_path,c,sensor(),{},0),nullptr);
+}
