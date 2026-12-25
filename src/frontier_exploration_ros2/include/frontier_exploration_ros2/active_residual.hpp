@@ -258,6 +258,17 @@ struct ResidualCommitment {
  bool matches(uint64_t id,int review)const {
   return region==id && view.ingress_review==review;
  }
+ // Only rebind a candidate for validation. Epoch changes never certify a
+ // route, a negative search result, or an observation.
+ bool rebindCandidate(uint64_t id,int review,const std::vector<int> & planned,
+   const std::vector<int> & remaining,bool same_core,const SpatialAttempt & candidate,
+   uint64_t current,uint64_t & epoch)const {
+   if(!matches(id,review) || pending_refresh || !same_core || remaining.empty() ||
+      planned!=remaining || candidate.ingress_review!=review ||
+      station_vetoes.count(candidate.cell) || (!region_only && reject(candidate)))return false;
+   epoch=current;
+   return true;
+ }
  const char * reject(const SpatialAttempt & next)const {
   if(next.ingress_review!=view.ingress_review)return "review_changed";
   if(alternate && next.cell==view.cell)return "same_failed_view";

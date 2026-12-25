@@ -813,3 +813,46 @@ TEST(ActiveResidual, DispatchBudgetAndSafety) {
  EXPECT_EQ(c.view.ingress_review,3);
  EXPECT_TRUE(c.retryDispatch(true));EXPECT_FALSE(c.retryDispatch(true));
 }
+
+TEST(ActiveResidual, EleventhLegRebindsOnlyTheSameLiveReview)
+{
+ SpatialAttempt v;v.ingress_review=8;v.cell=41;v.remaining_arc=1.8;
+ ResidualCommitment lock{33,v,11,0};
+ uint64_t epoch=4;
+ auto p=scene();
+ ProvisionalIngress r;r.cells={785,835};r.entrances={784,786};r.observed.insert(784);
+ const FloorIngressModel model{.21,.10,.15,.48,.12,.16};
+ const auto identity=reviewInputs(*p,r,model).identity;
+ auto f=std::make_shared<nav_msgs::msg::OccupancyGrid>(*p->floor);
+ p->floor=f;f->data[1]=-1;
+ auto next=v;next.prefix.reset();
+ EXPECT_TRUE(lock.rebindCandidate(33,8,{786},{786},identity==reviewInputs(*p,r,model).identity,next,5,epoch));
+ EXPECT_EQ(epoch,5u);EXPECT_EQ(lock.reached,11u);
+ EXPECT_FALSE(lock.rebindCandidate(33,8,{786},{},true,next,6,epoch));
+ EXPECT_FALSE(lock.rebindCandidate(33,8,{786},{787},true,next,6,epoch));
+ f->data[785]=f->data[835]=0;
+ EXPECT_FALSE(lock.rebindCandidate(33,8,{786},{786},identity==reviewInputs(*p,r,model).identity,next,6,epoch));
+ EXPECT_EQ(epoch,5u);
+ EXPECT_EQ(lock.bind(false,false,true,true),ResidualCommitment::Binding::Terminal);
+}
+
+TEST(ActiveResidual, OpenStraightTransitUsesLongerVerifiedPrefix)
+{
+ constexpr int w=84;
+ auto p=scene(w);auto r=region(*p);
+ const int cell=15*w+26;
+ auto & view=r.attempts[cell];view.cell=cell;view.pose={2.65,1.55,0,0};
+ view.outcome=SpatialOutcome::Ready;view.retries=1;
+ SurfaceSearchConfig cfg;cfg.infer_flat_support=true;cfg.snap_radius=.15;
+ ResidualPose body{7.05,1.15,.21,0};
+ auto plan=planSpatialRegion(*p,r,body,cfg,sensor(),{},0,5,1,4,1);
+ ASSERT_TRUE(plan.selected);ASSERT_TRUE(plan.selected->prefix);
+ auto stop=*plan.selected->prefix;
+ EXPECT_GT(std::hypot(stop.x-body.x,stop.y-body.y),1.);
+ EXPECT_LE(std::hypot(stop.x-body.x,stop.y-body.y),1.8+1e-6);
+ SurfaceGraph graph(*p->tree,cfg);
+ auto path=graph.plan({body.x,body.y,0,body.yaw},stop);
+ ASSERT_FALSE(path.empty());
+ auto live=std::make_shared<octomap::OcTree>(*p->tree);
+ EXPECT_TRUE(verifySurfacePath({{p->tree.get(),cfg},{live.get(),cfg}},path).effective_margin);
+}

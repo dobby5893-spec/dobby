@@ -1429,6 +1429,39 @@ void FrontierExplorerNode::serviceActiveResidual() {
     return;
    }
   }
+  const auto worker_epoch=result.epoch;
+  // Session resets revoke the commitment above. A random search revision
+  // alone (e.g. a moved validation anchor) may leave its row unchanged.
+  if(worker_epoch!=random_epoch_ && residual_commitment_ && result.selected &&
+     runtime_state_==RuntimeState::RUNNING && !random_stair_mode_ &&
+     active_residual_epoch_==residual_context_ && !spatialVersionFailure(result.evidence,*pair)) {
+    const auto id=result.region.region.id;
+    std::vector<int> remaining;
+    bool same=false;
+    if(review_worker) {
+      auto r=floor_termination_.reviews().find(review_worker);
+      if(r!=floor_termination_.reviews().end() && !r->second.covered()){
+        const auto & v=r->second;
+        same=reviewInputs(*pair,v,ingress_model).identity==review_inputs_.identity &&
+          std::any_of(v.cells.begin(),v.cells.end(),[&](int i){
+            return proofs.at(i)==review_worker && pair->floor->data.at(i)<0;
+          });
+        std::set_difference(v.entrances.begin(),v.entrances.end(),v.observed.begin(),v.observed.end(),
+          std::back_inserter(remaining));
+      }
+    }else{
+      const auto r=active_residual_.regions.find(id);
+      if(r!=active_residual_.regions.end() && !r->second.resolved()){
+        same=r->second.region.cells==result.region.region.cells &&
+          r->second.input_hash==result.region.input_hash;
+        remaining=r->second.frontier;
+      }
+    }
+    if(residual_commitment_->rebindCandidate(id,review_worker,result.region.frontier,remaining,
+        same,*result.selected,random_epoch_,result.epoch))
+      RCLCPP_INFO(get_logger(),"Residual epoch_rebind region=%lu review=%d old=%lu current=%lu stage=pending_validation",
+        id,review_worker,worker_epoch,result.epoch);
+  }
   if(review_worker) {
    auto review=floor_termination_.reviews().find(review_worker);
    if(review==floor_termination_.reviews().end()){releaseResidualCommitment("review_retired");return;}
